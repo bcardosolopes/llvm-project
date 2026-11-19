@@ -1,0 +1,305 @@
+// RUN: cir-opt %s -mem2reg -o - | FileCheck %s
+
+!s32i = !cir.int<s, 32>
+!s8i = !cir.int<s, 8>
+!u8i = !cir.int<u, 8>
+!u16i = !cir.int<u, 16>
+!u24i = !cir.int<u, 24, bitint>
+!u32i = !cir.int<u, 32>
+!u64i = !cir.int<u, 64>
+!rec_A = !cir.struct<"A" {data !s32i}>
+!rec_B = !cir.struct<"B" {data !s32i}>
+!rec_Inner = !cir.struct<"Inner" {data !u64i}>
+!rec_Outer = !cir.struct<"Outer" {data !rec_Inner}>
+!rec_Str = !cir.struct<"Str" {data !cir.ptr<!s8i>, data !u64i}>
+!rec_Pair = !cir.struct<"Pair" {data !cir.ptr<!cir.void>, data !u64i}>
+!rec_U = !cir.union<"U" {data !s32i, data !u8i}>
+!rec_Wide = !cir.struct<"Wide" {data !u64i, data !u32i}>
+!rec_Packed = !cir.struct<"Packed" packed {data !u64i, data !u32i}>
+!rec_TwoInts = !cir.struct<"TwoInts" {data !u32i, data !u32i}>
+!rec_ShortInt = !cir.struct<"ShortInt" {data !u16i, data !u32i}>
+!rec_HasU = !cir.struct<"HasU" {data !s32i, data !rec_U}>
+!rec_HasU2 = !cir.struct<"HasU2" {data !s32i, data !rec_U}>
+!rec_HasUArr = !cir.struct<"HasUArr" {data !s32i, data !cir.array<!rec_U x 1>}>
+!rec_HasUArr2 = !cir.struct<"HasUArr2" {data !s32i, data !cir.array<!rec_U x 1>}>
+!rec_ZeroWidth = !cir.struct<"ZeroWidth" {data !u8i, empty !cir.bitfield<[#cir.bitfield_decl<!u32i, 0, unnamed>]>, data !u32i}>
+!rec_NoZeroWidth = !cir.struct<"NoZeroWidth" {data !u8i, data !u32i}>
+!rec_Empty = !cir.struct<"Empty" {}>
+!rec_BitField = !cir.struct<"BitField" {data !u8i, bitfield !cir.bitfield<!u32i, [#cir.bitfield_decl<!u32i, 32>]>}>
+!rec_Incomplete = !cir.struct<"Incomplete" incomplete>
+
+module {
+  // A record copied into a scalar slot through a cast, as for a coerced
+  // argument.
+  // CHECK-LABEL: cir.func @promote_copy_to_cast_alias
+  cir.func @promote_copy_to_cast_alias(%src: !cir.ptr<!rec_A>) -> !s32i {
+    // CHECK-NOT: cir.alloca
+    // CHECK-NOT: cir.copy
+    // CHECK: %[[REC:.*]] = cir.load %{{.+}} : !cir.ptr<!rec_A>, !rec_A
+    // CHECK: %[[V:.*]] = cir.extract_member %[[REC]][0] : !rec_A -> !s32i
+    // CHECK: cir.return %[[V]] : !s32i
+    %slot = cir.alloca "s" align(4) init : !cir.ptr<!s32i>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!s32i> -> !cir.ptr<!rec_A>
+    cir.copy %src to %bc : !cir.ptr<!rec_A>
+    %v = cir.load %slot : !cir.ptr<!s32i>, !s32i
+    cir.return %v : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @promote_copy_from_cast_alias
+  // CHECK-SAME: (%[[V:[^:]+]]: !rec_A, %[[DST:[^:]+]]: !cir.ptr<!rec_B>)
+  cir.func @promote_copy_from_cast_alias(%v: !rec_A, %dst: !cir.ptr<!rec_B>) {
+    // CHECK-NOT: cir.alloca
+    // CHECK-NOT: cir.copy
+    // CHECK: %[[M:.*]] = cir.extract_member %[[V]][0] : !rec_A -> !s32i
+    // CHECK: %[[R:.*]] = cir.insert_member %{{.+}}[0], %[[M]] : !rec_B, !s32i
+    // CHECK: cir.store %[[R]], %[[DST]] : !rec_B, !cir.ptr<!rec_B>
+    %slot = cir.alloca "s" align(4) init : !cir.ptr<!rec_A>
+    cir.store %v, %slot : !rec_A, !cir.ptr<!rec_A>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!rec_A> -> !cir.ptr<!rec_B>
+    cir.copy %bc to %dst : !cir.ptr<!rec_B>
+    cir.return
+  }
+
+  // The copied value reaches the merge only along ^store.
+  // CHECK-LABEL: cir.func @promote_cast_alias_copy_diamond
+  // CHECK-SAME: (%[[COND:[^:]+]]: !cir.bool, %[[INIT:[^:]+]]: !s32i, %[[SRC:[^:]+]]: !cir.ptr<!rec_A>)
+  cir.func @promote_cast_alias_copy_diamond(%cond: !cir.bool, %init: !s32i, %src: !cir.ptr<!rec_A>) -> !s32i {
+    // CHECK-NOT: cir.alloca
+    // CHECK: cir.brcond %[[COND]] ^[[STORE:.*]], ^[[SKIP:.*]]
+    // CHECK: ^[[STORE]]:
+    // CHECK: %[[REC:.*]] = cir.load %[[SRC]] : !cir.ptr<!rec_A>, !rec_A
+    // CHECK: %[[V:.*]] = cir.extract_member %[[REC]][0] : !rec_A -> !s32i
+    // CHECK: cir.br ^[[MERGE:.*]](%[[V]] : !s32i)
+    // CHECK: ^[[SKIP]]:
+    // CHECK: cir.br ^[[MERGE]](%[[INIT]] : !s32i)
+    // CHECK: ^[[MERGE]](%[[PHI:.*]]: !s32i):
+    // CHECK: cir.return %[[PHI]] : !s32i
+    %slot = cir.alloca "s" align(4) init : !cir.ptr<!s32i>
+    cir.store %init, %slot : !s32i, !cir.ptr<!s32i>
+    cir.brcond %cond ^store, ^skip
+  ^store:
+    %bc = cir.cast bitcast %slot : !cir.ptr<!s32i> -> !cir.ptr<!rec_A>
+    cir.copy %src to %bc : !cir.ptr<!rec_A>
+    cir.br ^merge
+  ^skip:
+    cir.br ^merge
+  ^merge:
+    %v = cir.load %slot : !cir.ptr<!s32i>, !s32i
+    cir.return %v : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @promote_nested_record_through_cast
+  // CHECK-SAME: (%[[X:[^:]+]]: !u64i)
+  cir.func @promote_nested_record_through_cast(%x: !u64i) -> !rec_Outer {
+    // CHECK-NOT: cir.alloca
+    // CHECK: %[[IN:.*]] = cir.insert_member %{{.+}}[0], %[[X]] : !rec_Inner, !u64i
+    // CHECK: %[[OUT:.*]] = cir.insert_member %{{.+}}[0], %[[IN]] : !rec_Outer, !rec_Inner
+    // CHECK: cir.return %[[OUT]] : !rec_Outer
+    %slot = cir.alloca "s" align(8) init : !cir.ptr<!rec_Outer>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!rec_Outer> -> !cir.ptr<!u64i>
+    cir.store %x, %bc : !u64i, !cir.ptr<!u64i>
+    %v = cir.load %slot : !cir.ptr<!rec_Outer>, !rec_Outer
+    cir.return %v : !rec_Outer
+  }
+
+  // Each member moves to the member at the same offset; pointers bitcast.
+  // CHECK-LABEL: cir.func @promote_two_member_record_through_cast
+  // CHECK-SAME: (%[[S:[^:]+]]: !rec_Str)
+  cir.func @promote_two_member_record_through_cast(%s: !rec_Str) -> !rec_Pair {
+    // CHECK-NOT: cir.alloca
+    // CHECK: %[[P:.*]] = cir.extract_member %[[S]][0] : !rec_Str -> !cir.ptr<!s8i>
+    // CHECK: %[[N:.*]] = cir.extract_member %[[S]][1] : !rec_Str -> !u64i
+    // CHECK: %[[VP:.*]] = cir.cast bitcast %[[P]] : !cir.ptr<!s8i> -> !cir.ptr<!void>
+    // CHECK: %[[R0:.*]] = cir.insert_member %{{.+}}[0], %[[VP]] : !rec_Pair, !cir.ptr<!void>
+    // CHECK: %[[R1:.*]] = cir.insert_member %[[R0]][1], %[[N]] : !rec_Pair, !u64i
+    // CHECK: cir.return %[[R1]] : !rec_Pair
+    %slot = cir.alloca "s" align(8) init : !cir.ptr<!rec_Str>
+    cir.store %s, %slot : !rec_Str, !cir.ptr<!rec_Str>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!rec_Str> -> !cir.ptr<!rec_Pair>
+    %v = cir.load %bc : !cir.ptr<!rec_Pair>, !rec_Pair
+    cir.return %v : !rec_Pair
+  }
+
+  // CHECK-LABEL: cir.func @promote_through_cast_chain
+  // CHECK-SAME: (%[[X:[^:]+]]: !s32i)
+  cir.func @promote_through_cast_chain(%x: !s32i) -> !rec_B {
+    // CHECK-NOT: cir.alloca
+    // CHECK: %[[A:.*]] = cir.insert_member %{{.+}}[0], %[[X]] : !rec_A, !s32i
+    // CHECK: %[[M:.*]] = cir.extract_member %[[A]][0] : !rec_A -> !s32i
+    // CHECK: %[[B:.*]] = cir.insert_member %{{.+}}[0], %[[M]] : !rec_B, !s32i
+    // CHECK: cir.return %[[B]] : !rec_B
+    %slot = cir.alloca "s" align(4) init : !cir.ptr<!s32i>
+    cir.store %x, %slot : !s32i, !cir.ptr<!s32i>
+    %a = cir.cast bitcast %slot : !cir.ptr<!s32i> -> !cir.ptr<!rec_A>
+    %b = cir.cast bitcast %a : !cir.ptr<!rec_A> -> !cir.ptr<!rec_B>
+    %v = cir.load %b : !cir.ptr<!rec_B>, !rec_B
+    cir.return %v : !rec_B
+  }
+
+  // A zero-width bit-field holds no bytes and has no LLVM field.
+  // CHECK-LABEL: cir.func @promote_skipping_zero_width_member
+  // CHECK-SAME: (%[[Z:[^:]+]]: !rec_ZeroWidth)
+  cir.func @promote_skipping_zero_width_member(%z: !rec_ZeroWidth) -> !rec_NoZeroWidth {
+    // CHECK-NOT: cir.alloca
+    // CHECK: %[[C:.*]] = cir.extract_member %[[Z]][0] : !rec_ZeroWidth -> !u8i
+    // CHECK: %[[I:.*]] = cir.extract_member %[[Z]][2] : !rec_ZeroWidth -> !u32i
+    // CHECK: %[[R0:.*]] = cir.insert_member %{{.+}}[0], %[[C]] : !rec_NoZeroWidth, !u8i
+    // CHECK: %[[R1:.*]] = cir.insert_member %[[R0]][1], %[[I]] : !rec_NoZeroWidth, !u32i
+    // CHECK: cir.return %[[R1]] : !rec_NoZeroWidth
+    %slot = cir.alloca "z" align(4) init : !cir.ptr<!rec_ZeroWidth>
+    cir.store %z, %slot : !rec_ZeroWidth, !cir.ptr<!rec_ZeroWidth>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!rec_ZeroWidth> -> !cir.ptr<!rec_NoZeroWidth>
+    %v = cir.load %bc : !cir.ptr<!rec_NoZeroWidth>, !rec_NoZeroWidth
+    cir.return %v : !rec_NoZeroWidth
+  }
+
+  // CHECK-LABEL: cir.func @promote_float_read_as_int
+  // CHECK-SAME: (%[[F:[^:]+]]: !cir.float)
+  cir.func @promote_float_read_as_int(%f: !cir.float) -> !u32i {
+    // CHECK-NEXT: %[[I:.*]] = cir.cast bitcast %[[F]] : !cir.float -> !u32i
+    // CHECK-NEXT: cir.return %[[I]] : !u32i
+    %slot = cir.alloca "f" align(4) init : !cir.ptr<!cir.float>
+    cir.store %f, %slot : !cir.float, !cir.ptr<!cir.float>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!cir.float> -> !cir.ptr<!u32i>
+    %v = cir.load %bc : !cir.ptr<!u32i>, !u32i
+    cir.return %v : !u32i
+  }
+
+  // CHECK-LABEL: cir.func @promote_vector_read_as_int
+  // CHECK-SAME: (%[[V:[^:]+]]: !cir.vector<2 x !s32i>)
+  cir.func @promote_vector_read_as_int(%v: !cir.vector<2 x !s32i>) -> !u64i {
+    // CHECK-NEXT: %[[I:.*]] = cir.cast bitcast %[[V]] : !cir.vector<2 x !s32i> -> !u64i
+    // CHECK-NEXT: cir.return %[[I]] : !u64i
+    %slot = cir.alloca "v" align(8) init : !cir.ptr<!cir.vector<2 x !s32i>>
+    cir.store %v, %slot : !cir.vector<2 x !s32i>, !cir.ptr<!cir.vector<2 x !s32i>>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!cir.vector<2 x !s32i>> -> !cir.ptr<!u64i>
+    %r = cir.load %bc : !cir.ptr<!u64i>, !u64i
+    cir.return %r : !u64i
+  }
+
+  // CHECK-LABEL: cir.func @promote_signed_read_as_unsigned
+  // CHECK-SAME: (%[[X:[^:]+]]: !s32i)
+  cir.func @promote_signed_read_as_unsigned(%x: !s32i) -> !u32i {
+    // CHECK-NEXT: %[[U:.*]] = cir.cast integral %[[X]] : !s32i -> !u32i
+    // CHECK-NEXT: cir.return %[[U]] : !u32i
+    %slot = cir.alloca "x" align(4) init : !cir.ptr<!s32i>
+    cir.store %x, %slot : !s32i, !cir.ptr<!s32i>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!s32i> -> !cir.ptr<!u32i>
+    %v = cir.load %bc : !cir.ptr<!u32i>, !u32i
+    cir.return %v : !u32i
+  }
+
+  // Comparing layouts with an incomplete record would assert.
+  // CHECK-LABEL: cir.func @promote_unused_cast_to_incomplete
+  cir.func @promote_unused_cast_to_incomplete() {
+    // CHECK-NEXT: cir.return
+    %slot = cir.alloca "e" align(1) init : !cir.ptr<!rec_Empty>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!rec_Empty> -> !cir.ptr<!rec_Incomplete>
+    cir.return
+  }
+
+  // A narrower read would need a truncation, which is endian-dependent.
+  // CHECK-LABEL: cir.func @do_not_promote_partial_read
+  cir.func @do_not_promote_partial_read() -> !u32i {
+    // CHECK: cir.alloca "s"
+    // CHECK: cir.load %{{.+}} : !cir.ptr<!u32i>, !u32i
+    %slot = cir.alloca "s" align(8) init : !cir.ptr<!u64i>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!u64i> -> !cir.ptr<!u32i>
+    %v = cir.load %bc : !cir.ptr<!u32i>, !u32i
+    cir.return %v : !u32i
+  }
+
+  // Same members at the same offsets, but no tail padding.
+  // CHECK-LABEL: cir.func @do_not_promote_size_mismatch
+  cir.func @do_not_promote_size_mismatch() -> !rec_Packed {
+    // CHECK: cir.alloca "w"
+    // CHECK: cir.load %{{.+}} : !cir.ptr<!rec_Packed>, !rec_Packed
+    %slot = cir.alloca "w" align(8) init : !cir.ptr<!rec_Wide>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!rec_Wide> -> !cir.ptr<!rec_Packed>
+    %v = cir.load %bc : !cir.ptr<!rec_Packed>, !rec_Packed
+    cir.return %v : !rec_Packed
+  }
+
+  // CHECK-LABEL: cir.func @do_not_promote_pointer_read_as_int
+  cir.func @do_not_promote_pointer_read_as_int() -> !u64i {
+    // CHECK: cir.alloca "p"
+    // CHECK: cir.load %{{.+}} : !cir.ptr<!u64i>, !u64i
+    %slot = cir.alloca "p" align(8) init : !cir.ptr<!cir.ptr<!s32i>>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!cir.ptr<!s32i>> -> !cir.ptr<!u64i>
+    %v = cir.load %bc : !cir.ptr<!u64i>, !u64i
+    cir.return %v : !u64i
+  }
+
+  // The stored pointers differ in address space.
+  // CHECK-LABEL: cir.func @do_not_promote_address_space_change
+  cir.func @do_not_promote_address_space_change() -> !cir.ptr<!s32i, target_address_space(1)> {
+    // CHECK: cir.alloca "p"
+    // CHECK: cir.load %{{.+}} : !cir.ptr<!cir.ptr<!s32i, target_address_space(1)>>, !cir.ptr<!s32i, target_address_space(1)>
+    %slot = cir.alloca "p" align(8) init : !cir.ptr<!cir.ptr<!s32i>>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!cir.ptr<!s32i>> -> !cir.ptr<!cir.ptr<!s32i, target_address_space(1)>>
+    %v = cir.load %bc : !cir.ptr<!cir.ptr<!s32i, target_address_space(1)>>, !cir.ptr<!s32i, target_address_space(1)>
+    cir.return %v : !cir.ptr<!s32i, target_address_space(1)>
+  }
+
+  // A bool value is narrower than its byte in memory.
+  // CHECK-LABEL: cir.func @do_not_promote_bool_read_as_byte
+  cir.func @do_not_promote_bool_read_as_byte() -> !u8i {
+    // CHECK: cir.alloca "b"
+    // CHECK: cir.load %{{.+}} : !cir.ptr<!u8i>, !u8i
+    %slot = cir.alloca "b" align(1) init : !cir.ptr<!cir.bool>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!cir.bool> -> !cir.ptr<!u8i>
+    %v = cir.load %bc : !cir.ptr<!u8i>, !u8i
+    cir.return %v : !u8i
+  }
+
+  // A 24-bit _BitInt does not fill its 32-bit storage.
+  // CHECK-LABEL: cir.func @do_not_promote_padded_int_read
+  cir.func @do_not_promote_padded_int_read() -> !u32i {
+    // CHECK: cir.alloca "s"
+    // CHECK: cir.load %{{.+}} : !cir.ptr<!u32i>, !u32i
+    %slot = cir.alloca "s" align(4) init : !cir.ptr<!u24i>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!u24i> -> !cir.ptr<!u32i>
+    %v = cir.load %bc : !cir.ptr<!u32i>, !u32i
+    cir.return %v : !u32i
+  }
+
+  // CHECK-LABEL: cir.func @do_not_promote_leaf_size_mismatch
+  cir.func @do_not_promote_leaf_size_mismatch() -> !rec_ShortInt {
+    // CHECK: cir.alloca "t"
+    // CHECK: cir.load %{{.+}} : !cir.ptr<!rec_ShortInt>, !rec_ShortInt
+    %slot = cir.alloca "t" align(4) init : !cir.ptr<!rec_TwoInts>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!rec_TwoInts> -> !cir.ptr<!rec_ShortInt>
+    %v = cir.load %bc : !cir.ptr<!rec_ShortInt>, !rec_ShortInt
+    cir.return %v : !rec_ShortInt
+  }
+
+  // CHECK-LABEL: cir.func @do_not_promote_bitfield_storage_alias
+  cir.func @do_not_promote_bitfield_storage_alias() -> !rec_NoZeroWidth {
+    // CHECK: cir.alloca "b"
+    // CHECK: cir.load %{{.+}} : !cir.ptr<!rec_NoZeroWidth>, !rec_NoZeroWidth
+    %slot = cir.alloca "b" align(4) init : !cir.ptr<!rec_BitField>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!rec_BitField> -> !cir.ptr<!rec_NoZeroWidth>
+    %v = cir.load %bc : !cir.ptr<!rec_NoZeroWidth>, !rec_NoZeroWidth
+    cir.return %v : !rec_NoZeroWidth
+  }
+
+  // CHECK-LABEL: cir.func @do_not_promote_union_member_alias
+  cir.func @do_not_promote_union_member_alias() -> !rec_HasU2 {
+    // CHECK: cir.alloca "h"
+    // CHECK: cir.load %{{.+}} : !cir.ptr<!rec_HasU2>, !rec_HasU2
+    %slot = cir.alloca "h" align(4) init : !cir.ptr<!rec_HasU>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!rec_HasU> -> !cir.ptr<!rec_HasU2>
+    %v = cir.load %bc : !cir.ptr<!rec_HasU2>, !rec_HasU2
+    cir.return %v : !rec_HasU2
+  }
+
+  // CHECK-LABEL: cir.func @do_not_promote_union_array_member_alias
+  cir.func @do_not_promote_union_array_member_alias() -> !rec_HasUArr2 {
+    // CHECK: cir.alloca "h"
+    // CHECK: cir.load %{{.+}} : !cir.ptr<!rec_HasUArr2>, !rec_HasUArr2
+    %slot = cir.alloca "h" align(4) init : !cir.ptr<!rec_HasUArr>
+    %bc = cir.cast bitcast %slot : !cir.ptr<!rec_HasUArr> -> !cir.ptr<!rec_HasUArr2>
+    %v = cir.load %bc : !cir.ptr<!rec_HasUArr2>, !rec_HasUArr2
+    cir.return %v : !rec_HasUArr2
+  }
+}

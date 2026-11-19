@@ -336,7 +336,10 @@ def CIR_CastKind : CIR_I32Enum<"CastKind", "cast kind", [
 def CIR_CastKindAttr : CIR_EnumAttr<CIR_CastKind, "cast">;
 
 def CIR_CastOp : CIR_FenvOp<"cast", [
-  DeclareOpInterfaceMethods<PromotableOpInterface>
+  DeclareOpInterfaceMethods<PromotableOpInterface>,
+  DeclareOpInterfaceMethods<PromotableAliaserInterface, [
+    "projectSlotValueToAliasValue", "projectAliasValueToSlotValue"
+  ]>
 ]> {
   let summary = "Conversion between values of different types";
   let description = [{

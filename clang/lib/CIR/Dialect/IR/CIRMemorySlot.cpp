@@ -177,7 +177,7 @@ bool cir::CopyOp::canUsesBeRemoved(
     SmallVectorImpl<OpOperand *> &newBlockingUses,
     const DataLayout &dataLayout) {
   // loadsFrom/storesTo only recognize the slot pointer itself, so a copy
-  // through a cast would be erased without its effect.
+  // through a cast exposing no alias would be erased without its effect.
   if (blockingUses.size() != 1 || (*blockingUses.begin())->get() != slot.ptr)
     return false;
 
@@ -295,6 +295,190 @@ bool cir::CastOp::canUsesBeRemoved(
 DeletionKind cir::CastOp::removeBlockingUses(
     const SmallPtrSetImpl<OpOperand *> &blockingUses, OpBuilder &builder) {
   return DeletionKind::Delete;
+}
+
+namespace {
+/// A non-record value at some byte offset of a value.
+struct ValueLeaf {
+  uint64_t offset;
+  mlir::Type type;
+};
+} // namespace
+
+/// Members holding no bytes (zero-width bit-fields, empty records, zero-length
+/// arrays) have no leaves.
+static bool isZeroSized(mlir::Type member, const DataLayout &dataLayout) {
+  return dataLayout.getTypeSize(member) == 0;
+}
+
+/// Flattens \p ty into the leaves holding its bytes, in member order. Fails on
+/// types that cannot be moved as values, and on unions, as for copies.
+static bool collectLeaves(mlir::Type ty, uint64_t offset,
+                          const DataLayout &dataLayout,
+                          SmallVectorImpl<ValueLeaf> &leaves) {
+  if (auto structTy = mlir::dyn_cast<cir::StructType>(ty)) {
+    if (structTy.isIncomplete())
+      return false;
+    for (auto [idx, member] : llvm::enumerate(structTy.getMembers())) {
+      if (isZeroSized(member, dataLayout))
+        continue;
+      if (!collectLeaves(member,
+                         offset + structTy.getElementOffset(dataLayout, idx),
+                         dataLayout, leaves))
+        return false;
+    }
+    return true;
+  }
+  if (containsUnion(ty) ||
+      !mlir::isa<cir::IntType, cir::BoolType, cir::FPTypeInterface,
+                 cir::PointerType, cir::VectorType, cir::ComplexType,
+                 cir::ArrayType>(ty))
+    return false;
+  leaves.push_back({offset, ty});
+  return true;
+}
+
+/// Whether every bit of \p ty's storage is part of its value, so a value
+/// bitcast to another such type of the same size is exact.
+static bool isBitCastableScalar(mlir::Type ty, const DataLayout &dataLayout) {
+  mlir::Type elt = ty;
+  uint64_t count = 1;
+  if (auto vecTy = mlir::dyn_cast<cir::VectorType>(ty)) {
+    if (vecTy.isScalable())
+      return false;
+    elt = vecTy.getElementType();
+    count = vecTy.getFixedSize();
+  }
+  uint64_t bits;
+  if (auto intTy = mlir::dyn_cast<cir::IntType>(elt))
+    bits = intTy.getWidth();
+  else if (auto fpTy = mlir::dyn_cast<cir::FPTypeInterface>(elt))
+    bits = fpTy.getWidth();
+  else
+    return false;
+  return bits * count == dataLayout.getTypeSize(ty) * 8;
+}
+
+/// Whether a value bitcast converts leaf \p a to leaf \p b exactly.
+static bool areLeavesCompatible(mlir::Type a, mlir::Type b,
+                                const DataLayout &dataLayout) {
+  if (a == b)
+    return true;
+  auto ptrA = mlir::dyn_cast<cir::PointerType>(a);
+  auto ptrB = mlir::dyn_cast<cir::PointerType>(b);
+  if (ptrA || ptrB)
+    return ptrA && ptrB && ptrA.getAddrSpace() == ptrB.getAddrSpace();
+  return isBitCastableScalar(a, dataLayout) &&
+         isBitCastableScalar(b, dataLayout) &&
+         dataLayout.getTypeSize(a) == dataLayout.getTypeSize(b);
+}
+
+/// Whether a value of type \p from converts exactly to \p to by moving each
+/// leaf to the leaf at the same offset, bitcasting it if needed.
+static bool areLayoutCompatible(mlir::Type from, mlir::Type to,
+                                const DataLayout &dataLayout) {
+  if (from == to)
+    return true;
+  SmallVector<ValueLeaf> fromLeaves, toLeaves;
+  if (!collectLeaves(from, 0, dataLayout, fromLeaves) ||
+      !collectLeaves(to, 0, dataLayout, toLeaves) ||
+      fromLeaves.size() != toLeaves.size() ||
+      dataLayout.getTypeSize(from) != dataLayout.getTypeSize(to))
+    return false;
+  for (auto [a, b] : llvm::zip_equal(fromLeaves, toLeaves))
+    if (a.offset != b.offset ||
+        !areLeavesCompatible(a.type, b.type, dataLayout))
+      return false;
+  return true;
+}
+
+static void extractLeaves(OpBuilder &builder, Location loc, Value value,
+                          const DataLayout &dataLayout,
+                          SmallVectorImpl<Value> &leaves) {
+  auto structTy = mlir::dyn_cast<cir::StructType>(value.getType());
+  if (!structTy) {
+    leaves.push_back(value);
+    return;
+  }
+  for (auto [idx, member] : llvm::enumerate(structTy.getMembers()))
+    if (!isZeroSized(member, dataLayout))
+      extractLeaves(builder, loc,
+                    cir::ExtractMemberOp::create(builder, loc, value, idx),
+                    dataLayout, leaves);
+}
+
+static Value buildFromLeaves(OpBuilder &builder, Location loc, mlir::Type ty,
+                             const DataLayout &dataLayout,
+                             ArrayRef<Value> &leaves) {
+  auto structTy = mlir::dyn_cast<cir::StructType>(ty);
+  if (!structTy) {
+    Value leaf = leaves.front();
+    leaves = leaves.drop_front();
+    if (leaf.getType() == ty)
+      return leaf;
+    bool signOnly =
+        mlir::isa<cir::IntType>(ty) && mlir::isa<cir::IntType>(leaf.getType());
+    return cir::CastOp::create(
+        builder, loc, ty,
+        signOnly ? cir::CastKind::integral : cir::CastKind::bitcast, leaf);
+  }
+  // Every byte outside the leaves belongs to no value, so undef is exact.
+  Value result =
+      cir::ConstantOp::create(builder, loc, cir::UndefAttr::get(structTy));
+  for (auto [idx, member] : llvm::enumerate(structTy.getMembers()))
+    if (!isZeroSized(member, dataLayout))
+      result = cir::InsertMemberOp::create(
+          builder, loc, result, idx,
+          buildFromLeaves(builder, loc, member, dataLayout, leaves));
+  return result;
+}
+
+static Value convertLayoutCompatible(OpBuilder &builder, Operation *op,
+                                     Value value, mlir::Type to) {
+  if (value.getType() == to)
+    return value;
+  Location loc = op->getLoc();
+  // Mem2reg projects the slot's undef default eagerly; keep that cheap.
+  if (auto cst = value.getDefiningOp<cir::ConstantOp>();
+      cst && mlir::isa<cir::UndefAttr>(cst.getValue()))
+    return cir::ConstantOp::create(builder, loc, cir::UndefAttr::get(to));
+  DataLayout dataLayout = DataLayout::closest(op);
+  SmallVector<Value> leafValues;
+  extractLeaves(builder, loc, value, dataLayout, leafValues);
+  ArrayRef<Value> leaves = leafValues;
+  Value result = buildFromLeaves(builder, loc, to, dataLayout, leaves);
+  assert(leaves.empty() && "layouts must have matched");
+  return result;
+}
+
+// A pointer bitcast aliases the slot at its pointee type when values convert
+// between the two types exactly, leaf by leaf.
+void cir::CastOp::getPromotableSlotAliases(
+    OpOperand &aliasedSlotPointerOperand, const MemorySlot &parentSlot,
+    SmallVectorImpl<MemorySlot> &newMemorySlots) {
+  if (getKind() != cir::CastKind::bitcast)
+    return;
+  auto resTy = mlir::dyn_cast<cir::PointerType>(getType());
+  if (!resTy)
+    return;
+  if (areLayoutCompatible(parentSlot.valueType, resTy.getPointee(),
+                          DataLayout::closest(*this)))
+    newMemorySlots.push_back({getResult(), resTy.getPointee()});
+}
+
+Value cir::CastOp::projectSlotValueToAliasValue(
+    OpOperand &aliasedSlotPointerOperand, const MemorySlot &parentSlot,
+    const MemorySlot &aliasSlot, Value slotValue, OpBuilder &builder) {
+  return convertLayoutCompatible(builder, *this, slotValue,
+                                 aliasSlot.valueType);
+}
+
+Value cir::CastOp::projectAliasValueToSlotValue(
+    OpOperand &aliasedSlotPointerOperand, const MemorySlot &parentSlot,
+    const MemorySlot &aliasSlot, Value aliasValue, Value reachingDef,
+    OpBuilder &builder) {
+  return convertLayoutCompatible(builder, *this, aliasValue,
+                                 parentSlot.valueType);
 }
 
 //===----------------------------------------------------------------------===//
