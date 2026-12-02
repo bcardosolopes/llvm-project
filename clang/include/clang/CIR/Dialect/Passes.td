@@ -90,6 +90,25 @@ def HoistAllocas : Pass<"cir-hoist-allocas"> {
   let dependentDialects = ["cir::CIRDialect"];
 }
 
+def CIRMem2Reg : Pass<"cir-mem2reg"> {
+  let summary = "Promote non-aggregate stack slots of flat CIR to SSA values";
+  let description = [{
+    Runs MLIR's memory slot promotion on the fixed-size allocas of each
+    function that is not optnone, except records, arrays and complex values.
+    Like classic CodeGen, those are left in memory for LLVM's SROA: promoting
+    them whole creates aggregate block arguments that the backend expands
+    element by element.
+  }];
+  let constructor = "mlir::createCIRMem2RegPass()";
+  let dependentDialects = ["cir::CIRDialect"];
+  let statistics = [
+    Statistic<"promotedAmount", "promoted slots",
+              "Total amount of memory slots promoted">,
+    Statistic<"newBlockArgumentAmount", "new block args",
+              "Total amount of new block arguments inserted in blocks">,
+  ];
+}
+
 def CIRFlattenCFG : Pass<"cir-flatten-cfg"> {
   let summary = "Produces flatten CFG";
   let description = [{
