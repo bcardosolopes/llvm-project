@@ -1,0 +1,127 @@
+// RUN: cir-opt %s --cir-loop-opt="transforms=licm" | FileCheck %s
+//
+// Verifies `-clangir-loop-opt=licm` hoists loop-invariant scalar and vector
+// integer `div`/`rem` by safe non-zero (and for signed, non-`-1`) constants
+// and vector constant shifts with every lane in `[0, elemWidth)`, while
+// keeping divide-by-zero, signed divide-by-`-1` (`INT_MIN / -1`), runtime
+// divisors, and out-of-range vector shifts inside `cir.for`.
+
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!vs32 = !cir.vector<4 x !s32i>
+!vu32 = !cir.vector<4 x !u32i>
+
+module {
+  // 1. Positive: scalar & vector safe constant integer div/rem + vector shift.
+  // CHECK-LABEL: cir.func dso_local @hoist_safe_int_div_rem_vec_shift
+  // CHECK: cir.binop(div, %arg0, %{{.*}}) : !s32i
+  // CHECK: cir.binop(rem, %arg0, %{{.*}}) : !s32i
+  // CHECK: cir.binop(div, %arg1, %{{.*}}) : !u32i
+  // CHECK: cir.binop(rem, %arg1, %{{.*}}) : !u32i
+  // CHECK: cir.binop(div, %arg2, %{{.*}}) : !cir.vector<4 x !s32i>
+  // CHECK: cir.shift(left, %arg2 : !cir.vector<4 x !s32i>, %{{.*}} : !cir.vector<4 x !s32i>) -> !cir.vector<4 x !s32i>
+  // CHECK: cir.for
+  // CHECK-NOT: cir.binop(div
+  // CHECK-NOT: cir.binop(rem
+  // CHECK-NOT: cir.shift(left
+  // CHECK: cir.return
+  cir.func dso_local @hoist_safe_int_div_rem_vec_shift(
+      %x: !s32i, %u: !u32i, %vx: !vs32,
+      %os: !cir.ptr<!s32i>, %ou: !cir.ptr<!u32i>, %ov: !cir.ptr<!vs32>,
+      %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c7 = cir.const #cir.int<7> : !s32i
+      %cm3 = cir.const #cir.int<-3> : !s32i
+      %sd = cir.binop(div, %x, %c7) : !s32i
+      %sr = cir.binop(rem, %x, %cm3) : !s32i
+      %ss = cir.binop(add, %sd, %sr) : !s32i
+      %cu3 = cir.const #cir.int<3> : !u32i
+      %cuall = cir.const #cir.int<4294967295> : !u32i
+      %ud = cir.binop(div, %u, %cu3) : !u32i
+      %ur = cir.binop(rem, %u, %cuall) : !u32i
+      %us = cir.binop(add, %ud, %ur) : !u32i
+      %cvd = cir.const #cir.const_vector<[#cir.int<2> : !s32i, #cir.int<-5> : !s32i, #cir.int<9> : !s32i, #cir.int<3> : !s32i]> : !vs32
+      %cvs = cir.const #cir.const_vector<[#cir.int<0> : !s32i, #cir.int<1> : !s32i, #cir.int<7> : !s32i, #cir.int<31> : !s32i]> : !vs32
+      %vd = cir.binop(div, %vx, %cvd) : !vs32
+      %vs = cir.shift(left, %vx : !vs32, %cvs : !vs32) -> !vs32
+      %vr = cir.binop(add, %vd, %vs) : !vs32
+      %ps = cir.ptr_stride %os, %iv : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      %pu = cir.ptr_stride %ou, %iv : (!cir.ptr<!u32i>, !s32i) -> !cir.ptr<!u32i>
+      %pv = cir.ptr_stride %ov, %iv : (!cir.ptr<!vs32>, !s32i) -> !cir.ptr<!vs32>
+      cir.store %ss, %ps : !s32i, !cir.ptr<!s32i>
+      cir.store %us, %pu : !u32i, !cir.ptr<!u32i>
+      cir.store %vr, %pv : !vs32, !cir.ptr<!vs32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 2. Negative: signed div/rem by -1 (`INT_MIN / -1`), div/rem by 0, runtime
+  //    divisor, vector with -1/0 lane, and OOB vector shift MUST stay in loop!
+  // CHECK-LABEL: cir.func dso_local @neg_trapping_div_rem_and_vec_shift
+  // CHECK-NOT: cir.binop(div
+  // CHECK-NOT: cir.binop(rem
+  // CHECK-NOT: cir.shift(left
+  // CHECK: cir.for
+  // CHECK: cir.binop(div, %arg0, %{{.*}}) : !s32i
+  // CHECK: cir.binop(rem, %arg0, %{{.*}}) : !s32i
+  // CHECK: cir.binop(div, %arg0, %{{.*}}) : !s32i
+  // CHECK: cir.binop(div, %arg0, %arg1) : !s32i
+  // CHECK: cir.binop(div, %arg2, %{{.*}}) : !cir.vector<4 x !s32i>
+  // CHECK: cir.shift(left, %arg2 : !cir.vector<4 x !s32i>, %{{.*}} : !cir.vector<4 x !s32i>) -> !cir.vector<4 x !s32i>
+  // CHECK: cir.return
+  cir.func dso_local @neg_trapping_div_rem_and_vec_shift(
+      %x: !s32i, %d: !s32i, %vx: !vs32,
+      %os: !cir.ptr<!s32i>, %ov: !cir.ptr<!vs32>, %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %cm1 = cir.const #cir.int<-1> : !s32i
+      %c0 = cir.const #cir.int<0> : !s32i
+      %a = cir.binop(div, %x, %cm1) : !s32i
+      %b = cir.binop(rem, %x, %cm1) : !s32i
+      %c = cir.binop(div, %x, %c0) : !s32i
+      %r = cir.binop(div, %x, %d) : !s32i
+      %s0 = cir.binop(add, %a, %b) : !s32i
+      %s1 = cir.binop(add, %c, %r) : !s32i
+      %sum = cir.binop(add, %s0, %s1) : !s32i
+      %badv = cir.const #cir.const_vector<[#cir.int<2> : !s32i, #cir.int<-1> : !s32i, #cir.int<3> : !s32i, #cir.int<4> : !s32i]> : !vs32
+      %badsh = cir.const #cir.const_vector<[#cir.int<0> : !s32i, #cir.int<32> : !s32i, #cir.int<1> : !s32i, #cir.int<2> : !s32i]> : !vs32
+      %vd = cir.binop(div, %vx, %badv) : !vs32
+      %vs = cir.shift(left, %vx : !vs32, %badsh : !vs32) -> !vs32
+      %vr = cir.binop(add, %vd, %vs) : !vs32
+      %ps = cir.ptr_stride %os, %iv : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      %pv = cir.ptr_stride %ov, %iv : (!cir.ptr<!vs32>, !s32i) -> !cir.ptr<!vs32>
+      cir.store %sum, %ps : !s32i, !cir.ptr<!s32i>
+      cir.store %vr, %pv : !vs32, !cir.ptr<!vs32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+}

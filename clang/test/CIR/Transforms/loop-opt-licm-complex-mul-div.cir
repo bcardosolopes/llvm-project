@@ -1,0 +1,200 @@
+// RUN: cir-opt %s --cir-loop-opt="transforms=licm" | FileCheck %s
+//
+// Verifies `-cir-loop-opt="transforms=licm"` hoists loop-invariant integer and
+// IEEE FP `cir.complex.mul` and IEEE FP `cir.complex.div` out of `cir.for`
+// (stripping `nnan`/`ninf` poison fast-math flags on 0-trip speculative hoists),
+// while keeping integer `cir.complex.div` (can divide by zero and trap) and
+// `strictfp` FP complex ops inside `cir.for`.
+
+!s32i = !cir.int<s, 32>
+!f64 = !cir.double
+!f80 = !cir.long_double<!cir.f80>
+!ci32 = !cir.complex<!s32i>
+!cf64 = !cir.complex<!f64>
+!cf80 = !cir.complex<!f80>
+
+module {
+  // 1. Positive: integer `complex.mul`, FP `complex.mul`, and FP `complex.div`
+  //    all hoist before `cir.for` with `nnan`/`ninf` stripped!
+  // CHECK-LABEL: cir.func dso_local @hoist_complex_mul_div
+  // CHECK: cir.complex.mul %arg0, %arg1 range(basic) : !cir.complex<!s32i>
+  // CHECK: cir.complex.mul %arg0, %arg1 range(full) : !cir.complex<!s32i>
+  // CHECK: cir.complex.mul %arg2, %arg3 range(basic) : !cir.complex<!cir.double>
+  // CHECK: cir.complex.div %arg2, %arg3 range(improved) : !cir.complex<!cir.double>
+  // CHECK: cir.complex.div %arg2, %arg3 range(promoted) : !cir.complex<!cir.double>
+  // CHECK: cir.for
+  // CHECK-NOT: cir.complex.mul
+  // CHECK-NOT: cir.complex.div
+  // CHECK: cir.return
+  cir.func dso_local @hoist_complex_mul_div(
+      %a: !ci32, %b: !ci32, %x: !cf64, %y: !cf64,
+      %out_i: !cir.ptr<!ci32>, %out_f: !cir.ptr<!cf64>, %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %mi = cir.complex.mul %a, %b range(basic) : !ci32
+      %mi2 = cir.complex.mul %a, %b range(full) : !ci32
+      %mis = cir.complex.add %mi, %mi2 : !ci32
+      %mf = cir.complex.mul %x, %y range(basic) nnan : !cf64
+      %df = cir.complex.div %x, %y range(improved) ninf : !cf64
+      %dp = cir.complex.div %x, %y range(promoted) : !cf64
+      %sf0 = cir.complex.add %mf, %df : !cf64
+      %sf = cir.complex.add %sf0, %dp : !cf64
+      %pi = cir.ptr_stride %out_i, %iv : (!cir.ptr<!ci32>, !s32i) -> !cir.ptr<!ci32>
+      %pf = cir.ptr_stride %out_f, %iv : (!cir.ptr<!cf64>, !s32i) -> !cir.ptr<!cf64>
+      cir.store %mis, %pi : !ci32, !cir.ptr<!ci32>
+      cir.store %sf, %pf : !cf64, !cir.ptr<!cf64>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 2. Negative: integer `cir.complex.div` MUST stay inside `cir.for`!
+  // CHECK-LABEL: cir.func dso_local @neg_int_complex_div
+  // CHECK-NOT: cir.complex.div
+  // CHECK: cir.for
+  // CHECK: cir.complex.div %arg0, %arg1 range(basic) : !cir.complex<!s32i>
+  // CHECK: cir.return
+  cir.func dso_local @neg_int_complex_div(
+      %a: !ci32, %b: !ci32, %out: !cir.ptr<!ci32>, %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %di = cir.complex.div %a, %b range(basic) : !ci32
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!ci32>, !s32i) -> !cir.ptr<!ci32>
+      cir.store %di, %p : !ci32, !cir.ptr<!ci32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 3. Negative (`strictfp`): FP `complex.mul` & `complex.div` stay in loop!
+  // CHECK-LABEL: cir.func dso_local @neg_strictfp_complex_mul_div
+  // CHECK-NOT: cir.complex.mul
+  // CHECK-NOT: cir.complex.div
+  // CHECK: cir.for
+  // CHECK: cir.complex.mul
+  // CHECK: cir.complex.div
+  // CHECK: cir.return
+  cir.func dso_local @neg_strictfp_complex_mul_div(
+      %x: !cf64, %y: !cf64, %out: !cir.ptr<!cf64>, %n: !s32i)
+      extra(#cir<extra({strictfp})>) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %mf = cir.complex.mul %x, %y range(basic) : !cf64
+      %df = cir.complex.div %x, %y range(basic) : !cf64
+      %sf = cir.complex.add %mf, %df : !cf64
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!cf64>, !s32i) -> !cir.ptr<!cf64>
+      cir.store %sf, %p : !cf64, !cir.ptr<!cf64>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 4. Negative: `range(full)` FP `complex.mul` & `complex.div` stay in loop!
+  // CHECK-LABEL: cir.func dso_local @neg_full_range_complex_mul_div
+  // CHECK-NOT: cir.complex.mul
+  // CHECK-NOT: cir.complex.div
+  // CHECK: cir.for
+  // CHECK: cir.complex.mul %arg0, %arg1 range(full)
+  // CHECK: cir.complex.div %arg0, %arg1 range(full)
+  // CHECK: cir.return
+  cir.func dso_local @neg_full_range_complex_mul_div(
+      %x: !cf64, %y: !cf64, %out: !cir.ptr<!cf64>, %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %mf = cir.complex.mul %x, %y range(full) : !cf64
+      %df = cir.complex.div %x, %y range(full) : !cf64
+      %sf = cir.complex.add %mf, %df : !cf64
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!cf64>, !s32i) -> !cir.ptr<!cf64>
+      cir.store %sf, %p : !cf64, !cir.ptr<!cf64>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 5. Negative: `!cir.long_double` complex mul/div MUST stay inside `cir.for`!
+  // CHECK-LABEL: cir.func dso_local @neg_long_double_complex_mul_div
+  // CHECK-NOT: cir.complex.mul
+  // CHECK-NOT: cir.complex.div
+  // CHECK: cir.for
+  // CHECK: cir.complex.mul %arg0, %arg1 range(basic)
+  // CHECK: cir.complex.div %arg0, %arg1 range(basic)
+  // CHECK: cir.return
+  cir.func dso_local @neg_long_double_complex_mul_div(
+      %x: !cf80, %y: !cf80, %out: !cir.ptr<!cf80>, %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %mf = cir.complex.mul %x, %y range(basic) : !cf80
+      %df = cir.complex.div %x, %y range(basic) : !cf80
+      %sf = cir.complex.add %mf, %df : !cf80
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!cf80>, !s32i) -> !cir.ptr<!cf80>
+      cir.store %sf, %p : !cf80, !cir.ptr<!cf80>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+}

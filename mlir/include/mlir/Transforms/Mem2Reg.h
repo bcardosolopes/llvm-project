@@ -25,11 +25,17 @@ struct Mem2RegStatistics {
 /// Attempts to promote the memory slots of the provided allocators. Iteratively
 /// retries the promotion of all slots as promoting one slot might enable
 /// subsequent promotions. Succeeds if at least one memory slot was promoted.
-LogicalResult
-tryToPromoteMemorySlots(ArrayRef<PromotableAllocationOpInterface> allocators,
-                        OpBuilder &builder, const DataLayout &dataLayout,
-                        DominanceInfo &dominance,
-                        Mem2RegStatistics statistics = {});
+///
+/// `followPromotableChains` no longer changes anything. It chose whether the
+/// liveness and merge-point analysis counted the memory operations reached
+/// through `PromotableOpInterface` chains (e.g. a zero-index GEP), which the
+/// promotion always rewrites as reads and definitions of the slot; without
+/// it a definition in a branch got no merge point. The analysis now always
+/// counts them. The mem2reg pass still accepts `follow-promotable-chains`.
+LogicalResult tryToPromoteMemorySlots(
+    ArrayRef<PromotableAllocationOpInterface> allocators, OpBuilder &builder,
+    const DataLayout &dataLayout, DominanceInfo &dominance,
+    Mem2RegStatistics statistics = {}, bool followPromotableChains = false);
 
 } // namespace mlir
 

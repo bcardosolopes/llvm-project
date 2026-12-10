@@ -1,0 +1,31 @@
+// RUN: cir-opt %s -cir-to-llvm -o - | FileCheck %s
+
+// A load or store of a complex value accesses its parts apart. Each part
+// keeps what the access says of its memory: nontemporal, invariant.
+
+!cf = !cir.complex<!cir.float>
+module {
+  // CHECK-LABEL: llvm.func @load_nontemporal(
+  // CHECK: llvm.load %{{.*}} {alignment = 8 : i64, nontemporal} : !llvm.ptr -> f32
+  // CHECK: llvm.load %{{.*}} {alignment = 4 : i64, nontemporal} : !llvm.ptr -> f32
+  cir.func @load_nontemporal(%p: !cir.ptr<!cf>) -> !cf {
+    %0 = cir.load nontemporal align(8) %p : !cir.ptr<!cf>, !cf
+    cir.return %0 : !cf
+  }
+
+  // CHECK-LABEL: llvm.func @load_invariant(
+  // CHECK: llvm.load %{{.*}} invariant {alignment = 8 : i64} : !llvm.ptr -> f32
+  // CHECK: llvm.load %{{.*}} invariant {alignment = 4 : i64} : !llvm.ptr -> f32
+  cir.func @load_invariant(%p: !cir.ptr<!cf>) -> !cf {
+    %0 = cir.load align(8) %p : !cir.ptr<!cf>, !cf {cir.invariant_load}
+    cir.return %0 : !cf
+  }
+
+  // CHECK-LABEL: llvm.func @store_nontemporal(
+  // CHECK: llvm.store %{{.*}}, %{{.*}} {alignment = 8 : i64, nontemporal} : f32, !llvm.ptr
+  // CHECK: llvm.store %{{.*}}, %{{.*}} {alignment = 4 : i64, nontemporal} : f32, !llvm.ptr
+  cir.func @store_nontemporal(%p: !cir.ptr<!cf>, %v: !cf) {
+    cir.store nontemporal align(8) %v, %p : !cf, !cir.ptr<!cf>
+    cir.return
+  }
+}

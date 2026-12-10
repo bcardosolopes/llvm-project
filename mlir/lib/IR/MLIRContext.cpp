@@ -37,6 +37,8 @@
 #include "llvm/Support/RWMutex.h"
 #include "llvm/Support/ThreadPool.h"
 #include "llvm/Support/raw_ostream.h"
+#include <array>
+#include <atomic>
 #include <memory>
 #include <optional>
 
@@ -257,11 +259,28 @@ public:
   DictionaryAttr emptyDictionaryAttr;
   StringAttr emptyStringAttr;
 
+  /// Whether loading a dialect is disallowed (disallowDialectLoading).
+  std::atomic<bool> dialectLoadingDisallowed{false};
+
   /// Map of string attributes that may reference a dialect, that are awaiting
-  /// that dialect to be loaded.
-  llvm::sys::SmartMutex<true> dialectRefStrAttrMutex;
-  DenseMap<StringRef, SmallVector<StringAttrStorage *>>
+  /// that dialect to be loaded, in shards by the namespace's hash: every new
+  /// string with a dot that names no loaded dialect (a symbol `f.cold`, say)
+  /// is recorded, from as many threads as make them.
+  struct DialectRefStrAttrShard {
+    llvm::sys::SmartMutex<true> mutex;
+    DenseMap<StringRef, SmallVector<StringAttrStorage *>> attrs;
+  };
+  static constexpr size_t numDialectRefStrAttrShards = 64;
+  std::array<DialectRefStrAttrShard, numDialectRefStrAttrShards>
       dialectReferencingStrAttrs;
+  /// Off: every namespace in the first shard, one list under one lock.
+  bool shardedDialectStrings = false;
+  DialectRefStrAttrShard &dialectRefStrAttrShard(StringRef dialectNamespace) {
+    if (!shardedDialectStrings)
+      return dialectReferencingStrAttrs.front();
+    return dialectReferencingStrAttrs[llvm::hash_value(dialectNamespace) %
+                                      numDialectRefStrAttrShards];
+  }
 
   /// A distinct attribute allocator that allocates every time since the
   /// address of the distinct attribute storage serves as unique identifier. The
@@ -477,6 +496,9 @@ MLIRContext::getOrLoadDialect(StringRef dialectNamespace, TypeID dialectID,
   auto dialectIt = impl.loadedDialects.try_emplace(dialectNamespace, nullptr);
 
   if (dialectIt.second) {
+    if (impl.dialectLoadingDisallowed.load(std::memory_order_relaxed))
+      llvm::report_fatal_error("Loading a dialect (" + dialectNamespace +
+                               ") after disallowDialectLoading()");
     LDBG() << "Load new dialect in Context " << dialectNamespace;
 #ifndef NDEBUG
     if (impl.multiThreadedExecutionContext != 0)
@@ -498,11 +520,12 @@ MLIRContext::getOrLoadDialect(StringRef dialectNamespace, TypeID dialectID,
     // Refresh all the identifiers dialect field, this catches cases where a
     // dialect may be loaded after identifier prefixed with this dialect name
     // were already created.
-    auto stringAttrsIt = impl.dialectReferencingStrAttrs.find(dialectNamespace);
-    if (stringAttrsIt != impl.dialectReferencingStrAttrs.end()) {
+    auto &shard = impl.dialectRefStrAttrShard(dialectNamespace);
+    auto stringAttrsIt = shard.attrs.find(dialectNamespace);
+    if (stringAttrsIt != shard.attrs.end()) {
       for (StringAttrStorage *storage : stringAttrsIt->second)
         storage->referencedDialect = dialect;
-      impl.dialectReferencingStrAttrs.erase(stringAttrsIt);
+      shard.attrs.erase(stringAttrsIt);
     }
 
     // Apply any extensions to this newly loaded dialect.
@@ -572,6 +595,10 @@ void MLIRContext::loadAllAvailableDialects() {
     getOrLoadDialect(name);
 }
 
+void MLIRContext::disallowDialectLoading() {
+  impl->dialectLoadingDisallowed.store(true, std::memory_order_relaxed);
+}
+
 llvm::hash_code MLIRContext::getRegistryHash() {
   llvm::hash_code hash(0);
   // Factor in number of loaded dialects, attributes, operations, types.
@@ -594,8 +621,33 @@ void MLIRContext::allowUnregisteredDialects(bool allowing) {
 }
 
 /// Return true if multi-threading is enabled by the context.
+void MLIRContext::setShardedDialectStrings(bool sharded) {
+  if (sharded == impl->shardedDialectStrings)
+    return;
+  // The strings recorded so far move to the shards they now belong to; no
+  // other thread makes or loads anything meanwhile.
+  DenseMap<StringRef, SmallVector<StringAttrStorage *>> recorded;
+  for (auto &shard : impl->dialectReferencingStrAttrs) {
+    for (auto &[name, storages] : shard.attrs)
+      llvm::append_range(recorded[name], storages);
+    shard.attrs.clear();
+  }
+  impl->shardedDialectStrings = sharded;
+  for (auto &[name, storages] : recorded)
+    llvm::append_range(impl->dialectRefStrAttrShard(name).attrs[name],
+                       storages);
+}
+
 bool MLIRContext::isMultithreadingEnabled() {
   return impl->threadingIsEnabled && llvm::llvm_is_multithreaded();
+}
+
+void MLIRContext::clearThreadLocalCaches() {
+  assert(impl->multiThreadedExecutionContext == 0 &&
+         "clearing thread-local caches in a multi-threaded execution context");
+  impl->affineUniquer.clearThreadLocalCaches();
+  impl->attributeUniquer.clearThreadLocalCaches();
+  impl->typeUniquer.clearThreadLocalCaches();
 }
 
 /// Set the flag specifying if multi-threading is disabled by the context.
@@ -1171,9 +1223,13 @@ void StringAttrStorage::initialize(MLIRContext *context) {
   if ((referencedDialect = context->getLoadedDialect(dialectNamePair.first)))
     return;
 
-  MLIRContextImpl &impl = context->getImpl();
-  llvm::sys::SmartScopedLock<true> lock(impl.dialectRefStrAttrMutex);
-  impl.dialectReferencingStrAttrs[dialectNamePair.first].push_back(this);
+  auto &shard =
+      context->getImpl().dialectRefStrAttrShard(dialectNamePair.first);
+  if (context->getImpl().dialectLoadingDisallowed.load(
+          std::memory_order_relaxed))
+    return;
+  llvm::sys::SmartScopedLock<true> lock(shard.mutex);
+  shard.attrs[dialectNamePair.first].push_back(this);
 }
 
 /// Return an empty string.

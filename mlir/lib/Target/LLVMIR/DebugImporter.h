@@ -19,7 +19,10 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/CyclicReplacerCache.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/DebugInfoMetadata.h"
+#include <functional>
 
 namespace mlir {
 class Operation;
@@ -31,7 +34,17 @@ namespace detail {
 
 class DebugImporter {
 public:
-  DebugImporter(ModuleOp mlirModule, bool dropDICompositeTypeElements);
+  /// `getSymbolName` returns the symbol name the import gives a global.
+  DebugImporter(ModuleOp mlirModule,
+                std::function<StringRef(llvm::GlobalValue *)> getSymbolName,
+                bool dropDICompositeTypeElements,
+                bool flatCompositeTypes = false, bool compactLocations = false,
+                bool passImport = false);
+
+  /// With flat composite types, translates in full each composite type that a
+  /// translation so far named, and each one those name, and returns them, each
+  /// with its recId. Without, returns nothing.
+  SmallVector<Attribute> translateCompositeTypes();
 
   /// Translates the given LLVM debug location to an MLIR location.
   Location translateLoc(llvm::DILocation *loc);
@@ -50,6 +63,22 @@ public:
   /// Translates the given LLVM debug metadata to MLIR.
   DINodeAttr translate(llvm::DINode *node);
 
+  /// Translates the nodes of a list, leaving out any that do not translate.
+  SmallVector<DINodeAttr> translateNodes(llvm::MDTuple *nodes);
+
+  /// The scope an imported entity without one gets while the entities of a
+  /// compile unit translate: the unit's file. Null outside that.
+  void setImportScope(llvm::DIFile *file) { importScope = file; }
+
+  /// The globals the template value parameters translated so far name.
+  const SetVector<StringAttr> &getTemplateValueGlobals() const {
+    return templateValueGlobals;
+  }
+
+  /// Translates the given LLVM assignment-tracking identity. Not part of the
+  /// `DINode` dispatch above: `llvm::DIAssignID` derives from `MDNode`.
+  DIAssignIDAttr translate(llvm::DIAssignID *node);
+
   /// Infers the metadata type and translates it to MLIR.
   template <typename DINodeT>
   auto translate(DINodeT *node) {
@@ -60,11 +89,17 @@ public:
   }
 
 private:
+  SetVector<StringAttr> templateValueGlobals;
   /// Translates the given LLVM debug metadata to the corresponding attribute.
   DIBasicTypeAttr translateImpl(llvm::DIBasicType *node);
   DICompileUnitAttr translateImpl(llvm::DICompileUnit *node);
   DICompositeTypeAttr translateImpl(llvm::DICompositeType *node);
   DIDerivedTypeAttr translateImpl(llvm::DIDerivedType *node);
+  DIEnumeratorAttr translateImpl(llvm::DIEnumerator *node);
+  DITemplateTypeParameterAttr
+  translateImpl(llvm::DITemplateTypeParameter *node);
+  DITemplateValueParameterAttr
+  translateImpl(llvm::DITemplateValueParameter *node);
   DIStringTypeAttr translateImpl(llvm::DIStringType *node);
   DIFileAttr translateImpl(llvm::DIFile *node);
   DILabelAttr translateImpl(llvm::DILabel *node);
@@ -88,31 +123,79 @@ private:
   /// null attribute otherwise.
   StringAttr getStringAttrOrNull(llvm::MDString *stringNode);
 
+  /// Translates a debug info `annotations` array. Entries that are not a
+  /// {MDString, MDString-or-constant-integer} pair are dropped.
+  SmallVector<DINodeAttr> translateAnnotations(llvm::DINodeArray annotations);
+
   /// Get the DistinctAttr used to represent `node` if one was already created
   /// for it, or create a new one if not.
   DistinctAttr getOrCreateDistinctID(llvm::DINode *node);
 
+  /// The id of each distinct call site location an inlined location names.
+  DenseMap<llvm::DILocation *, DistinctAttr> inlinedAtIds;
+
   std::optional<DINodeAttr> createRecSelf(llvm::DINode *node);
+
+  /// The recursive id that names `node`, created on first use. With flat
+  /// composite types, a composite type with an ODR identifier is named by the
+  /// identifier and its tag, so that every import of the type names it alike.
+  Attribute getOrCreateRecId(llvm::DINode *node);
+
+  /// Whether `node` is named by its ODR identifier rather than by an id of
+  /// this import.
+  bool isNamedByIdentifier(llvm::DINode *node) const;
 
   /// A mapping between distinct LLVM debug metadata nodes and the corresponding
   /// distinct id attribute.
   DenseMap<llvm::DINode *, DistinctAttr> nodeToDistinctAttr;
 
+  /// A mapping between assignment-tracking identities and their attribute.
+  /// `llvm::DIAssignID` is an `MDNode`, not a `DINode`, so it gets its own
+  /// cache rather than riding the one above. Sharing matters here more than it
+  /// does for the others: assignment tracking works precisely by a store and
+  /// its `#dbg_assign` naming the same identity.
+  DenseMap<llvm::DIAssignID *, DIAssignIDAttr> assignIDToAttr;
+
   /// A mapping between DINodes that are recursive, and their assigned recId.
   /// This is kept so that repeated occurrences of the same node can reuse the
   /// same ID and be deduplicated.
-  DenseMap<llvm::DINode *, DistinctAttr> nodeToRecId;
+  DenseMap<llvm::DINode *, Attribute> nodeToRecId;
 
   CyclicReplacerCache<llvm::DINode *, DINodeAttr> cache;
 
   MLIRContext *context;
   ModuleOp mlirModule;
+  llvm::DIFile *importScope = nullptr;
+
+  /// Returns the symbol name the import gives a global, which for a nameless
+  /// global variable is a generated one.
+  std::function<StringRef(llvm::GlobalValue *)> getSymbolName;
 
   /// An option to control if DICompositeTypes should always be imported without
   /// converting their elements. If set, the option avoids the recursive
   /// traversal of composite type debug information, which can be expensive for
   /// adversarial inputs.
   bool dropDICompositeTypeElements;
+
+  /// Whether a composite type is translated in full only once, as its own
+  /// definition, and is otherwise named by a `rec_self` attribute.
+  bool flatCompositeTypes;
+  /// The composite type whose definition is being translated, until the
+  /// translation starts.
+  llvm::DICompositeType *definingComposite = nullptr;
+  /// The composite types named so far, in the order they were first named.
+  llvm::SetVector<llvm::DICompositeType *> namedComposites;
+  /// The arrays whose base type is being translated to check it.
+  llvm::SmallPtrSet<llvm::DICompositeType *, 4> arraysBeingChecked;
+
+  /// Whether locations carry only what the export reads.
+  bool compactLocations;
+
+  /// The pass import (ModuleImport's `passImport`): a distinct
+  /// DILexicalBlockFile keeps its identity (an `id`), and the import keeps
+  /// `ptr undef` template values and the globals template value parameters
+  /// name.
+  bool passImport;
 };
 
 } // namespace detail

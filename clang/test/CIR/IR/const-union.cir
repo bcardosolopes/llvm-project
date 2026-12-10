@@ -1,0 +1,34 @@
+// RUN: cir-opt %s --verify-roundtrip | FileCheck %s
+
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!u8i = !cir.int<u, 8>
+!rec_U = !cir.record<union "U" {!s32i, !cir.float, !cir.double}>
+!rec_P = !cir.record<union "P" padded {!s8i, !s32i, !cir.array<!u8i x 4>}>
+!rec_W = !cir.record<union "W" {!rec_U, !s64i}>
+!rec_S = !cir.record<struct "S" {!s32i, !rec_U}>
+
+module {
+  cir.global external @u1 = #cir.const_union<1 = #cir.fp<1.0> : !cir.float> : !rec_U
+  // CHECK: cir.global external @u1 = #cir.const_union<1 = #cir.fp<1.000000e+00> : !cir.float> : !rec_U
+
+  cir.global external @z = #cir.const_union<0 = #cir.int<7> : !s32i, zero_padding> : !rec_U
+  // CHECK: cir.global external @z = #cir.const_union<0 = #cir.int<7> : !s32i, zero_padding> : !rec_U
+
+  // The last field of a padded union, before its padding member.
+  cir.global external @p = #cir.const_union<1 = #cir.int<3> : !s32i> : !rec_P
+  // CHECK: cir.global external @p = #cir.const_union<1 = #cir.int<3> : !s32i> : !rec_P
+
+  cir.global external @w = #cir.const_union<0 = #cir.const_union<2 = #cir.fp<2.0> : !cir.double> : !rec_U> : !rec_W
+  // CHECK: cir.global external @w = #cir.const_union<0 = #cir.const_union<2 = #cir.fp<2.000000e+00> : !cir.double> : !rec_U> : !rec_W
+
+  cir.global external @s = #cir.const_record<{#cir.int<1> : !s32i, #cir.const_union<1 = #cir.fp<2.0> : !cir.float> : !rec_U}> : !rec_S
+  // CHECK: cir.global external @s = #cir.const_record<{#cir.int<1> : !s32i, #cir.const_union<1 = #cir.fp<2.000000e+00> : !cir.float> : !rec_U}> : !rec_S
+
+  cir.func @f() -> !rec_U {
+    %0 = cir.const #cir.const_union<1 = #cir.fp<5.0> : !cir.float> : !rec_U
+    cir.return %0 : !rec_U
+  }
+  // CHECK: cir.const #cir.const_union<1 = #cir.fp<5.000000e+00> : !cir.float> : !rec_U
+}

@@ -1,0 +1,39 @@
+// RUN: cir-opt --mlir-very-unsafe-disable-verifier-on-parsing --verify-each=false -cir-flat-cfg-cleanup %s --mlir-print-assume-verified -o - | FileCheck %s
+
+// The lowering runs with the verifier off, so a pass before cir-flat-cfg-cleanup
+// can leave a branch that passes its successor a different number of values
+// than the successor takes. cir-flat-cfg-cleanup leaves such a function as it
+// is: joining the successor to its predecessor would read past the values.
+
+!s32i = !cir.int<s, 32>
+
+module {
+  cir.func private @use(!s32i)
+
+  cir.func @extra_operand(%arg0: !s32i) {
+    cir.br ^bb1(%arg0 : !s32i)
+  ^bb1:
+    cir.call @use(%arg0) : (!s32i) -> ()
+    cir.br ^bb2
+  ^bb2:
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @extra_operand(
+  // CHECK-NEXT:    cir.br ^bb1(%arg0 : !s32i)
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    cir.call @use(%arg0)
+  // CHECK-NEXT:    cir.br ^bb2
+  // CHECK-NEXT:  ^bb2:
+  // CHECK-NEXT:    cir.return
+
+  // A valid function next to it is cleaned up as before.
+  cir.func @valid(%arg0: !s32i) {
+    cir.br ^bb1
+  ^bb1:
+    cir.call @use(%arg0) : (!s32i) -> ()
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @valid(
+  // CHECK-NEXT:    cir.call @use(%arg0)
+  // CHECK-NEXT:    cir.return
+}

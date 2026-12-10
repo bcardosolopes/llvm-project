@@ -1,0 +1,47 @@
+// RUN: cir-opt %s -cir-structured-mem2reg-union-puns \
+// RUN:   -pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg))' \
+// RUN:   -mlir-pass-statistics -mlir-pass-statistics-display=list -o %t.cir \
+// RUN:   2>&1 | FileCheck %s --check-prefix=STATS
+// RUN: FileCheck %s --input-file=%t.cir
+//
+// With -cir-structured-mem2reg-union-puns, the retype of a union local that
+// only puns changes the function even where the promotion after it takes
+// nothing. Here a case nested in an earlier case's scope makes the promotion
+// refuse the whole function, so the retype is the only change, and the pass
+// counts it and keeps no analysis.
+
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!rec_FU = !cir.record<union "FU" {!cir.float, !u32i}>
+
+module {
+  // CHECK-LABEL: cir.func @retype_only(
+  // CHECK:         %[[U:.*]] = cir.alloca !u32i, !cir.ptr<!u32i>, ["u"]
+  // CHECK-NOT:     !rec_FU
+  // CHECK:         cir.switch
+  // CHECK:         %[[B:.*]] = cir.load align(4) %[[U]] : !cir.ptr<!u32i>, !u32i
+  // CHECK:         cir.return %[[B]] : !u32i
+  cir.func @retype_only(%arg0: !cir.float, %k: !s32i) -> !u32i {
+    %0 = cir.alloca !rec_FU, !cir.ptr<!rec_FU>, ["u"] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_FU> -> !cir.ptr<!cir.float>
+    cir.store align(4) %arg0, %1 : !cir.float, !cir.ptr<!cir.float>
+    cir.switch(%k : !s32i) {
+      cir.case(equal, [#cir.int<0> : !s32i]) {
+        cir.scope {
+          cir.case(equal, [#cir.int<1> : !s32i]) {
+            cir.yield
+          }
+        }
+        cir.yield
+      }
+      cir.yield
+    }
+    %2 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_FU> -> !cir.ptr<!u32i>
+    %3 = cir.load align(4) %2 : !cir.ptr<!u32i>, !u32i
+    cir.return %3 : !u32i
+  }
+}
+
+// STATS: StructuredMem2Reg
+// STATS-DAG: (S) 1 refused-function
+// STATS-DAG: (S) 1 retyped-union-puns

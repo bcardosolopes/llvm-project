@@ -1,0 +1,303 @@
+// RUN: cir-opt %s -cir-flatten-cfg -o - | FileCheck %s
+//
+// FlattenCFG gives every `cir.yield` of a region it inlines a branch to the
+// code after the op, not only the yield in the region's last block.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+module {
+  cir.global "private" constant external @_ZTIi : !cir.ptr<!u8i>
+  cir.func private @use(!s32i)
+  cir.func private @__gxx_personality_v0(...) -> i32 attributes {cir.no_proto_attrs}
+  cir.func private @_Z3usei(!s32i)
+  cir.func private @_Z8mayThrowi(!s32i)
+
+  // Inside a loop, a scope whose last block breaks and whose first path
+  // yields goes on to the rest of the loop body. Before, that path branched
+  // back to the condition and skipped the increment.
+  // CHECK-LABEL: cir.func @loop_scope_early_yield(
+  // CHECK:         cir.br ^[[COND:bb[0-9]+]]
+  // CHECK:         %[[DONE:.*]] = cir.cmp(eq
+  // CHECK:         cir.brcond %[[DONE]] ^{{bb[0-9]+}}, ^[[YIELD:bb[0-9]+]]
+  // CHECK:       ^[[YIELD]]:
+  // CHECK-NOT:     cir.br ^[[COND]]
+  // CHECK:         cir.binop(add
+  cir.func @loop_scope_early_yield(%n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.while {
+      %t = cir.const #cir.bool<true> : !cir.bool
+      cir.condition(%t)
+    } do {
+      %v = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %done = cir.cmp(eq, %v, %n) : !s32i, !cir.bool
+      cir.scope {
+        cir.brcond %done ^bb2, ^bb1
+      ^bb1:
+        cir.yield
+      ^bb2:
+        cir.break
+      }
+      %one = cir.const #cir.int<1> : !s32i
+      %w = cir.binop(add, %v, %one) : !s32i
+      cir.store %w, %i : !s32i, !cir.ptr<!s32i>
+      cir.call @use(%w) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // A scope in a loop whose results are used and whose last block breaks
+  // keeps its results through the block after it. Before, the loop
+  // lowering inlined it and erased it while its result was still used.
+  // CHECK-LABEL: cir.func @t2_used_result_scope(
+  // CHECK:         cir.brcond %arg1 ^[[YIELD:bb[0-9]+]], ^{{bb[0-9]+}}
+  // CHECK-NEXT:  ^[[YIELD]]:
+  // CHECK-NEXT:    cir.call @use(%arg0)
+  cir.func @t2_used_result_scope(%n: !s32i, %c: !cir.bool) {
+    cir.while {
+      %t = cir.const #cir.bool<true> : !cir.bool
+      cir.condition(%t)
+    } do {
+      %r = cir.scope {
+        cir.brcond %c ^bb1, ^bb2
+      ^bb1:
+        cir.yield %n : !s32i
+      ^bb2:
+        cir.break
+      } : !s32i
+      cir.call @use(%r) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // The same with a last block that returns.
+  // CHECK-LABEL: cir.func @t31_used_return_scope(
+  // CHECK:         cir.brcond %arg1 ^[[YIELD:bb[0-9]+]], ^{{bb[0-9]+}}
+  // CHECK-NEXT:  ^[[YIELD]]:
+  // CHECK-NEXT:    cir.call @use(%arg0)
+  cir.func @t31_used_return_scope(%n: !s32i, %c: !cir.bool) {
+    cir.while {
+      %t = cir.const #cir.bool<true> : !cir.bool
+      cir.condition(%t)
+    } do {
+      %r = cir.scope {
+        cir.brcond %c ^bb1, ^bb2
+      ^bb1:
+        cir.yield %n : !s32i
+      ^bb2:
+        cir.return
+      } : !s32i
+      cir.call @use(%r) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // A dead scope with an escaping branch inside a `cir.if`: its one yield
+  // branches to the block after it.
+  // CHECK-LABEL: cir.func @t7_escaping_in_if(
+  // CHECK:         cir.brcond %arg1 ^[[YIELD:bb[0-9]+]], ^{{bb[0-9]+}}
+  // CHECK-NEXT:  ^[[YIELD]]:
+  // CHECK-NEXT:    cir.call @use(%arg0)
+  cir.func @t7_escaping_in_if(%n: !s32i, %c: !cir.bool, %d: !cir.bool) {
+    cir.while {
+      %t = cir.const #cir.bool<true> : !cir.bool
+      cir.condition(%t)
+    } do {
+      cir.if %d {
+        %r = cir.scope {
+          cir.brcond %c ^bb1, ^bb2
+        ^bb1:
+          cir.yield %n : !s32i
+        ^bb2:
+          cir.break
+        } : !s32i
+        cir.call @use(%n) : (!s32i) -> ()
+      }
+      %one = cir.const #cir.int<1> : !s32i
+      cir.call @use(%one) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // A dead scope that yields values on two paths: its yields pass nothing to
+  // the block after it, which is a merge point and takes no arguments.
+  // CHECK-LABEL: cir.func @dead_two_value_yields(
+  // CHECK:         cir.brcond %arg2
+  // CHECK:         cir.store %{{.*}}, %0
+  // CHECK-NEXT:    cir.br ^[[AFTER:bb[0-9]+]]{{$}}
+  // CHECK:         cir.store %{{.*}}, %0
+  // CHECK-NEXT:    cir.br ^[[AFTER]]{{$}}
+  // CHECK:       ^[[AFTER]]:  // 2 preds:
+  // CHECK-NEXT:    cir.load %0
+  cir.func @dead_two_value_yields(%n: !s32i, %m: !s32i, %c: !cir.bool, %d: !cir.bool) {
+    %x = cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %x : !s32i, !cir.ptr<!s32i>
+    cir.while {
+      %t = cir.const #cir.bool<true> : !cir.bool
+      cir.condition(%t)
+    } do {
+      %r = cir.scope {
+        cir.brcond %c ^bb1, ^bb2
+      ^bb1:
+        %one = cir.const #cir.int<1> : !s32i
+        cir.store %one, %x : !s32i, !cir.ptr<!s32i>
+        cir.yield %n : !s32i
+      ^bb2:
+        cir.brcond %d ^bb3, ^bb4
+      ^bb3:
+        %two = cir.const #cir.int<2> : !s32i
+        cir.store %two, %x : !s32i, !cir.ptr<!s32i>
+        cir.yield %m : !s32i
+      ^bb4:
+        cir.break
+      } : !s32i
+      %v = cir.load %x : !cir.ptr<!s32i>, !s32i
+      cir.call @use(%v) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // The same scope as the last op of a loop body.
+  // CHECK-LABEL: cir.func @dead_last_in_body(
+  // CHECK:         cir.brcond %arg2
+  // CHECK:         cir.store %{{.*}}, %0
+  // CHECK-NEXT:    cir.br ^[[AFTER:bb[0-9]+]]{{$}}
+  // CHECK:         cir.store %{{.*}}, %0
+  // CHECK-NEXT:    cir.br ^[[AFTER]]{{$}}
+  // CHECK:       ^[[AFTER]]:  // 2 preds:
+  // CHECK-NEXT:    cir.br ^bb1
+  cir.func @dead_last_in_body(%n: !s32i, %m: !s32i, %c: !cir.bool, %d: !cir.bool) -> !s32i {
+    %x = cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %x : !s32i, !cir.ptr<!s32i>
+    cir.while {
+      %v = cir.load %x : !cir.ptr<!s32i>, !s32i
+      %ten = cir.const #cir.int<10> : !s32i
+      %lt = cir.cmp(lt, %v, %ten) : !s32i, !cir.bool
+      cir.condition(%lt)
+    } do {
+      %r = cir.scope {
+        cir.brcond %c ^bb1, ^bb2
+      ^bb1:
+        %v1 = cir.load %x : !cir.ptr<!s32i>, !s32i
+        %one = cir.const #cir.int<1> : !s32i
+        %a1 = cir.binop(add, %v1, %one) : !s32i
+        cir.store %a1, %x : !s32i, !cir.ptr<!s32i>
+        cir.yield %n : !s32i
+      ^bb2:
+        cir.brcond %d ^bb3, ^bb4
+      ^bb3:
+        %v2 = cir.load %x : !cir.ptr<!s32i>, !s32i
+        %two = cir.const #cir.int<2> : !s32i
+        %a2 = cir.binop(add, %v2, %two) : !s32i
+        cir.store %a2, %x : !s32i, !cir.ptr<!s32i>
+        cir.yield %m : !s32i
+      ^bb4:
+        cir.break
+      } : !s32i
+      cir.yield
+    }
+    %res = cir.load %x : !cir.ptr<!s32i>, !s32i
+    cir.return %res : !s32i
+  }
+
+
+  // Each yield of a multi-block ternary region passes its value.
+  // CHECK-LABEL: cir.func @ternary_two_yields(
+  // CHECK:         cir.br ^[[JOIN:bb[0-9]+]](%arg2 : !s32i)
+  // CHECK:         cir.br ^[[JOIN]](%arg3 : !s32i)
+  // CHECK:         cir.br ^[[JOIN]](%arg3 : !s32i)
+  // CHECK:       ^[[JOIN]](%[[R:.*]]: !s32i):
+  // CHECK-NEXT:    cir.return %[[R]]
+  cir.func @ternary_two_yields(%c: !cir.bool, %d: !cir.bool, %a: !s32i, %b: !s32i) -> !s32i {
+    %r = cir.ternary(%c, true {
+      cir.brcond %d ^bb1, ^bb2
+    ^bb1:
+      cir.yield %a : !s32i
+    ^bb2:
+      cir.yield %b : !s32i
+    }, false {
+      cir.yield %b : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.return %r : !s32i
+  }
+
+  // In a try, a multi-block scope that holds an inner try: both of its yields
+  // go on to the code after the scope. Before, the path through the earlier
+  // yield left the try body and skipped `r += 1000`.
+  // CHECK-LABEL: cir.func @scope_in_try(
+  // CHECK:         %[[SEVEN:.*]] = cir.const #cir.int<7> : !s32i
+  // CHECK-NEXT:    cir.store %[[SEVEN]], %{{.*}}
+  // CHECK-NEXT:    cir.br ^[[AFTER:bb[0-9]+]]
+  // CHECK-NEXT:  ^bb{{[0-9]+}}:
+  // CHECK-NEXT:    cir.br ^[[AFTER]]
+  // CHECK-NEXT:  ^[[AFTER]]:
+  // CHECK-NEXT:    cir.const #cir.int<1000>
+  cir.func @scope_in_try(%arg0: !s32i, %arg1: !cir.bool) -> !s32i personality(@__gxx_personality_v0) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["a", init] {alignment = 4 : i64}
+    %1 = cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["c", init] {alignment = 1 : i64}
+    %2 = cir.alloca !s32i, !cir.ptr<!s32i>, ["__retval", return_slot] {alignment = 4 : i64}
+    %3 = cir.alloca !s32i, !cir.ptr<!s32i>, ["r", init] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    cir.store %arg1, %1 : !cir.bool, !cir.ptr<!cir.bool>
+    %4 = cir.const #cir.int<0> : !s32i
+    cir.store align(4) %4, %3 : !s32i, !cir.ptr<!s32i>
+    cir.scope {
+      cir.try {
+        cir.scope {
+          cir.scope {
+            %11 = cir.alloca !s32i, !cir.ptr<!s32i>, ["e"] {alignment = 4 : i64}
+            cir.try {
+              %12 = cir.load align(4) %0 : !cir.ptr<!s32i>, !s32i
+              cir.call exception @_Z8mayThrowi(%12) : (!s32i) -> () cleanup {
+                cir.yield
+              }
+              cir.yield
+            } catch [type #cir.global_view<@_ZTIi> : !cir.ptr<!u8i>] {
+              %12 = cir.catch_param : !cir.ptr<!s32i> {cir.end_catch_nothrow}
+              %13 = cir.load align(4) %12 : !cir.ptr<!s32i>, !s32i
+              cir.store align(4) %13, %11 : !s32i, !cir.ptr<!s32i>
+              %14 = cir.load align(4) %11 : !cir.ptr<!s32i>, !s32i
+              cir.store align(4) %14, %3 : !s32i, !cir.ptr<!s32i>
+              cir.yield
+            } unwind {
+              cir.resume
+            }
+          }
+          %10 = cir.load align(4) %3 : !cir.ptr<!s32i>, !s32i
+          cir.call exception @_Z3usei(%10) : (!s32i) -> ()
+          %c7 = cir.load %1 : !cir.ptr<!cir.bool>, !cir.bool
+          cir.brcond %c7 ^bb1, ^bb2
+        ^bb1:
+          %s7 = cir.const #cir.int<7> : !s32i
+          cir.store %s7, %3 : !s32i, !cir.ptr<!s32i>
+          cir.yield
+        ^bb2:
+          cir.yield
+        }
+        %7 = cir.const #cir.int<1000> : !s32i
+        %8 = cir.load align(4) %3 : !cir.ptr<!s32i>, !s32i
+        %9 = cir.binop(add, %8, %7) nsw : !s32i
+        cir.store align(4) %9, %3 : !s32i, !cir.ptr<!s32i>
+        cir.yield
+      } catch all {
+        %7 = cir.catch_param : !cir.ptr<!void>
+        %8 = cir.const #cir.int<-1> : !s32i
+        cir.store align(4) %8, %3 : !s32i, !cir.ptr<!s32i>
+        cir.yield
+      }
+    }
+    %5 = cir.load align(4) %3 : !cir.ptr<!s32i>, !s32i
+    cir.store %5, %2 : !s32i, !cir.ptr<!s32i>
+    %6 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    cir.return %6 : !s32i
+  }
+}

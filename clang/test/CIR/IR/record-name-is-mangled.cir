@@ -1,0 +1,31 @@
+// RUN: cir-opt %s -o - | FileCheck %s
+// RUN: cir-opt %s -o - | cir-opt -o - | FileCheck %s
+// RUN: cir-opt -emit-bytecode %s | cir-opt | FileCheck %s
+
+// When a record's name is its mangled name (-cir-record-names-mangled),
+// `mangled` prints without the string, and `mangled` without a string reads
+// as the record's name. The bytecode writes the string once.
+
+!s32i = !cir.int<s, 32>
+!rec_A = !cir.record<struct "N2ns1AE" mangled {!s32i}>
+!rec_B = !cir.record<struct "1B" mangled "1B" {!s32i}>
+!rec_H = !cir.record<struct "N12_GLOBAL__N_11HE" mangled local {!s32i}>
+!rec_node = !cir.record<struct "4node" mangled c {!s32i, !cir.ptr<!cir.record<struct "4node">>}>
+!rec_Cbase = !cir.record<struct "1C.base" mangled packed {!s32i}>
+!rec_Other = !cir.record<struct "ns::A" mangled "N2ns1AE" {!s32i}>
+
+module {
+  cir.global external @a = #cir.zero : !rec_A
+  cir.global external @b = #cir.zero : !rec_B
+  cir.global external @h = #cir.zero : !rec_H
+  cir.global external @node = #cir.zero : !rec_node
+  cir.global external @c = #cir.zero : !rec_Cbase
+  cir.global external @other = #cir.zero : !rec_Other
+}
+
+// CHECK-DAG: !cir.record<struct "N2ns1AE" mangled {!s32i}>
+// CHECK-DAG: !cir.record<struct "1B" mangled {!s32i}>
+// CHECK-DAG: !cir.record<struct "N12_GLOBAL__N_11HE" mangled local {!s32i}>
+// CHECK-DAG: !cir.record<struct "4node" mangled c {!s32i, !cir.ptr<!cir.record<struct "4node">>}>
+// CHECK-DAG: !cir.record<struct "1C.base" mangled packed {!s32i}>
+// CHECK-DAG: !cir.record<struct "ns::A" mangled "N2ns1AE" {!s32i}>

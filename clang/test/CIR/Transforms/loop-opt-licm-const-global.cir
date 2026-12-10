@@ -1,0 +1,236 @@
+// RUN: cir-opt %s --cir-loop-opt="transforms=licm" | FileCheck %s
+//
+// Verifies `LoopOpt` LICM hoists non-TLS `cir.get_global`, immutable scalar/
+// vector loads from defined `cir.global constant` symbols (even across opaque
+// calls in the loop body), and dependent pure expression trees, while keeping
+// TLS `cir.get_global`, mutable globals, `extern_weak` / declaration globals,
+// over-aligned loads, and `volatile` loads inside the loop.
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!f32 = !cir.float
+!rec_Cfg = !cir.record<struct "Cfg" {!s32i, !f32}>
+
+module {
+  cir.global "private" constant internal dso_local @kScale = #cir.fp<2.500000e-01> : !f32 {alignment = 4 : i64}
+  cir.global "private" constant internal dso_local @kTable = #cir.const_array<[#cir.fp<1.000000e+00> : !f32, #cir.fp<2.000000e+00> : !f32, #cir.fp<3.000000e+00> : !f32, #cir.fp<4.000000e+00> : !f32]> : !cir.array<!f32 x 4> {alignment = 16 : i64}
+  cir.global "private" constant internal dso_local @kCfg = #cir.const_record<{#cir.int<7> : !s32i, #cir.fp<5.000000e-01> : !f32}> : !rec_Cfg {alignment = 4 : i64}
+  cir.global "private" internal dso_local @gMutable = #cir.fp<1.000000e+00> : !f32 {alignment = 4 : i64}
+  cir.global external tls_dyn @gTls = #cir.int<0> : !s32i {alignment = 4 : i64}
+  cir.global "private" constant external @kDecl : !f32 {alignment = 4 : i64}
+  cir.func private @opaque_call(!s32i)
+
+  // 1. Positive: `cir.get_global @kScale`, `cir.load`, and `scale * factor`
+  //    all hoist iteratively above `cir.for` even with `@opaque_call` inside!
+  // CHECK-LABEL: cir.func dso_local @hoist_const_global_and_expr(
+  // CHECK: cir.get_global @kScale
+  // CHECK: cir.load align(4)
+  // CHECK: cir.binop(mul,
+  // CHECK: cir.for : cond {
+  // CHECK-NOT: cir.get_global @kScale
+  cir.func dso_local @hoist_const_global_and_expr(%out: !cir.ptr<!f32>, %factor: !f32, %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      cir.call @opaque_call(%iv) : (!s32i) -> ()
+      %gp = cir.get_global @kScale : !cir.ptr<!f32>
+      %sc = cir.load align(4) %gp : !cir.ptr<!f32>, !f32
+      %prod = cir.binop(mul, %sc, %factor) : !f32
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+      cir.store %prod, %p : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nxt, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 2. Negative: mutable global `@gMutable` address may hoist, but load MUST stay!
+  // CHECK-LABEL: cir.func dso_local @keep_mutable_global_load(
+  // CHECK: cir.get_global @gMutable
+  // CHECK-NOT: cir.load align(4)
+  // CHECK: cir.for : cond {
+  // CHECK: } body {
+  // CHECK: cir.load align(4)
+  cir.func dso_local @keep_mutable_global_load(%out: !cir.ptr<!f32>, %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      cir.call @opaque_call(%iv) : (!s32i) -> ()
+      %gp = cir.get_global @gMutable : !cir.ptr<!f32>
+      %v = cir.load align(4) %gp : !cir.ptr<!f32>, !f32
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+      cir.store %v, %p : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nxt, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 3. Negative: TLS `cir.get_global @gTls` MUST NOT hoist (coroutine thread migration)!
+  // CHECK-LABEL: cir.func dso_local @keep_tls_get_global(
+  // CHECK-NOT: cir.get_global @gTls
+  // CHECK: cir.for : cond {
+  // CHECK: cir.get_global @gTls
+  cir.func dso_local @keep_tls_get_global(%out: !cir.ptr<!s32i>, %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      cir.call @opaque_call(%iv) : (!s32i) -> ()
+      %gp = cir.get_global @gTls : !cir.ptr<!s32i>
+      %v = cir.load align(4) %gp : !cir.ptr<!s32i>, !s32i
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      cir.store %v, %p : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nxt, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 4. Negative: over-aligned load (`align(16)` on `align(4)` global) & volatile
+  //    load MUST NOT hoist!
+  // CHECK-LABEL: cir.func dso_local @keep_overaligned_and_volatile(
+  // CHECK: cir.get_global @kScale
+  // CHECK-NOT: cir.load
+  // CHECK: cir.for : cond {
+  // CHECK: cir.load align(16)
+  // CHECK: cir.load volatile align(4)
+  cir.func dso_local @keep_overaligned_and_volatile(%out: !cir.ptr<!f32>, %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %gp = cir.get_global @kScale : !cir.ptr<!f32>
+      %a = cir.load align(16) %gp : !cir.ptr<!f32>, !f32
+      %b = cir.load volatile align(4) %gp : !cir.ptr<!f32>, !f32
+      %sum = cir.binop(add, %a, %b) : !f32
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+      cir.store %sum, %p : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nxt, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 5. Positive: constant-indexed array element (`kTable[2]`) & struct member
+  //    (`kCfg.scale`) both hoist iteratively across `@opaque_call`!
+  // CHECK-LABEL: cir.func dso_local @hoist_const_array_and_member(
+  // CHECK: cir.get_global @kTable
+  // CHECK: cir.get_global @kCfg
+  // CHECK: cir.load align(4)
+  // CHECK: cir.load align(4)
+  // CHECK: cir.binop(add,
+  // CHECK: cir.for : cond {
+  // CHECK-NOT: cir.get_global @kTable
+  // CHECK-NOT: cir.get_global @kCfg
+  cir.func dso_local @hoist_const_array_and_member(%out: !cir.ptr<!f32>, %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      cir.call @opaque_call(%iv) : (!s32i) -> ()
+      %gt = cir.get_global @kTable : !cir.ptr<!cir.array<!f32 x 4>>
+      %dp = cir.cast array_to_ptrdecay %gt : !cir.ptr<!cir.array<!f32 x 4>> -> !cir.ptr<!f32>
+      %c2 = cir.const #cir.int<2> : !s64i
+      %ep = cir.ptr_stride %dp, %c2 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+      %tv = cir.load align(4) %ep : !cir.ptr<!f32>, !f32
+      %gc = cir.get_global @kCfg : !cir.ptr<!rec_Cfg>
+      %mp = cir.get_member %gc[1] {name = "scale"} : !cir.ptr<!rec_Cfg> -> !cir.ptr<!f32>
+      %mv = cir.load align(4) %mp : !cir.ptr<!f32>, !f32
+      %sum = cir.binop(add, %tv, %mv) : !f32
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+      cir.store %sum, %p : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nxt, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 6. Negative: out-of-bounds constant array index (`kTable[10]`) MUST NOT hoist!
+  // CHECK-LABEL: cir.func dso_local @keep_oob_const_array_load(
+  // CHECK: cir.get_global @kTable
+  // CHECK: cir.cast array_to_ptrdecay
+  // CHECK-NOT: cir.load align(4)
+  // CHECK: cir.for : cond {
+  // CHECK: cir.ptr_stride
+  // CHECK: cir.load align(4)
+  cir.func dso_local @keep_oob_const_array_load(%out: !cir.ptr<!f32>, %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %gt = cir.get_global @kTable : !cir.ptr<!cir.array<!f32 x 4>>
+      %dp = cir.cast array_to_ptrdecay %gt : !cir.ptr<!cir.array<!f32 x 4>> -> !cir.ptr<!f32>
+      %c10 = cir.const #cir.int<10> : !s64i
+      %ep = cir.ptr_stride %dp, %c10 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+      %tv = cir.load align(4) %ep : !cir.ptr<!f32>, !f32
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+      cir.store %tv, %p : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nxt, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+}

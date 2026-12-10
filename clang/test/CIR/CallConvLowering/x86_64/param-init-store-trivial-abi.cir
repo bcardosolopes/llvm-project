@@ -1,0 +1,96 @@
+// RUN: cir-opt %s -cir-call-conv-lowering -o %t.cir
+// RUN: FileCheck %s --input-file=%t.cir
+// RUN: cir-translate --cir-to-llvmir %t.cir -o %t.ll
+// RUN: opt -passes=verify -disable-output %t.ll
+
+// A record parameter after a `[[clang::trivial_abi]]` parameter with a
+// destructor: CIRGen puts its store in that parameter's cleanup scope and
+// computes the address of one of its members before the scope. The address
+// is not an access, so the parameter's local still moves onto the new slot
+// and nothing is copied, as before the init-store guards.
+
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!void = !cir.void
+!rec_TA = !cir.record<struct "TA" {!s32i}>
+!rec_T8 = !cir.record<struct "T8" {!s32i, !s32i}>
+module attributes {cir.triple = "x86_64-unknown-linux-gnu",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @use(!rec_T8)
+  cir.func private @hb(!cir.ptr<!void>, !u32i)
+  cir.func private @destroyTA(!cir.ptr<!rec_TA>)
+  cir.func private @__gxx_personality_v0(...) -> !s32i
+
+  // CIRGen of `void d6(TA t, T8 x) { use(x); x.a += 5; use(x); }`.
+  // CHECK-LABEL: cir.func @d6(
+  // CHECK-NOT: param.entry
+  // CHECK-NOT: ["x", init]
+  // CHECK: cir.return
+  cir.func @d6(%arg0: !rec_TA, %arg1: !rec_T8) personality(@__gxx_personality_v0) {
+    %0 = cir.alloca !rec_TA, !cir.ptr<!rec_TA>, ["t", init] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_T8, !cir.ptr<!rec_T8>, ["x", init] {alignment = 4 : i64}
+    %2 = cir.alloca !rec_T8, !cir.ptr<!rec_T8>, ["agg.tmp0"] {alignment = 4 : i64}
+    %3 = cir.alloca !rec_T8, !cir.ptr<!rec_T8>, ["agg.tmp1"] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !rec_TA, !cir.ptr<!rec_TA>
+    %4 = cir.const #cir.int<5> : !s32i
+    %5 = cir.get_member %1[0] {name = "a"} : !cir.ptr<!rec_T8> -> !cir.ptr<!s32i>
+    cir.cleanup.scope {
+      cir.store %arg1, %1 : !rec_T8, !cir.ptr<!rec_T8>
+      cir.copy %1 to %2 : !cir.ptr<!rec_T8>
+      %6 = cir.load align(4) %2 : !cir.ptr<!rec_T8>, !rec_T8
+      cir.call exception @use(%6) : (!rec_T8) -> ()
+      %7 = cir.load align(4) %5 : !cir.ptr<!s32i>, !s32i
+      %8 = cir.binop(add, %7, %4) nsw : !s32i
+      cir.store align(4) %8, %5 : !s32i, !cir.ptr<!s32i>
+      cir.copy %1 to %3 : !cir.ptr<!rec_T8>
+      %9 = cir.load align(4) %3 : !cir.ptr<!rec_T8>, !rec_T8
+      cir.call exception @use(%9) : (!rec_T8) -> ()
+      cir.yield
+    } cleanup {
+      cir.call @destroyTA(%0) nothrow : (!cir.ptr<!rec_TA>) -> ()
+      cir.yield
+    }
+    cir.call @destroyTA(%0) nothrow : (!cir.ptr<!rec_TA>) -> ()
+    cir.return
+  }
+
+  // `void d1(TA t, T8 x) { T8 y = x; y.a += 5; use(y); use(x); hb(&t.v, 4); }`
+  // after the forwarding keys, which compute more member addresses before the
+  // cleanup scope.
+  // CHECK-LABEL: cir.func @d1(
+  // CHECK-NOT: param.entry
+  // CHECK-NOT: ["x", init]
+  // CHECK: cir.return
+  cir.func @d1(%arg0: !rec_TA, %arg1: !rec_T8) personality(@__gxx_personality_v0) {
+    %0 = cir.const #cir.int<4> : !u32i
+    %1 = cir.const #cir.int<5> : !s32i
+    %2 = cir.alloca !rec_TA, !cir.ptr<!rec_TA>, ["t", init] {alignment = 4 : i64}
+    %3 = cir.alloca !rec_T8, !cir.ptr<!rec_T8>, ["x", init] {alignment = 4 : i64}
+    %4 = cir.alloca !rec_T8, !cir.ptr<!rec_T8>, ["y", init] {alignment = 4 : i64}
+    cir.store %arg0, %2 : !rec_TA, !cir.ptr<!rec_TA>
+    %5 = cir.get_member %4[0] {name = "a"} : !cir.ptr<!rec_T8> -> !cir.ptr<!s32i>
+    %6 = cir.get_member %2[0] {name = "v"} : !cir.ptr<!rec_TA> -> !cir.ptr<!s32i>
+    %7 = cir.cast bitcast %6 : !cir.ptr<!s32i> -> !cir.ptr<!void>
+    %8 = cir.get_member %3[0] {name = "a"} : !cir.ptr<!rec_T8> -> !cir.ptr<!s32i>
+    cir.cleanup.scope {
+      cir.store %arg1, %3 : !rec_T8, !cir.ptr<!rec_T8>
+      cir.lifetime.start %4 : !cir.ptr<!rec_T8>
+      cir.copy %3 to %4 : !cir.ptr<!rec_T8>
+      %9 = cir.load align(4) %8 : !cir.ptr<!s32i>, !s32i
+      %10 = cir.binop(add, %9, %1) nsw : !s32i
+      cir.store align(4) %10, %5 : !s32i, !cir.ptr<!s32i>
+      %11 = cir.load align(4) %4 : !cir.ptr<!rec_T8>, !rec_T8
+      cir.call exception @use(%11) : (!rec_T8) -> ()
+      %12 = cir.load align(4) %3 : !cir.ptr<!rec_T8>, !rec_T8
+      cir.call exception @use(%12) : (!rec_T8) -> ()
+      cir.call @hb(%7, %0) : (!cir.ptr<!void>, !u32i) -> ()
+      cir.lifetime.end %4 : !cir.ptr<!rec_T8>
+      cir.yield
+    } cleanup {
+      cir.call @destroyTA(%2) nothrow : (!cir.ptr<!rec_TA>) -> ()
+      cir.yield
+    }
+    cir.call @destroyTA(%2) nothrow : (!cir.ptr<!rec_TA>) -> ()
+    cir.return
+  }
+}

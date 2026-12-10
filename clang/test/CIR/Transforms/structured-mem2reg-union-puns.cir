@@ -1,0 +1,298 @@
+// RUN: cir-opt %s -cir-structured-mem2reg-union-puns -pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg))' -o - | FileCheck %s
+// RUN: cir-opt %s -cir-structured-mem2reg-union-puns -pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg),cir-structured-inline{policy=slot-a},cir.func(cir-structured-mem2reg),cir.func(cir-peephole))' -o - | FileCheck %s --check-prefix=SELECT
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg))' -o - | FileCheck %s --check-prefix=OFF
+// RUN: cir-opt %s -cir-structured-mem2reg-union-puns -pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg),cir-hoist-allocas,cir-flatten-cfg)' --verify-each -o /dev/null
+//
+// With -cir-structured-mem2reg-union-puns, a union local that only puns
+// between integer and floating-point members of its own size takes an
+// integer type of that size, and cir-structured-mem2reg promotes it. A
+// leading auto-init memset of zero becomes a store of zero. XNNPACK's fp16
+// helpers read a float's bits this way; promoted before the inliner, both
+// arms of their ternary inline a bitcast, which cir-peephole makes a
+// cir.select. Any other use of the union keeps it.
+
+!s32i = !cir.int<s, 32>
+!void = !cir.void
+!u16i = !cir.int<u, 16>
+!u24i = !cir.int<u, 24>
+!u32i = !cir.int<u, 32>
+!u64i = !cir.int<u, 64>
+!rec_FU = !cir.record<union "FU" {!cir.float, !u32i}>
+!rec_SF = !cir.record<union "SF" {!s32i, !cir.float}>
+!rec_DU = !cir.record<union "DU" {!cir.double, !u64i}>
+!rec_MS = !cir.record<union "MS" {!u32i, !u16i}>
+!rec_P = !cir.record<struct "P" {!u16i, !u16i}>
+!rec_RM = !cir.record<union "RM" {!cir.float, !rec_P}>
+!rec_BI = !cir.record<union "BI" {!u24i, !cir.float}>
+
+module {
+  cir.func private @take(!cir.ptr<!rec_FU>)
+
+  // fp32_to_bits: the memset, the store of the float and the load of the
+  // bits become one bitcast.
+  // CHECK-LABEL: cir.func @float_to_bits(
+  // CHECK-NOT:     cir.alloca
+  // CHECK-NOT:     cir.libc.memset
+  // CHECK:         %[[B:.*]] = cir.cast bitcast %arg0 : !cir.float -> !u32i
+  // CHECK-NEXT:    cir.return %[[B]] : !u32i
+  // OFF-LABEL:   cir.func @float_to_bits(
+  // OFF:           cir.alloca !rec_FU
+  // OFF:           cir.libc.memset
+  // OFF:           cir.get_member
+  cir.func @float_to_bits(%arg0: !cir.float) -> !u32i {
+    %f = cir.alloca !cir.float, !cir.ptr<!cir.float>, ["f", init] {alignment = 4 : i64}
+    %0 = cir.alloca !rec_FU, !cir.ptr<!rec_FU>, ["u", init] {alignment = 4 : i64}
+    cir.store %arg0, %f : !cir.float, !cir.ptr<!cir.float>
+    cir.lifetime.start %0 : !cir.ptr<!rec_FU>
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_FU> -> !cir.ptr<!void>
+    %2 = cir.const #cir.int<4> : !u32i
+    %3 = cir.const #cir.int<0> : !s32i
+    cir.libc.memset %2 bytes from %1 set to %3 {cir.auto_init} : !cir.ptr<!void>, !s32i, !u32i
+    %4 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_FU> -> !cir.ptr<!cir.float>
+    %l = cir.load align(4) %f : !cir.ptr<!cir.float>, !cir.float
+    cir.store align(4) %l, %4 : !cir.float, !cir.ptr<!cir.float>
+    %5 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_FU> -> !cir.ptr<!u32i>
+    %6 = cir.load align(4) %5 : !cir.ptr<!u32i>, !u32i
+    cir.lifetime.end %0 : !cir.ptr<!rec_FU>
+    cir.return %6 : !u32i
+  }
+
+  // A member read before any store reads the auto-init zero.
+  // CHECK-LABEL: cir.func @read_zero(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         %[[Z:.*]] = cir.const #cir.int<0> : !u32i
+  // CHECK:         %[[F:.*]] = cir.cast bitcast %[[Z]] : !u32i -> !cir.float
+  // CHECK:         cir.return %[[F]] : !cir.float
+  cir.func @read_zero() -> !cir.float {
+    %0 = cir.alloca !rec_FU, !cir.ptr<!rec_FU>, ["u", init] {alignment = 4 : i64}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_FU> -> !cir.ptr<!void>
+    %2 = cir.const #cir.int<4> : !u32i
+    %3 = cir.const #cir.int<0> : !s32i
+    cir.libc.memset %2 bytes from %1 set to %3 {cir.auto_init} : !cir.ptr<!void>, !s32i, !u32i
+    %4 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_FU> -> !cir.ptr<!cir.float>
+    %5 = cir.load align(4) %4 : !cir.ptr<!cir.float>, !cir.float
+    cir.return %5 : !cir.float
+  }
+
+  // fp16_ieee_to_fp32_value's ternary: each arm calls fp32_to_bits. The
+  // helper's union is promoted before the inliner runs, so each arm inlines
+  // one bitcast, and cir-peephole speculates the two into a select.
+  // CHECK-LABEL: cir.func {{.*}} @fp32_to_bits(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.cast bitcast %arg0 : !cir.float -> !u32i
+  // SELECT-LABEL: cir.func @ternary(
+  // SELECT-NOT:    cir.ternary
+  // SELECT:        %[[A:.*]] = cir.load align(4) %arg1
+  // SELECT:        %[[B:.*]] = cir.load align(4) %arg2
+  // SELECT-DAG:    %[[T:.*]] = cir.cast bitcast %[[A]] : !cir.float -> !u32i
+  // SELECT-DAG:    %[[E:.*]] = cir.cast bitcast %[[B]] : !cir.float -> !u32i
+  // SELECT:        %[[S:.*]] = cir.select if %arg0 then %[[T]] else %[[E]]
+  // SELECT:        cir.return %[[S]] : !u32i
+  // OFF-LABEL:   cir.func {{.*}} @fp32_to_bits(
+  // OFF:           cir.alloca !rec_FU
+  // OFF-LABEL:   cir.func @ternary(
+  // OFF:           cir.ternary
+  cir.func inline_hint internal private dso_local @fp32_to_bits(%arg0: !cir.float) -> !u32i {
+    %f = cir.alloca !cir.float, !cir.ptr<!cir.float>, ["f", init] {alignment = 4 : i64}
+    %0 = cir.alloca !rec_FU, !cir.ptr<!rec_FU>, ["fp32", init] {alignment = 4 : i64}
+    cir.store %arg0, %f : !cir.float, !cir.ptr<!cir.float>
+    cir.lifetime.start %0 : !cir.ptr<!rec_FU>
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_FU> -> !cir.ptr<!void>
+    %2 = cir.const #cir.int<4> : !u32i
+    %3 = cir.const #cir.int<0> : !s32i
+    cir.libc.memset %2 bytes from %1 set to %3 {cir.auto_init} : !cir.ptr<!void>, !s32i, !u32i
+    %4 = cir.get_member %0[0] {name = "as_value"} : !cir.ptr<!rec_FU> -> !cir.ptr<!cir.float>
+    %5 = cir.load align(4) %f : !cir.ptr<!cir.float>, !cir.float
+    cir.store align(4) %5, %4 : !cir.float, !cir.ptr<!cir.float>
+    %6 = cir.get_member %0[1] {name = "as_bits"} : !cir.ptr<!rec_FU> -> !cir.ptr<!u32i>
+    %7 = cir.load align(4) %6 : !cir.ptr<!u32i>, !u32i
+    cir.lifetime.end %0 : !cir.ptr<!rec_FU>
+    cir.return %7 : !u32i
+  }
+
+  cir.func @ternary(%arg0: !cir.bool, %arg1: !cir.ptr<!cir.float>, %arg2: !cir.ptr<!cir.float>) -> !u32i {
+    %a = cir.load align(4) %arg1 : !cir.ptr<!cir.float>, !cir.float
+    %b = cir.load align(4) %arg2 : !cir.ptr<!cir.float>, !cir.float
+    %0 = cir.ternary(%arg0, true {
+      %1 = cir.call @fp32_to_bits(%a) : (!cir.float) -> !u32i
+      cir.yield %1 : !u32i
+    }, false {
+      %1 = cir.call @fp32_to_bits(%b) : (!cir.float) -> !u32i
+      cir.yield %1 : !u32i
+    }) : (!cir.bool) -> !u32i
+    cir.return %0 : !u32i
+  }
+
+  // A signed integer member is read with an integral cast of the unsigned
+  // local, which keeps its bits.
+  // CHECK-LABEL: cir.func @signed_member(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         %[[V:.*]] = cir.load align(4) %arg0
+  // CHECK:         %[[B:.*]] = cir.cast bitcast %[[V]] : !cir.float -> !u32i
+  // CHECK:         %[[S:.*]] = cir.cast integral %[[B]] : !u32i -> !s32i
+  // CHECK:         cir.return %[[S]] : !s32i
+  cir.func @signed_member(%arg0: !cir.ptr<!cir.float>) -> !s32i {
+    %0 = cir.alloca !rec_SF, !cir.ptr<!rec_SF>, ["u"] {alignment = 4 : i64}
+    %v = cir.load align(4) %arg0 : !cir.ptr<!cir.float>, !cir.float
+    %1 = cir.get_member %0[1] {name = "f"} : !cir.ptr<!rec_SF> -> !cir.ptr<!cir.float>
+    cir.store align(4) %v, %1 : !cir.float, !cir.ptr<!cir.float>
+    %2 = cir.get_member %0[0] {name = "s"} : !cir.ptr<!rec_SF> -> !cir.ptr<!s32i>
+    %3 = cir.load align(4) %2 : !cir.ptr<!s32i>, !s32i
+    cir.return %3 : !s32i
+  }
+
+  // 64 bits, without auto-init.
+  // CHECK-LABEL: cir.func @double_bits(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         %[[V:.*]] = cir.load align(8) %arg0
+  // CHECK:         cir.cast bitcast %[[V]] : !cir.double -> !u64i
+  cir.func @double_bits(%arg0: !cir.ptr<!cir.double>) -> !u64i {
+    %0 = cir.alloca !rec_DU, !cir.ptr<!rec_DU>, ["u"] {alignment = 8 : i64}
+    %v = cir.load align(8) %arg0 : !cir.ptr<!cir.double>, !cir.double
+    %1 = cir.get_member %0[0] {name = "d"} : !cir.ptr<!rec_DU> -> !cir.ptr<!cir.double>
+    cir.store align(8) %v, %1 : !cir.double, !cir.ptr<!cir.double>
+    %2 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_DU> -> !cir.ptr<!u64i>
+    %3 = cir.load align(8) %2 : !cir.ptr<!u64i>, !u64i
+    cir.return %3 : !u64i
+  }
+
+  // Members of different sizes: a narrow store leaves bits a wide load reads.
+  // CHECK-LABEL: cir.func @mixed_sizes(
+  // CHECK:         cir.alloca !rec_MS
+  cir.func @mixed_sizes(%arg0: !u16i) -> !u32i {
+    %0 = cir.alloca !rec_MS, !cir.ptr<!rec_MS>, ["u"] {alignment = 4 : i64}
+    %1 = cir.get_member %0[1] {name = "h"} : !cir.ptr<!rec_MS> -> !cir.ptr<!u16i>
+    cir.store align(4) %arg0, %1 : !u16i, !cir.ptr<!u16i>
+    %2 = cir.get_member %0[0] {name = "w"} : !cir.ptr<!rec_MS> -> !cir.ptr<!u32i>
+    %3 = cir.load align(4) %2 : !cir.ptr<!u32i>, !u32i
+    cir.return %3 : !u32i
+  }
+
+  // A record member, even one of the union's size.
+  // CHECK-LABEL: cir.func @record_member(
+  // CHECK:         cir.alloca !rec_RM
+  cir.func @record_member(%arg0: !cir.float) -> !cir.float {
+    %0 = cir.alloca !rec_RM, !cir.ptr<!rec_RM>, ["u"] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "f"} : !cir.ptr<!rec_RM> -> !cir.ptr<!cir.float>
+    cir.store align(4) %arg0, %1 : !cir.float, !cir.ptr<!cir.float>
+    %2 = cir.load align(4) %1 : !cir.ptr<!cir.float>, !cir.float
+    cir.return %2 : !cir.float
+  }
+
+  // An integer member narrower than its storage: a 24-bit integer fills
+  // only 24 of the union's 32 bits.
+  // CHECK-LABEL: cir.func @narrow_int_member(
+  // CHECK:         cir.alloca !rec_BI
+  cir.func @narrow_int_member(%arg0: !cir.ptr<!cir.float>) -> !u24i {
+    %0 = cir.alloca !rec_BI, !cir.ptr<!rec_BI>, ["u"] {alignment = 4 : i64}
+    %v = cir.load align(4) %arg0 : !cir.ptr<!cir.float>, !cir.float
+    %1 = cir.get_member %0[1] {name = "f"} : !cir.ptr<!rec_BI> -> !cir.ptr<!cir.float>
+    cir.store align(4) %v, %1 : !cir.float, !cir.ptr<!cir.float>
+    %2 = cir.get_member %0[0] {name = "b"} : !cir.ptr<!rec_BI> -> !cir.ptr<!u24i>
+    %3 = cir.load align(4) %2 : !cir.ptr<!u24i>, !u24i
+    cir.return %3 : !u24i
+  }
+
+  // A load of the whole union.
+  // CHECK-LABEL: cir.func @whole_load(
+  // CHECK:         cir.alloca !rec_FU
+  cir.func @whole_load(%arg0: !cir.float) -> !rec_FU {
+    %0 = cir.alloca !rec_FU, !cir.ptr<!rec_FU>, ["u"] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_FU> -> !cir.ptr<!cir.float>
+    cir.store align(4) %arg0, %1 : !cir.float, !cir.ptr<!cir.float>
+    %2 = cir.load align(4) %0 : !cir.ptr<!rec_FU>, !rec_FU
+    cir.return %2 : !rec_FU
+  }
+
+  // The address escapes to a call.
+  // CHECK-LABEL: cir.func @escapes(
+  // CHECK:         cir.alloca !rec_FU
+  cir.func @escapes(%arg0: !cir.float) -> !u32i {
+    %0 = cir.alloca !rec_FU, !cir.ptr<!rec_FU>, ["u"] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_FU> -> !cir.ptr<!cir.float>
+    cir.store align(4) %arg0, %1 : !cir.float, !cir.ptr<!cir.float>
+    cir.call @take(%0) : (!cir.ptr<!rec_FU>) -> ()
+    %2 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_FU> -> !cir.ptr<!u32i>
+    %3 = cir.load align(4) %2 : !cir.ptr<!u32i>, !u32i
+    cir.return %3 : !u32i
+  }
+
+  // A copy of the whole union.
+  // CHECK-LABEL: cir.func @copy(
+  // CHECK:         cir.alloca !rec_FU, !cir.ptr<!rec_FU>, ["u"]
+  cir.func @copy(%arg0: !cir.float, %arg1: !cir.ptr<!rec_FU>) {
+    %0 = cir.alloca !rec_FU, !cir.ptr<!rec_FU>, ["u"] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_FU> -> !cir.ptr<!cir.float>
+    cir.store align(4) %arg0, %1 : !cir.float, !cir.ptr<!cir.float>
+    cir.copy %0 to %arg1 : !cir.ptr<!rec_FU>
+    cir.return
+  }
+
+  // A memset of part of the union.
+  // CHECK-LABEL: cir.func @partial_memset(
+  // CHECK:         cir.alloca !rec_FU
+  cir.func @partial_memset(%arg0: !cir.float) -> !u32i {
+    %0 = cir.alloca !rec_FU, !cir.ptr<!rec_FU>, ["u", init] {alignment = 4 : i64}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_FU> -> !cir.ptr<!void>
+    %2 = cir.const #cir.int<2> : !u32i
+    %3 = cir.const #cir.int<0> : !s32i
+    cir.libc.memset %2 bytes from %1 set to %3 {cir.auto_init} : !cir.ptr<!void>, !s32i, !u32i
+    %4 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_FU> -> !cir.ptr<!u32i>
+    %5 = cir.load align(4) %4 : !cir.ptr<!u32i>, !u32i
+    cir.return %5 : !u32i
+  }
+
+  // The auto-init memset runs after a member store.
+  // CHECK-LABEL: cir.func @memset_after_store(
+  // CHECK:         cir.alloca !rec_FU
+  cir.func @memset_after_store(%arg0: !cir.float) -> !u32i {
+    %0 = cir.alloca !rec_FU, !cir.ptr<!rec_FU>, ["u", init] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_FU> -> !cir.ptr<!cir.float>
+    cir.store align(4) %arg0, %1 : !cir.float, !cir.ptr<!cir.float>
+    %2 = cir.cast bitcast %0 : !cir.ptr<!rec_FU> -> !cir.ptr<!void>
+    %3 = cir.const #cir.int<4> : !u32i
+    %4 = cir.const #cir.int<0> : !s32i
+    cir.libc.memset %3 bytes from %2 set to %4 {cir.auto_init} : !cir.ptr<!void>, !s32i, !u32i
+    %5 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_FU> -> !cir.ptr<!u32i>
+    %6 = cir.load align(4) %5 : !cir.ptr<!u32i>, !u32i
+    cir.return %6 : !u32i
+  }
+
+  // A memset the program wrote, not an auto-init.
+  // CHECK-LABEL: cir.func @user_memset(
+  // CHECK:         cir.alloca !rec_FU
+  cir.func @user_memset() -> !u32i {
+    %0 = cir.alloca !rec_FU, !cir.ptr<!rec_FU>, ["u"] {alignment = 4 : i64}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_FU> -> !cir.ptr<!void>
+    %2 = cir.const #cir.int<4> : !u32i
+    %3 = cir.const #cir.int<0> : !s32i
+    cir.libc.memset %2 bytes from %1 set to %3 : !cir.ptr<!void>, !s32i, !u32i
+    %4 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_FU> -> !cir.ptr<!u32i>
+    %5 = cir.load align(4) %4 : !cir.ptr<!u32i>, !u32i
+    cir.return %5 : !u32i
+  }
+
+  // A volatile member access.
+  // CHECK-LABEL: cir.func @volatile_load(
+  // CHECK:         cir.alloca !rec_FU
+  cir.func @volatile_load(%arg0: !cir.float) -> !u32i {
+    %0 = cir.alloca !rec_FU, !cir.ptr<!rec_FU>, ["u"] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_FU> -> !cir.ptr<!cir.float>
+    cir.store align(4) %arg0, %1 : !cir.float, !cir.ptr<!cir.float>
+    %2 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_FU> -> !cir.ptr<!u32i>
+    %3 = cir.load volatile align(4) %2 : !cir.ptr<!u32i>, !u32i
+    cir.return %3 : !u32i
+  }
+
+  // An atomic member access.
+  // CHECK-LABEL: cir.func @atomic_load(
+  // CHECK:         cir.alloca !rec_FU
+  cir.func @atomic_load(%arg0: !cir.float) -> !u32i {
+    %0 = cir.alloca !rec_FU, !cir.ptr<!rec_FU>, ["u"] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_FU> -> !cir.ptr<!cir.float>
+    cir.store align(4) %arg0, %1 : !cir.float, !cir.ptr<!cir.float>
+    %2 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_FU> -> !cir.ptr<!u32i>
+    %3 = cir.load align(4) syncscope(system) atomic(relaxed) %2 : !cir.ptr<!u32i>, !u32i
+    cir.return %3 : !u32i
+  }
+}

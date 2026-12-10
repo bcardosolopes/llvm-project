@@ -1,0 +1,84 @@
+// A local holds its name only until an externally visible symbol of that name
+// arrives. It then takes a new name before any op of the arriving input moves,
+// and everything the link records under the name follows the right symbol.
+//
+// Here b.cir refers to `foo`, `v` and `la` before it declares or defines them.
+// Before the fix, the locals of a.cir were renamed as those symbols moved, and
+// the rename also took b.cir's references that had moved before them, b.cir's
+// entry in cir.llvm_used, and the unit of b.cir's `v`.
+//
+// RUN: rm -rf %t && split-file %s %t
+// RUN: cir-link %t/a.cir %t/b.cir --warn-odr-divergence -o %t/ab.cir 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=STATS
+// RUN: cir-opt %t/ab.cir | FileCheck %s
+// RUN: cir-link %t/a.cir %t/b.cir --emit-llvm --emit-llvm-text -o %t/ab.ll
+// RUN: FileCheck %s --input-file=%t/ab.ll --check-prefix=LLVM
+
+// Three locals renamed, and none of it is an ODR question.
+// STATS: 3 locals renamed
+// STATS-SAME: 0 ODR divergences
+
+// a.cir's locals take new names. b.cir has an external `foo.cirlink.1`, so
+// a.cir's `foo` takes the next name.
+// CHECK: cir.llvm_used = [@foo.cirlink.2, @v.cirlink.1, @v]
+// CHECK-DAG: cir.global "private" internal @v.cirlink.1 = #cir.int<1>
+// CHECK-DAG: cir.func internal private @foo.cirlink.2()
+// CHECK-DAG: cir.alias internal @la.cirlink.1 = @la.target :
+
+// a.cir still reaches its own symbols.
+// CHECK-LABEL: cir.func @get_a()
+// CHECK:   cir.call @foo.cirlink.2()
+// CHECK:   cir.get_global @v.cirlink.1
+// CHECK:   cir.get_global @la.cirlink.1
+
+// b.cir reaches the externally visible ones.
+// CHECK-LABEL: cir.func @get_b()
+// CHECK:   cir.call @foo() :
+// CHECK:   cir.get_global @v :
+// CHECK:   cir.get_global @la :
+// CHECK-DAG: cir.func @foo.cirlink.1()
+// CHECK-DAG: cir.func private @foo() -> !s32i
+// CHECK-DAG: cir.global external @v = #cir.int<5>
+// CHECK-DAG: cir.global "private" external @la :
+
+// Each variable names the unit that defined it.
+// LLVM-DAG: @v.cirlink.1 = internal global i32 1, !static_init_unit ![[A:[0-9]+]]
+// LLVM-DAG: @v = global i32 5, !static_init_unit ![[B:[0-9]+]]
+// LLVM-DAG: ![[A]] = !{!"{{.*}}a.cir"}
+// LLVM-DAG: ![[B]] = !{!"{{.*}}b.cir"}
+
+//--- a.cir
+!s32i = !cir.int<s, 32>
+module attributes {cir.llvm_used = [@foo, @v]} {
+  cir.global "private" internal @v = #cir.int<1> : !s32i
+  cir.global "private" internal @la.target = #cir.int<3> : !s32i
+  cir.alias internal @la = @la.target : !s32i
+  cir.func internal private @foo() -> !s32i {
+    %0 = cir.const #cir.int<1> : !s32i
+    cir.return %0 : !s32i
+  }
+  cir.func @get_a() -> !s32i {
+    %0 = cir.call @foo() : () -> !s32i
+    %1 = cir.get_global @v : !cir.ptr<!s32i>
+    %2 = cir.get_global @la : !cir.ptr<!s32i>
+    cir.return %0 : !s32i
+  }
+}
+
+//--- b.cir
+!s32i = !cir.int<s, 32>
+module attributes {cir.llvm_used = [@v]} {
+  cir.func @get_b() -> !s32i {
+    %0 = cir.call @foo() : () -> !s32i
+    %1 = cir.get_global @v : !cir.ptr<!s32i>
+    %2 = cir.get_global @la : !cir.ptr<!s32i>
+    cir.return %0 : !s32i
+  }
+  cir.func @foo.cirlink.1() -> !s32i {
+    %0 = cir.const #cir.int<9> : !s32i
+    cir.return %0 : !s32i
+  }
+  cir.func private @foo() -> !s32i
+  cir.global external @v = #cir.int<5> : !s32i
+  cir.global "private" external @la : !s32i
+}

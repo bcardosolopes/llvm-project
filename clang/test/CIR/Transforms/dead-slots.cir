@@ -1,0 +1,84 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-dead-slots))' --verify-each -o - | FileCheck %s
+//
+// cir-dead-slots erases a local whose memory nothing reads, with the writes
+// into it and its lifetime markers, and keeps every local something may read.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!u64i = !cir.int<u, 64>
+!void = !cir.void
+!rec_Tag = !cir.record<struct "Tag" padded {!u8i}>
+!rec_P = !cir.record<struct "P" {!s32i, !s32i}>
+module {
+  cir.func private @take(!cir.ptr<!s32i>)
+  cir.func private @use(!s32i)
+
+  // Only lifetime markers: an argument temporary of an empty record that the
+  // calling convention does not pass.
+  // CHECK-LABEL: cir.func @only_lifetime(
+  // CHECK-NOT:     cir.alloca
+  // CHECK-NOT:     cir.lifetime
+  // CHECK:         cir.return
+  cir.func @only_lifetime() {
+    %0 = cir.alloca !rec_Tag, !cir.ptr<!rec_Tag>, ["agg.tmp0"] {alignment = 1 : i64}
+    cir.lifetime.start %0 : !cir.ptr<!rec_Tag>
+    cir.lifetime.end %0 : !cir.ptr<!rec_Tag>
+    cir.return
+  }
+
+  // Stores, through a member address and a cast, a copy into it and a
+  // memset, but no read.
+  // CHECK-LABEL: cir.func @written_only(
+  // CHECK-NOT:     cir.alloca
+  // CHECK-NOT:     cir.store
+  // CHECK-NOT:     cir.copy
+  // CHECK-NOT:     cir.libc.memset
+  // CHECK:         cir.return
+  cir.func @written_only(%arg0: !cir.ptr<!rec_P>, %arg1: !s32i) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["agg.tmp1"] {alignment = 4 : i64}
+    %1 = cir.get_member %0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %7 = cir.binop(add, %arg1, %arg1) : !s32i
+    cir.store %7, %1 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.cast bitcast %0 : !cir.ptr<!rec_P> -> !cir.ptr<!u64i>
+    %3 = cir.const #cir.int<0> : !u64i
+    cir.store %3, %2 : !u64i, !cir.ptr<!u64i>
+    cir.copy %arg0 to %0 : !cir.ptr<!rec_P>
+    %4 = cir.cast bitcast %0 : !cir.ptr<!rec_P> -> !cir.ptr<!void>
+    %5 = cir.const #cir.int<0> : !s32i
+    %6 = cir.const #cir.int<8> : !u64i
+    cir.libc.memset %6 bytes from %4 set to %5 : !cir.ptr<!void>, !s32i, !u64i
+    cir.return
+  }
+
+  // A load, a copy out of it, a call and a store of the address each keep
+  // the local.
+  // CHECK-LABEL: cir.func @read(
+  // CHECK:         cir.alloca !s32i, !cir.ptr<!s32i>, ["loaded"]
+  // CHECK:         cir.alloca !rec_P, !cir.ptr<!rec_P>, ["copied"]
+  // CHECK:         cir.alloca !s32i, !cir.ptr<!s32i>, ["passed"]
+  // CHECK:         cir.alloca !s32i, !cir.ptr<!s32i>, ["escaped"]
+  cir.func @read(%arg0: !cir.ptr<!rec_P>, %arg1: !cir.ptr<!cir.ptr<!s32i>>) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["loaded"] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["copied"] {alignment = 4 : i64}
+    %2 = cir.alloca !s32i, !cir.ptr<!s32i>, ["passed"] {alignment = 4 : i64}
+    %3 = cir.alloca !s32i, !cir.ptr<!s32i>, ["escaped"] {alignment = 4 : i64}
+    %4 = cir.const #cir.int<1> : !s32i
+    cir.store %4, %0 : !s32i, !cir.ptr<!s32i>
+    %5 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.call @use(%5) : (!s32i) -> ()
+    cir.copy %1 to %arg0 : !cir.ptr<!rec_P>
+    cir.call @take(%2) : (!cir.ptr<!s32i>) -> ()
+    cir.store %3, %arg1 : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>
+    cir.return
+  }
+
+  // A volatile store keeps the local.
+  // CHECK-LABEL: cir.func @volatile_write(
+  // CHECK:         cir.alloca
+  // CHECK:         cir.store volatile
+  cir.func @volatile_write(%arg0: !s32i) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["v"] {alignment = 4 : i64}
+    cir.store volatile %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+}

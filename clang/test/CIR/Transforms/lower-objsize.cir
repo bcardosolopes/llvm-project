@@ -1,0 +1,556 @@
+// RUN: cir-opt %s -cir-lower-objsize=remarks=true -verify-diagnostics -o - \
+// RUN:   | FileCheck %s
+
+// cir-lower-objsize folds a cir.objsize as LLVM's pre-link pipeline folds
+// llvm.objectsize: exact where the object and a constant offset are
+// proven, unknown (-1 in max mode, 0 in min mode) where LLVM computes
+// nothing either, and nothing anywhere else.
+
+!s32i = !cir.int<s, 32>
+!s8i = !cir.int<s, 8>
+!u64i = !cir.int<u, 64>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+!rec_S = !cir.record<struct "S" {!s32i, !cir.array<!s8i x 10>, !cir.int<s, 64>}>
+#minsize = #cir<extra({minsize, optsize})>
+#noreturn = #cir<extra({noreturn = #cir.noreturn})>
+
+module {
+  cir.global "private" internal dso_local @lbuf = #cir.zero : !cir.array<!s8i x 40>
+  cir.global external @gs = #cir.zero : !rec_S
+  cir.global weak @weakS = #cir.zero : !rec_S
+  cir.global "private" external @ext : !rec_S
+  cir.global external tls_dyn @tl = #cir.zero : !cir.array<!s8i x 16>
+  cir.func private @init(!cir.ptr<!void>)
+  cir.func private @use(!u64i)
+  cir.func private @fatal() extra(#noreturn)
+  cir.func private @thrower() {
+    cir.unreachable
+  }
+  cir.func private @abort()
+  cir.func private @spin() {
+    cir.label "again"
+    cir.goto "again"
+  }
+
+  // CHECK-LABEL: cir.func @local_member
+  // CHECK: %[[C:.*]] = cir.const #cir.int<18> : !u64i
+  // CHECK-NOT: cir.objsize
+  // CHECK: cir.return %[[C]]
+  cir.func @local_member() -> !u64i {
+    %0 = cir.const #cir.int<2> : !s32i
+    %1 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s"] {alignment = 8 : i64}
+    %2 = cir.cast bitcast %1 : !cir.ptr<!rec_S> -> !cir.ptr<!void>
+    cir.call @init(%2) : (!cir.ptr<!void>) -> ()
+    %3 = cir.get_member %1[1] {name = "b"} : !cir.ptr<!rec_S> -> !cir.ptr<!cir.array<!s8i x 10>>
+    %4 = cir.get_element %3[%0 : !s32i] : !cir.ptr<!cir.array<!s8i x 10>> -> !cir.ptr<!s8i>
+    %5 = cir.cast bitcast %4 : !cir.ptr<!s8i> -> !cir.ptr<!void>
+    // expected-remark @below {{objsize max: exact 18}}
+    %6 = cir.objsize max nullunknown %5 : !cir.ptr<!void> -> !u64i
+    cir.return %6 : !u64i
+  }
+
+  // Past the end, zero bytes (getSizeWithOverflow). Before the start stays:
+  // InstCombine's exact mode gives zero bytes, but max mode gives unknown
+  // when the offset only becomes constant later.
+  // CHECK-LABEL: cir.func @local_out_of_bounds
+  // CHECK: %[[Z:.*]] = cir.const #cir.int<0> : !u64i
+  // CHECK: %[[B:.*]] = cir.objsize max
+  // CHECK: cir.call @use(%[[Z]])
+  // CHECK: cir.call @use(%[[B]])
+  cir.func @local_out_of_bounds() {
+    %0 = cir.const #cir.int<40> : !s32i
+    %1 = cir.const #cir.int<-1> : !s32i
+    %2 = cir.alloca !cir.array<!s8i x 33>, !cir.ptr<!cir.array<!s8i x 33>>, ["buf"] {alignment = 1 : i64}
+    %3 = cir.cast array_to_ptrdecay %2 : !cir.ptr<!cir.array<!s8i x 33>> -> !cir.ptr<!s8i>
+    %4 = cir.ptr_stride inbounds %3, %0 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+    // expected-remark @below {{objsize max: exact 0}}
+    %5 = cir.objsize max nullunknown %4 : !cir.ptr<!s8i> -> !u64i
+    %6 = cir.ptr_stride inbounds %3, %1 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+    // expected-remark @below {{objsize max: left (negative offset)}}
+    %7 = cir.objsize max nullunknown %6 : !cir.ptr<!s8i> -> !u64i
+    cir.call @use(%5) : (!u64i) -> ()
+    cir.call @use(%7) : (!u64i) -> ()
+    cir.return
+  }
+
+  // An unsigned index extends with zeros, as the lowering's index cast does.
+  // CHECK-LABEL: cir.func @unsigned_index
+  // CHECK: cir.const #cir.int<7> : !u64i
+  cir.func @unsigned_index() -> !u64i {
+    %0 = cir.const #cir.int<250> : !u8i
+    %1 = cir.alloca !cir.array<!s8i x 257>, !cir.ptr<!cir.array<!s8i x 257>>, ["buf"] {alignment = 1 : i64}
+    %2 = cir.cast array_to_ptrdecay %1 : !cir.ptr<!cir.array<!s8i x 257>> -> !cir.ptr<!s8i>
+    %3 = cir.ptr_stride %2, %0 : (!cir.ptr<!s8i>, !u8i) -> !cir.ptr<!s8i>
+    // expected-remark @below {{objsize max: exact 7}}
+    %4 = cir.objsize max %3 : !cir.ptr<!s8i> -> !u64i
+    cir.return %4 : !u64i
+  }
+
+  // CHECK-LABEL: cir.func @globals
+  // CHECK: %[[I:.*]] = cir.const #cir.int<35> : !u64i
+  // CHECK: %[[E:.*]] = cir.const #cir.int<20> : !u64i
+  // CHECK: %[[W:.*]] = cir.const #cir.int<18446744073709551615> : !u64i
+  // CHECK: %[[D:.*]] = cir.const #cir.int<18446744073709551615> : !u64i
+  // CHECK: %[[T:.*]] = cir.const #cir.int<18446744073709551615> : !u64i
+  // CHECK: cir.call @use(%[[I]])
+  // CHECK: cir.call @use(%[[E]])
+  // CHECK: cir.call @use(%[[W]])
+  // CHECK: cir.call @use(%[[D]])
+  // CHECK: cir.call @use(%[[T]])
+  cir.func @globals() {
+    %0 = cir.const #cir.int<5> : !s32i
+    %1 = cir.get_global @lbuf : !cir.ptr<!cir.array<!s8i x 40>>
+    %2 = cir.cast array_to_ptrdecay %1 : !cir.ptr<!cir.array<!s8i x 40>> -> !cir.ptr<!s8i>
+    %3 = cir.ptr_stride inbounds %2, %0 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+    // expected-remark @below {{objsize max: exact 35}}
+    %4 = cir.objsize max nullunknown %3 : !cir.ptr<!s8i> -> !u64i
+    %5 = cir.get_global @gs : !cir.ptr<!rec_S>
+    %6 = cir.get_member %5[1] {name = "b"} : !cir.ptr<!rec_S> -> !cir.ptr<!cir.array<!s8i x 10>>
+    // expected-remark @below {{objsize max: exact 20}}
+    %7 = cir.objsize max nullunknown %6 : !cir.ptr<!cir.array<!s8i x 10>> -> !u64i
+    // A weak definition can be replaced at link or load time.
+    %8 = cir.get_global @weakS : !cir.ptr<!rec_S>
+    // expected-remark @below {{objsize max: unknown (variable without a definite size)}}
+    %9 = cir.objsize max nullunknown %8 : !cir.ptr<!rec_S> -> !u64i
+    %10 = cir.get_global @ext : !cir.ptr<!rec_S>
+    // expected-remark @below {{objsize max: unknown (variable without a definite size)}}
+    %11 = cir.objsize max nullunknown %10 : !cir.ptr<!rec_S> -> !u64i
+    // A thread-local address is llvm.threadlocal.address, which LLVM does
+    // not size.
+    %12 = cir.get_global thread_local @tl : !cir.ptr<!cir.array<!s8i x 16>>
+    // expected-remark @below {{objsize max: unknown (thread-local variable)}}
+    %13 = cir.objsize max nullunknown %12 : !cir.ptr<!cir.array<!s8i x 16>> -> !u64i
+    cir.call @use(%4) : (!u64i) -> ()
+    cir.call @use(%7) : (!u64i) -> ()
+    cir.call @use(%9) : (!u64i) -> ()
+    cir.call @use(%11) : (!u64i) -> ()
+    cir.call @use(%13) : (!u64i) -> ()
+    cir.return
+  }
+
+  // In min mode LLVM gives a declaration or a replaceable definition the
+  // size of its type; only an external weak declaration has none.
+  // CHECK-LABEL: cir.func @globals_min
+  // CHECK: %[[W:.*]] = cir.const #cir.int<24> : !u64i
+  // CHECK: %[[D:.*]] = cir.const #cir.int<24> : !u64i
+  // CHECK: cir.return
+  cir.func @globals_min() {
+    %0 = cir.get_global @weakS : !cir.ptr<!rec_S>
+    // expected-remark @below {{objsize min: exact 24}}
+    %1 = cir.objsize min nullunknown %0 : !cir.ptr<!rec_S> -> !u64i
+    %2 = cir.get_global @ext : !cir.ptr<!rec_S>
+    // expected-remark @below {{objsize min: exact 24}}
+    %3 = cir.objsize min nullunknown %2 : !cir.ptr<!rec_S> -> !u64i
+    cir.call @use(%1) : (!u64i) -> ()
+    cir.call @use(%3) : (!u64i) -> ()
+    cir.return
+  }
+
+  // A pointer argument has no size in LLVM, but classic pre-link may inline
+  // the function into a caller that passes a sized object, and a link-time
+  // optimizer may inline it there later, so it stays. So does an argument passed in
+  // memory, which LLVM sizes.
+  // CHECK-LABEL: cir.func @argument
+  // CHECK-COUNT-2: cir.objsize
+  cir.func @argument(%arg0: !cir.ptr<!s8i>) {
+    %0 = cir.const #cir.int<4> : !s32i
+    %1 = cir.ptr_stride inbounds %arg0, %0 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+    // expected-remark @below {{objsize max: left (argument)}}
+    %2 = cir.objsize max nullunknown %1 : !cir.ptr<!s8i> -> !u64i
+    // expected-remark @below {{objsize min: left (argument)}}
+    %3 = cir.objsize min nullunknown %1 : !cir.ptr<!s8i> -> !u64i
+    cir.call @use(%2) : (!u64i) -> ()
+    cir.call @use(%3) : (!u64i) -> ()
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @argument_in_memory
+  // CHECK: cir.objsize max
+  cir.func @argument_in_memory(%arg0: !cir.ptr<!rec_S> {llvm.byval = !rec_S}) -> !u64i {
+    // expected-remark @below {{objsize max: left (argument)}}
+    %0 = cir.objsize max nullunknown %arg0 : !cir.ptr<!rec_S> -> !u64i
+    cir.return %0 : !u64i
+  }
+
+  // What LLVM may still size stays: a variable index that is not an
+  // induction variable (an earlier pass may make it a constant), a loaded
+  // pointer (LLVM looks for the store), and a dynamic size.
+  // CHECK-LABEL: cir.func @left
+  // CHECK-COUNT-3: cir.objsize
+  cir.func @left(%arg0: !s32i, %arg1: !cir.ptr<!cir.ptr<!s8i>>) {
+    %0 = cir.alloca !cir.array<!s8i x 33>, !cir.ptr<!cir.array<!s8i x 33>>, ["buf"] {alignment = 1 : i64}
+    %1 = cir.cast array_to_ptrdecay %0 : !cir.ptr<!cir.array<!s8i x 33>> -> !cir.ptr<!s8i>
+    %2 = cir.ptr_stride inbounds %1, %arg0 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+    // expected-remark @below {{objsize max: left (variable index)}}
+    %3 = cir.objsize max nullunknown %2 : !cir.ptr<!s8i> -> !u64i
+    %4 = cir.load %arg1 : !cir.ptr<!cir.ptr<!s8i>>, !cir.ptr<!s8i>
+    // expected-remark @below {{objsize max: left (cir.load)}}
+    %5 = cir.objsize max nullunknown %4 : !cir.ptr<!s8i> -> !u64i
+    // expected-remark @below {{objsize max: left (dynamic)}}
+    %6 = cir.objsize max nullunknown dynamic %1 : !cir.ptr<!s8i> -> !u64i
+    cir.call @use(%3) : (!u64i) -> ()
+    cir.call @use(%5) : (!u64i) -> ()
+    cir.call @use(%6) : (!u64i) -> ()
+    cir.return
+  }
+
+  // An index that is the induction variable of a loop that runs at least
+  // twice, used directly in its body, in a function built for size: in LLVM
+  // a phi with a varying incoming value, which no constant bounds, and -Oz
+  // does not unroll the loop. Used after the loop, the exit value may be a
+  // constant in LLVM, so that use stays.
+  // CHECK-LABEL: cir.func @induction
+  // CHECK: cir.for
+  // CHECK: %[[U:.*]] = cir.const #cir.int<18446744073709551615> : !u64i
+  // CHECK: cir.call @use(%[[U]])
+  // CHECK: cir.objsize max
+  cir.func @induction() extra(#minsize) {
+    %0 = cir.const #cir.int<2> : !s32i
+    %1 = cir.const #cir.int<0> : !s32i
+    %b = cir.const #cir.int<16> : !s32i
+    %2 = cir.alloca !cir.array<!s8i x 33>, !cir.ptr<!cir.array<!s8i x 33>>, ["buf"] {alignment = 1 : i64}
+    %3 = cir.cast array_to_ptrdecay %2 : !cir.ptr<!cir.array<!s8i x 33>> -> !cir.ptr<!s8i>
+    %4 = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    cir.lifetime.start %4 : !cir.ptr<!s32i>
+    cir.store %1, %4 : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %8 = cir.load %4 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.cmp(lt, %8, %b) : !s32i, !cir.bool
+      cir.condition(%9)
+    } body {
+      cir.scope {
+        %8 = cir.load %4 : !cir.ptr<!s32i>, !s32i
+        %9 = cir.binop(mul, %8, %0) nsw : !s32i
+        %10 = cir.ptr_stride inbounds %3, %9 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+        // expected-remark @below {{objsize max: unknown (induction index)}}
+        %11 = cir.objsize max nullunknown %10 : !cir.ptr<!s8i> -> !u64i
+        cir.call @use(%11) : (!u64i) -> ()
+      }
+      cir.yield
+    } step {
+      %8 = cir.load %4 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.unary(inc, %8) nsw : !s32i, !s32i
+      cir.store %9, %4 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    %5 = cir.load %4 : !cir.ptr<!s32i>, !s32i
+    %6 = cir.ptr_stride inbounds %3, %5 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+    // expected-remark @below {{objsize max: left (variable index)}}
+    %7 = cir.objsize max nullunknown %6 : !cir.ptr<!s8i> -> !u64i
+    cir.call @use(%7) : (!u64i) -> ()
+    cir.lifetime.end %4 : !cir.ptr<!s32i>
+    cir.return
+  }
+
+  // Loops where LLVM's pre-link can make the index a constant stay: a loop
+  // that may run once (here with a bound that inlining may make 1), a loop
+  // that runs once, a store of a constant in the body, a test of the index
+  // around the use, and a body that can break out.
+  // CHECK-LABEL: cir.func @not_counted
+  // CHECK-COUNT-5: cir.objsize max
+  cir.func @not_counted(%n: !s32i, %c: !cir.bool) extra(#minsize) {
+    %0 = cir.const #cir.int<0> : !s32i
+    %one = cir.const #cir.int<1> : !s32i
+    %three = cir.const #cir.int<3> : !s32i
+    %b = cir.const #cir.int<16> : !s32i
+    %2 = cir.alloca !cir.array<!s8i x 33>, !cir.ptr<!cir.array<!s8i x 33>>, ["buf"] {alignment = 1 : i64}
+    %3 = cir.cast array_to_ptrdecay %2 : !cir.ptr<!cir.array<!s8i x 33>> -> !cir.ptr<!s8i>
+    %i1 = cir.alloca !s32i, !cir.ptr<!s32i>, ["i1", init] {alignment = 4 : i64}
+    cir.store %0, %i1 : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %8 = cir.load %i1 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.cmp(lt, %8, %n) : !s32i, !cir.bool
+      cir.condition(%9)
+    } body {
+      %8 = cir.load %i1 : !cir.ptr<!s32i>, !s32i
+      %10 = cir.ptr_stride inbounds %3, %8 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+      // expected-remark @below {{objsize max: left (variable index)}}
+      %11 = cir.objsize max nullunknown %10 : !cir.ptr<!s8i> -> !u64i
+      cir.call @use(%11) : (!u64i) -> ()
+      cir.yield
+    } step {
+      %8 = cir.load %i1 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.unary(inc, %8) nsw : !s32i, !s32i
+      cir.store %9, %i1 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    %i2 = cir.alloca !s32i, !cir.ptr<!s32i>, ["i2", init] {alignment = 4 : i64}
+    cir.store %0, %i2 : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %8 = cir.load %i2 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.cmp(lt, %8, %one) : !s32i, !cir.bool
+      cir.condition(%9)
+    } body {
+      %8 = cir.load %i2 : !cir.ptr<!s32i>, !s32i
+      %10 = cir.ptr_stride inbounds %3, %8 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+      // expected-remark @below {{objsize max: left (variable index)}}
+      %11 = cir.objsize max nullunknown %10 : !cir.ptr<!s8i> -> !u64i
+      cir.call @use(%11) : (!u64i) -> ()
+      cir.yield
+    } step {
+      %8 = cir.load %i2 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.unary(inc, %8) nsw : !s32i, !s32i
+      cir.store %9, %i2 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    %i3 = cir.alloca !s32i, !cir.ptr<!s32i>, ["i3", init] {alignment = 4 : i64}
+    cir.store %0, %i3 : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %8 = cir.load %i3 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.cmp(lt, %8, %b) : !s32i, !cir.bool
+      cir.condition(%9)
+    } body {
+      cir.store %three, %i3 : !s32i, !cir.ptr<!s32i>
+      %8 = cir.load %i3 : !cir.ptr<!s32i>, !s32i
+      %10 = cir.ptr_stride inbounds %3, %8 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+      // expected-remark @below {{objsize max: left (variable index)}}
+      %11 = cir.objsize max nullunknown %10 : !cir.ptr<!s8i> -> !u64i
+      cir.call @use(%11) : (!u64i) -> ()
+      cir.yield
+    } step {
+      %8 = cir.load %i3 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.unary(inc, %8) nsw : !s32i, !s32i
+      cir.store %9, %i3 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    %i4 = cir.alloca !s32i, !cir.ptr<!s32i>, ["i4", init] {alignment = 4 : i64}
+    cir.store %0, %i4 : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %8 = cir.load %i4 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.cmp(lt, %8, %b) : !s32i, !cir.bool
+      cir.condition(%9)
+    } body {
+      %7 = cir.load %i4 : !cir.ptr<!s32i>, !s32i
+      %e = cir.cmp(eq, %7, %three) : !s32i, !cir.bool
+      cir.if %e {
+        %8 = cir.load %i4 : !cir.ptr<!s32i>, !s32i
+        %10 = cir.ptr_stride inbounds %3, %8 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+        // expected-remark @below {{objsize max: left (variable index)}}
+        %11 = cir.objsize max nullunknown %10 : !cir.ptr<!s8i> -> !u64i
+        cir.call @use(%11) : (!u64i) -> ()
+      }
+      cir.yield
+    } step {
+      %8 = cir.load %i4 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.unary(inc, %8) nsw : !s32i, !s32i
+      cir.store %9, %i4 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    %i5 = cir.alloca !s32i, !cir.ptr<!s32i>, ["i5", init] {alignment = 4 : i64}
+    cir.store %0, %i5 : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %8 = cir.load %i5 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.cmp(lt, %8, %b) : !s32i, !cir.bool
+      cir.condition(%9)
+    } body {
+      %8 = cir.load %i5 : !cir.ptr<!s32i>, !s32i
+      %10 = cir.ptr_stride inbounds %3, %8 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+      // expected-remark @below {{objsize max: left (variable index)}}
+      %11 = cir.objsize max nullunknown %10 : !cir.ptr<!s8i> -> !u64i
+      cir.call @use(%11) : (!u64i) -> ()
+      cir.if %c {
+        cir.break
+      }
+      cir.yield
+    } step {
+      %8 = cir.load %i5 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.unary(inc, %8) nsw : !s32i, !s32i
+      cir.store %9, %i5 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // Without minsize, -Os and -O2 may unroll the loop; and a body that may
+  // not run to its end (a noreturn call, a call of a function that does not
+  // return, a trap) may run once in LLVM with a constant index. All stay.
+  // CHECK-LABEL: cir.func @not_complete
+  // CHECK-COUNT-4: cir.objsize max
+  cir.func @not_complete() {
+    %0 = cir.const #cir.int<0> : !s32i
+    %b = cir.const #cir.int<16> : !s32i
+    %2 = cir.alloca !cir.array<!s8i x 33>, !cir.ptr<!cir.array<!s8i x 33>>, ["buf"] {alignment = 1 : i64}
+    %3 = cir.cast array_to_ptrdecay %2 : !cir.ptr<!cir.array<!s8i x 33>> -> !cir.ptr<!s8i>
+    %i1 = cir.alloca !s32i, !cir.ptr<!s32i>, ["i1", init] {alignment = 4 : i64}
+    cir.store %0, %i1 : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %8 = cir.load %i1 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.cmp(lt, %8, %b) : !s32i, !cir.bool
+      cir.condition(%9)
+    } body {
+      %8 = cir.load %i1 : !cir.ptr<!s32i>, !s32i
+      %10 = cir.ptr_stride inbounds %3, %8 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+      // expected-remark @below {{objsize max: left (induction index without minsize)}}
+      %11 = cir.objsize max nullunknown %10 : !cir.ptr<!s8i> -> !u64i
+      cir.call @use(%11) : (!u64i) -> ()
+      cir.yield
+    } step {
+      %8 = cir.load %i1 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.unary(inc, %8) nsw : !s32i, !s32i
+      cir.store %9, %i1 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.call @not_complete_min(%3) : (!cir.ptr<!s8i>) -> ()
+    cir.return
+  }
+
+  cir.func @not_complete_min(%p: !cir.ptr<!s8i>) extra(#minsize) {
+    %0 = cir.const #cir.int<0> : !s32i
+    %b = cir.const #cir.int<16> : !s32i
+    %2 = cir.alloca !cir.array<!s8i x 33>, !cir.ptr<!cir.array<!s8i x 33>>, ["buf"] {alignment = 1 : i64}
+    %3 = cir.cast array_to_ptrdecay %2 : !cir.ptr<!cir.array<!s8i x 33>> -> !cir.ptr<!s8i>
+    %i1 = cir.alloca !s32i, !cir.ptr<!s32i>, ["i1", init] {alignment = 4 : i64}
+    cir.store %0, %i1 : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %8 = cir.load %i1 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.cmp(lt, %8, %b) : !s32i, !cir.bool
+      cir.condition(%9)
+    } body {
+      %8 = cir.load %i1 : !cir.ptr<!s32i>, !s32i
+      %10 = cir.ptr_stride inbounds %3, %8 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+      // expected-remark @below {{objsize max: left (loop body that may not complete)}}
+      %11 = cir.objsize max nullunknown %10 : !cir.ptr<!s8i> -> !u64i
+      cir.call @use(%11) : (!u64i) -> ()
+      cir.call @fatal() : () -> ()
+      cir.yield
+    } step {
+      %8 = cir.load %i1 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.unary(inc, %8) nsw : !s32i, !s32i
+      cir.store %9, %i1 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    %i2 = cir.alloca !s32i, !cir.ptr<!s32i>, ["i2", init] {alignment = 4 : i64}
+    cir.store %0, %i2 : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %8 = cir.load %i2 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.cmp(lt, %8, %b) : !s32i, !cir.bool
+      cir.condition(%9)
+    } body {
+      %8 = cir.load %i2 : !cir.ptr<!s32i>, !s32i
+      %10 = cir.ptr_stride inbounds %3, %8 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+      // expected-remark @below {{objsize max: left (loop body that may not complete)}}
+      %11 = cir.objsize max nullunknown %10 : !cir.ptr<!s8i> -> !u64i
+      cir.call @use(%11) : (!u64i) -> ()
+      cir.call @thrower() : () -> ()
+      cir.yield
+    } step {
+      %8 = cir.load %i2 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.unary(inc, %8) nsw : !s32i, !s32i
+      cir.store %9, %i2 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    %i3 = cir.alloca !s32i, !cir.ptr<!s32i>, ["i3", init] {alignment = 4 : i64}
+    cir.store %0, %i3 : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %8 = cir.load %i3 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.cmp(lt, %8, %b) : !s32i, !cir.bool
+      cir.condition(%9)
+    } body {
+      %8 = cir.load %i3 : !cir.ptr<!s32i>, !s32i
+      %10 = cir.ptr_stride inbounds %3, %8 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+      // expected-remark @below {{objsize max: left (loop body that may not complete)}}
+      %11 = cir.objsize max nullunknown %10 : !cir.ptr<!s8i> -> !u64i
+      cir.call @use(%11) : (!u64i) -> ()
+      cir.call_llvm_intrinsic "trap" : () -> ()
+      cir.yield
+    } step {
+      %8 = cir.load %i3 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.unary(inc, %8) nsw : !s32i, !s32i
+      cir.store %9, %i3 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // LLVM marks abort, std::terminate and __cxa_throw noreturn by name; a
+  // callee that loops with goto never returns; and the step region runs
+  // too. Each body may run only once in LLVM, so each use stays.
+  // CHECK-LABEL: cir.func @not_complete_more
+  // CHECK-COUNT-3: cir.objsize max
+  cir.func @not_complete_more() extra(#minsize) {
+    %0 = cir.const #cir.int<0> : !s32i
+    %b = cir.const #cir.int<16> : !s32i
+    %2 = cir.alloca !cir.array<!s8i x 33>, !cir.ptr<!cir.array<!s8i x 33>>, ["buf"] {alignment = 1 : i64}
+    %3 = cir.cast array_to_ptrdecay %2 : !cir.ptr<!cir.array<!s8i x 33>> -> !cir.ptr<!s8i>
+    %a1 = cir.alloca !s32i, !cir.ptr<!s32i>, ["a1", init] {alignment = 4 : i64}
+    cir.store %0, %a1 : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %8 = cir.load %a1 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.cmp(lt, %8, %b) : !s32i, !cir.bool
+      cir.condition(%9)
+    } body {
+      %8 = cir.load %a1 : !cir.ptr<!s32i>, !s32i
+      %10 = cir.ptr_stride inbounds %3, %8 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+      // expected-remark @below {{objsize max: left (loop body that may not complete)}}
+      %11 = cir.objsize max nullunknown %10 : !cir.ptr<!s8i> -> !u64i
+      cir.call @use(%11) : (!u64i) -> ()
+      cir.call @abort() : () -> ()
+      cir.yield
+    } step {
+      %8 = cir.load %a1 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.unary(inc, %8) nsw : !s32i, !s32i
+      cir.store %9, %a1 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    %a2 = cir.alloca !s32i, !cir.ptr<!s32i>, ["a2", init] {alignment = 4 : i64}
+    cir.store %0, %a2 : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %8 = cir.load %a2 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.cmp(lt, %8, %b) : !s32i, !cir.bool
+      cir.condition(%9)
+    } body {
+      %8 = cir.load %a2 : !cir.ptr<!s32i>, !s32i
+      %10 = cir.ptr_stride inbounds %3, %8 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+      // expected-remark @below {{objsize max: left (loop body that may not complete)}}
+      %11 = cir.objsize max nullunknown %10 : !cir.ptr<!s8i> -> !u64i
+      cir.call @use(%11) : (!u64i) -> ()
+      cir.call @spin() : () -> ()
+      cir.yield
+    } step {
+      %8 = cir.load %a2 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.unary(inc, %8) nsw : !s32i, !s32i
+      cir.store %9, %a2 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    %a3 = cir.alloca !s32i, !cir.ptr<!s32i>, ["a3", init] {alignment = 4 : i64}
+    cir.store %0, %a3 : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %8 = cir.load %a3 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.cmp(lt, %8, %b) : !s32i, !cir.bool
+      cir.condition(%9)
+    } body {
+      %8 = cir.load %a3 : !cir.ptr<!s32i>, !s32i
+      %10 = cir.ptr_stride inbounds %3, %8 : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+      // expected-remark @below {{objsize max: left (loop body that may not complete)}}
+      %11 = cir.objsize max nullunknown %10 : !cir.ptr<!s8i> -> !u64i
+      cir.call @use(%11) : (!u64i) -> ()
+      cir.yield
+    } step {
+      %8 = cir.load %a3 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.unary(inc, %8) nsw : !s32i, !s32i
+      cir.store %9, %a3 : !s32i, !cir.ptr<!s32i>
+      cir.call @thrower() : () -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // __builtin_constant_p of a constant is true; of anything else it stays.
+  // CHECK-LABEL: cir.func @is_constant
+  // CHECK: %[[T:.*]] = cir.const #true
+  // CHECK: cir.return %[[T]]
+  cir.func @is_constant() -> !cir.bool {
+    %0 = cir.const #cir.int<5> : !s32i
+    %1 = cir.is_constant %0 : !s32i -> !cir.bool
+    cir.return %1 : !cir.bool
+  }
+
+  // CHECK-LABEL: cir.func @not_constant
+  // CHECK: %[[V:.*]] = cir.is_constant %arg0
+  // CHECK: cir.return %[[V]]
+  cir.func @not_constant(%arg0: !s32i) -> !cir.bool {
+    %0 = cir.is_constant %arg0 : !s32i -> !cir.bool
+    cir.return %0 : !cir.bool
+  }
+}

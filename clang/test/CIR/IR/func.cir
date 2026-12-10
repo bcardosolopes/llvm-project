@@ -2,6 +2,7 @@
 
 !s32i = !cir.int<s, 32>
 !s64i = !cir.int<s, 64>
+!u8i = !cir.int<u, 8>
 !u32i = !cir.int<u, 32>
 !u64i = !cir.int<u, 64>
 
@@ -49,6 +50,14 @@ cir.func @personality_func() personality(@__gxx_personality_v0) {
   cir.return
 }
 // CHECK: cir.func @personality_func() personality(@__gxx_personality_v0) {
+// CHECK:   cir.return
+// CHECK: }
+
+// Should print/parse function section.
+cir.func @section_func() section(".custom_text") {
+  cir.return
+}
+// CHECK: cir.func @section_func() section(".custom_text") {
 // CHECK:   cir.return
 // CHECK: }
 
@@ -163,27 +172,36 @@ cir.func @global_dtor_with_priority() global_dtor(201) {
 
 !rec_Foo = !cir.record<struct "Foo" {!s32i}>
 
-cir.func @Foo_default() special_member<#cir.cxx_ctor<!rec_Foo, default>> {
+cir.func @Foo_default() special_member<#cir.cxx_ctor<!rec_Foo, default, complete>> {
   cir.return
 }
 
-// CHECK: cir.func @Foo_default() special_member<#cir.cxx_ctor<!rec_Foo, default>> {
+// CHECK: cir.func @Foo_default() special_member<#cir.cxx_ctor<!rec_Foo, default, complete>> {
 // CHECK:   cir.return
 // CHECK: }
 
-cir.func @Foo_trivial_copy() special_member<#cir.cxx_ctor<!rec_Foo, copy, trivial true>> {
+cir.func @Foo_trivial_copy() special_member<#cir.cxx_ctor<!rec_Foo, copy, base, trivial true>> {
   cir.return
 }
 
-// CHECK: cir.func @Foo_trivial_copy() special_member<#cir.cxx_ctor<!rec_Foo, copy, trivial true>> {
+// CHECK: cir.func @Foo_trivial_copy() special_member<#cir.cxx_ctor<!rec_Foo, copy, base, trivial true>> {
 // CHECK:   cir.return
 // CHECK: }
 
-cir.func @Foo_destructor() special_member<#cir.cxx_dtor<!rec_Foo>> {
+// A structor whose variant was never recorded round-trips as `unknown`.
+cir.func @Foo_unknown_variant() special_member<#cir.cxx_ctor<!rec_Foo, copy, unknown>> {
   cir.return
 }
 
-// CHECK: cir.func @Foo_destructor() special_member<#cir.cxx_dtor<!rec_Foo>> {
+// CHECK: cir.func @Foo_unknown_variant() special_member<#cir.cxx_ctor<!rec_Foo, copy, unknown>> {
+// CHECK:   cir.return
+// CHECK: }
+
+cir.func @Foo_destructor() special_member<#cir.cxx_dtor<!rec_Foo, deleting>> {
+  cir.return
+}
+
+// CHECK: cir.func @Foo_destructor() special_member<#cir.cxx_dtor<!rec_Foo, deleting>> {
 // CHECK:   cir.return
 // CHECK: }
 
@@ -202,3 +220,9 @@ cir.func @has_attrs() attributes {foo, baz = 5, floof = "flop"} {
 // CHECK: cir.func @has_attrs() attributes {baz = 5 : i64{{.*}}, floof = "flop", foo} {
 // CHECK:   cir.return
 // CHECK: }
+
+// Should print/parse argument and result attributes.
+// CHECK: cir.func @parse_arg_res_attrs(%arg0: !u8i {cir.zeroext}) -> (!u8i {cir.zeroext}) {
+cir.func @parse_arg_res_attrs(%0: !u8i {cir.zeroext}) -> (!u8i {cir.zeroext}) {
+  cir.return %0 : !u8i
+}

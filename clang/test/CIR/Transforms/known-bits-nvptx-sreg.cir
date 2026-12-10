@@ -1,0 +1,89 @@
+// RUN: cir-opt %s --cir-known-bits-simplify -o - | FileCheck %s --check-prefix=NVPTX
+// RUN: sed 's/nvptx64-nvidia-cuda/x86_64-unknown-linux-gnu/' %s | cir-opt --cir-known-bits-simplify -o - | FileCheck %s --check-prefix=X86
+//
+// Verifies NVPTX-triple-gated special-register `KnownBits` seeding in
+// `--cir-known-bits-simplify` (zero effect on non-NVPTX modules):
+// 1. `laneid & 31 -> laneid`, `tid.x & 1023 -> tid.x`, `tid.x >= 0 -> #true`,
+//    `warpsize -> 32`, `laneid & 32 -> 0`, `((tid.x << 5) | laneid) & 31 ->
+//    laneid`.
+// 2. `nvvm.maxntid` / `nvvm.reqntid` product tightens high-zero bits (`64` ->
+//    `tid.x & 63 -> tid.x`, `tid.x & 64 -> 0`) on `ptx_kernel` definitions,
+//    ignored on non-kernel functions.
+// 3. Non-NVPTX (`x86_64`) module keeps every mask, compare, and warpsize call
+//    untouched.
+
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+#fn_max64 = #cir<extra({"nvvm.maxntid" = "64"})>
+#fn_req64 = #cir<extra({"nvvm.reqntid" = "64,1,1"})>
+
+module attributes {cir.triple = "nvptx64-nvidia-cuda"} {
+  // NVPTX-LABEL: cir.func dso_local @lane_and_tid_masks
+  // NVPTX-NOT: cir.binop(and,
+  // NVPTX-NOT: cir.cmp(ge,
+  // NVPTX: cir.const #cir.int<32> : !u32i
+  // NVPTX: cir.const #cir.int<0> : !u32i
+  // NVPTX: cir.const #true
+  // X86-LABEL: cir.func dso_local @lane_and_tid_masks
+  // X86: nvvm.read.ptx.sreg.warpsize
+  // X86: cir.binop(and,
+  // X86: cir.binop(and,
+  // X86: cir.binop(and,
+  // X86: cir.cmp(ge,
+  cir.func dso_local @lane_and_tid_masks() -> !u32i {
+    %lane = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.laneid" : () -> !u32i
+    %tid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %ws = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.warpsize" : () -> !u32i
+    %c31 = cir.const #cir.int<31> : !u32i
+    %c32 = cir.const #cir.int<32> : !u32i
+    %c1023 = cir.const #cir.int<1023> : !s32i
+    %c0 = cir.const #cir.int<0> : !s32i
+    %m0 = cir.binop(and, %lane, %c31) : !u32i
+    %m1 = cir.binop(and, %lane, %c32) : !u32i
+    %m2 = cir.binop(and, %tid, %c1023) : !s32i
+    %nn = cir.cmp(ge, %tid, %c0) : !s32i, !cir.bool
+    %nni = cir.cast bool_to_int %nn : !cir.bool -> !u32i
+    %m2u = cir.cast integral %m2 : !s32i -> !u32i
+    %s0 = cir.binop(add, %m0, %m1) : !u32i
+    %s1 = cir.binop(add, %s0, %ws) : !u32i
+    %s2 = cir.binop(add, %s1, %m2u) : !u32i
+    %out = cir.binop(add, %s2, %nni) : !u32i
+    cir.return %out : !u32i
+  }
+
+  // NVPTX-LABEL: cir.func dso_local @kernel_maxntid_64() -> !u32i cc(ptx_kernel)
+  // NVPTX-NOT: cir.binop(and,
+  // NVPTX: cir.const #cir.int<0> : !u32i
+  // X86-LABEL: cir.func dso_local @kernel_maxntid_64() -> !u32i cc(ptx_kernel)
+  // X86: cir.binop(and,
+  // X86: cir.binop(and,
+  cir.func dso_local @kernel_maxntid_64() -> !u32i cc(ptx_kernel) extra(#fn_max64) {
+    %tid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !u32i
+    %c63 = cir.const #cir.int<63> : !u32i
+    %c64 = cir.const #cir.int<64> : !u32i
+    %m0 = cir.binop(and, %tid, %c63) : !u32i
+    %m1 = cir.binop(and, %tid, %c64) : !u32i
+    %out = cir.binop(add, %m0, %m1) : !u32i
+    cir.return %out : !u32i
+  }
+
+  // NVPTX-LABEL: cir.func dso_local @kernel_reqntid_64() -> !u32i cc(ptx_kernel)
+  // NVPTX-NOT: cir.binop(and,
+  // NVPTX: cir.const #cir.int<0> : !u32i
+  cir.func dso_local @kernel_reqntid_64() -> !u32i cc(ptx_kernel) extra(#fn_req64) {
+    %tid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !u32i
+    %c64 = cir.const #cir.int<64> : !u32i
+    %m1 = cir.binop(and, %tid, %c64) : !u32i
+    cir.return %m1 : !u32i
+  }
+
+  // Negative: non-kernel `nvvm.maxntid` MUST be ignored (`tid.x & 64` kept!).
+  // NVPTX-LABEL: cir.func dso_local @non_kernel_maxntid_ignored
+  // NVPTX: cir.binop(and,
+  cir.func dso_local @non_kernel_maxntid_ignored() -> !u32i extra(#fn_max64) {
+    %tid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !u32i
+    %c64 = cir.const #cir.int<64> : !u32i
+    %m1 = cir.binop(and, %tid, %c64) : !u32i
+    cir.return %m1 : !u32i
+  }
+}

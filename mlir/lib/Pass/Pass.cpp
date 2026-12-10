@@ -23,8 +23,10 @@
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/DebugLog.h"
 #include "llvm/Support/Mutex.h"
+#include "llvm/Support/RWMutex.h"
 #include "llvm/Support/Signals.h"
 #include "llvm/Support/Threading.h"
+#include <atomic>
 #include <optional>
 
 #define DEBUG_TYPE "pass-manager"
@@ -679,7 +681,7 @@ LogicalResult OpToOpPassAdaptor::runPipeline(
   });
 
   // Run the pipeline over the provided operation.
-  if (instrumentor) {
+  if (instrumentor && !pm.empty()) {
     instrumentor->runBeforePipeline(pm.getOpName(*op->getContext()),
                                     *parentInfo);
   }
@@ -693,7 +695,7 @@ LogicalResult OpToOpPassAdaptor::runPipeline(
     }
   }
 
-  if (instrumentor) {
+  if (instrumentor && !pm.empty()) {
     instrumentor->runAfterPipeline(pm.getOpName(*op->getContext()),
                                    *parentInfo);
   }
@@ -1215,11 +1217,56 @@ void PassInstrumentation::signalPassFailure(Pass *pass) {
 namespace mlir {
 namespace detail {
 struct PassInstrumentorImpl {
-  /// Mutex to keep instrumentation access thread-safe.
+  /// Guards `instrumentations`: callbacks read it under a shared lock, adding
+  /// one takes it exclusively.
+  llvm::sys::SmartRWMutex<true> listMutex;
+
+  /// Runs the callbacks of the instrumentations that are not thread-safe,
+  /// one at a time (recursive: a callback may run a pipeline).
   llvm::sys::SmartMutex<true> mutex;
 
   /// Set of registered instrumentations.
   std::vector<std::unique_ptr<PassInstrumentation>> instrumentations;
+
+  /// Whether a thread-safe instrumentation is registered. Until one is, the
+  /// callbacks run as upstream's PassInstrumentor runs them: all under
+  /// `mutex`, which also guards the list.
+  std::atomic<bool> anyThreadSafe{false};
+
+  /// Calls `f` on each instrumentation, in order or reversed. With no
+  /// thread-safe instrumentation registered, all of them under `mutex`.
+  /// Otherwise the ones that are not thread-safe under `mutex`: a
+  /// thread-safe instrumentation's callbacks run on many threads at once
+  /// (the pass manager's threads otherwise contend on one lock around every
+  /// pass).
+  template <typename F>
+  void forEach(bool reversed, F f) {
+    if (!anyThreadSafe.load(std::memory_order_acquire)) {
+      llvm::sys::SmartScopedLock<true> instrumentationLock(mutex);
+      if (reversed)
+        for (auto &instr : llvm::reverse(instrumentations))
+          f(*instr);
+      else
+        for (auto &instr : instrumentations)
+          f(*instr);
+      return;
+    }
+    llvm::sys::SmartScopedReader<true> listLock(listMutex);
+    auto call = [&](std::unique_ptr<PassInstrumentation> &instr) {
+      if (instr->isThreadSafe()) {
+        f(*instr);
+        return;
+      }
+      llvm::sys::SmartScopedLock<true> lock(mutex);
+      f(*instr);
+    };
+    if (reversed)
+      for (auto &instr : llvm::reverse(instrumentations))
+        call(instr);
+    else
+      for (auto &instr : instrumentations)
+        call(instr);
+  }
 };
 } // namespace detail
 } // namespace mlir
@@ -1231,60 +1278,73 @@ PassInstrumentor::~PassInstrumentor() = default;
 void PassInstrumentor::runBeforePipeline(
     std::optional<OperationName> name,
     const PassInstrumentation::PipelineParentInfo &parentInfo) {
-  llvm::sys::SmartScopedLock<true> instrumentationLock(impl->mutex);
-  for (auto &instr : impl->instrumentations)
-    instr->runBeforePipeline(name, parentInfo);
+  impl->forEach(/*reversed=*/false, [&](PassInstrumentation &instr) {
+    instr.runBeforePipeline(name, parentInfo);
+  });
 }
 
 /// See PassInstrumentation::runAfterPipeline for details.
 void PassInstrumentor::runAfterPipeline(
     std::optional<OperationName> name,
     const PassInstrumentation::PipelineParentInfo &parentInfo) {
-  llvm::sys::SmartScopedLock<true> instrumentationLock(impl->mutex);
-  for (auto &instr : llvm::reverse(impl->instrumentations))
-    instr->runAfterPipeline(name, parentInfo);
+  impl->forEach(/*reversed=*/true, [&](PassInstrumentation &instr) {
+    instr.runAfterPipeline(name, parentInfo);
+  });
 }
 
 /// See PassInstrumentation::runBeforePass for details.
 void PassInstrumentor::runBeforePass(Pass *pass, Operation *op) {
-  llvm::sys::SmartScopedLock<true> instrumentationLock(impl->mutex);
-  for (auto &instr : impl->instrumentations)
-    instr->runBeforePass(pass, op);
+  impl->forEach(/*reversed=*/false, [&](PassInstrumentation &instr) {
+    instr.runBeforePass(pass, op);
+  });
 }
 
 /// See PassInstrumentation::runAfterPass for details.
 void PassInstrumentor::runAfterPass(Pass *pass, Operation *op) {
-  llvm::sys::SmartScopedLock<true> instrumentationLock(impl->mutex);
-  for (auto &instr : llvm::reverse(impl->instrumentations))
-    instr->runAfterPass(pass, op);
+  impl->forEach(/*reversed=*/true, [&](PassInstrumentation &instr) {
+    instr.runAfterPass(pass, op);
+  });
 }
 
 /// See PassInstrumentation::runAfterPassFailed for details.
 void PassInstrumentor::runAfterPassFailed(Pass *pass, Operation *op) {
-  llvm::sys::SmartScopedLock<true> instrumentationLock(impl->mutex);
-  for (auto &instr : llvm::reverse(impl->instrumentations))
-    instr->runAfterPassFailed(pass, op);
+  impl->forEach(/*reversed=*/true, [&](PassInstrumentation &instr) {
+    instr.runAfterPassFailed(pass, op);
+  });
 }
 
 /// See PassInstrumentation::runBeforeAnalysis for details.
 void PassInstrumentor::runBeforeAnalysis(StringRef name, TypeID id,
                                          Operation *op) {
-  llvm::sys::SmartScopedLock<true> instrumentationLock(impl->mutex);
-  for (auto &instr : impl->instrumentations)
-    instr->runBeforeAnalysis(name, id, op);
+  impl->forEach(/*reversed=*/false, [&](PassInstrumentation &instr) {
+    instr.runBeforeAnalysis(name, id, op);
+  });
 }
 
 /// See PassInstrumentation::runAfterAnalysis for details.
 void PassInstrumentor::runAfterAnalysis(StringRef name, TypeID id,
                                         Operation *op) {
-  llvm::sys::SmartScopedLock<true> instrumentationLock(impl->mutex);
-  for (auto &instr : llvm::reverse(impl->instrumentations))
-    instr->runAfterAnalysis(name, id, op);
+  impl->forEach(/*reversed=*/true, [&](PassInstrumentation &instr) {
+    instr.runAfterAnalysis(name, id, op);
+  });
 }
 
 /// Add the given instrumentation to the collection.
 void PassInstrumentor::addInstrumentation(
     std::unique_ptr<PassInstrumentation> pi) {
+  if (impl->anyThreadSafe.load(std::memory_order_acquire)) {
+    llvm::sys::SmartScopedWriter<true> listLock(impl->listMutex);
+    impl->instrumentations.emplace_back(std::move(pi));
+    return;
+  }
+  // Callbacks read the list under `mutex` until a thread-safe
+  // instrumentation is registered, and under the list lock after: both are
+  // held to change it, taken in the callbacks' order (the list lock, then
+  // `mutex`).
+  llvm::sys::SmartScopedWriter<true> listLock(impl->listMutex);
   llvm::sys::SmartScopedLock<true> instrumentationLock(impl->mutex);
+  bool threadSafe = pi->isThreadSafe();
   impl->instrumentations.emplace_back(std::move(pi));
+  if (threadSafe)
+    impl->anyThreadSafe.store(true, std::memory_order_release);
 }

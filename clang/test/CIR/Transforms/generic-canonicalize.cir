@@ -1,0 +1,76 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-generic-canonicalize))' --verify-each -o - | FileCheck %s
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-generic-canonicalize),cir-flatten-cfg,cir-goto-solver)' --verify-each -o - | FileCheck %s --check-prefix=FLAT
+//
+// cir-generic-canonicalize applies what `canonicalize` applies, but keeps the
+// blocks that only a `cir.goto` reaches. MLIR's greedy driver sees no block
+// successor into such a block and erases it with its label, so `canonicalize`
+// leaves a goto without its label.
+
+!s32i = !cir.int<s, 32>
+#true = #cir.bool<true> : !cir.bool
+module {
+  cir.func private @use(!s32i) -> !s32i
+
+  // The block of "L" has no predecessor: only the goto in the `cir.if`
+  // reaches it. It stays as it is; the folders run in the blocks that a
+  // successor reaches, where the first select folds.
+  // CHECK-LABEL: cir.func @with_label(
+  // CHECK:         cir.goto "L"
+  // CHECK:         cir.call @use(%arg1)
+  // CHECK:       ^bb1:  // no predecessors
+  // CHECK-NEXT:    cir.label "L"
+  // CHECK-NEXT:    %[[S:.*]] = cir.select if
+  // CHECK-NEXT:    cir.call @use(%[[S]])
+  // FLAT-LABEL:  cir.func @with_label(
+  // FLAT-NOT:      cir.goto
+  // FLAT:          cir.call @use(%arg1)
+  // FLAT:          %[[S:.*]] = cir.select if
+  // FLAT-NEXT:     cir.call @use(%[[S]])
+  cir.func @with_label(%c: !cir.bool, %a: !s32i, %b: !s32i) -> !s32i {
+    %t = cir.const #true
+    cir.if %c {
+      cir.goto "L"
+    }
+    %s = cir.select if %t then %a else %b : (!cir.bool, !s32i, !s32i) -> !s32i
+    %r = cir.call @use(%s) : (!s32i) -> !s32i
+    cir.return %r : !s32i
+  ^bb1:
+    cir.label "L"
+    %s2 = cir.select if %t then %b else %a : (!cir.bool, !s32i, !s32i) -> !s32i
+    %q = cir.call @use(%s2) : (!s32i) -> !s32i
+    cir.return %q : !s32i
+  }
+
+  // A label inside a region that a fold could drop stays too.
+  // CHECK-LABEL: cir.func @label_in_scope(
+  // CHECK:         cir.scope {
+  // CHECK-NEXT:      cir.label "M"
+  cir.func @label_in_scope(%c: !cir.bool, %a: !s32i) -> !s32i {
+    cir.if %c {
+      cir.goto "M"
+    }
+    cir.return %a : !s32i
+  ^bb1:
+    cir.scope {
+      cir.label "M"
+      %q = cir.call @use(%a) : (!s32i) -> !s32i
+      cir.yield
+    }
+    cir.return %a : !s32i
+  }
+
+  // Without a label, the pass is `canonicalize`: the unreachable block goes.
+  // CHECK-LABEL: cir.func @without_label(
+  // CHECK:         cir.call @use(%arg0)
+  // CHECK-NEXT:    cir.return
+  // CHECK-NEXT:  }
+  cir.func @without_label(%a: !s32i, %b: !s32i) -> !s32i {
+    %t = cir.const #true
+    %s = cir.select if %t then %a else %b : (!cir.bool, !s32i, !s32i) -> !s32i
+    %r = cir.call @use(%s) : (!s32i) -> !s32i
+    cir.return %r : !s32i
+  ^bb1:
+    %d = cir.call @use(%b) : (!s32i) -> !s32i
+    cir.return %d : !s32i
+  }
+}

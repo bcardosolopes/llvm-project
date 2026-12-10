@@ -1,0 +1,64 @@
+// RUN: cir-opt %s --cir-function-attrs | FileCheck %s --check-prefix=NVPTX
+// RUN: sed 's/nvptx64-nvidia-cuda/x86_64-linux-gnu/' %s | cir-opt --cir-function-attrs | FileCheck %s --check-prefix=HOST
+//
+// Verifies `--cir-function-attrs` models the remaining mechanically-verified
+// CUDA `libdevice.10.bc` scalar math functions (`__nv_cospi`, `__nv_sinpi`,
+// `__nv_lgamma`, `__nv_tgamma`, `__nv_j0*`, `__nv_j1*`, `__nv_jn*`, `__nv_y0*`,
+// `__nv_y1*`, `__nv_yn*`) as `memory(none)` and read-only L2-norm helpers
+// (`__nv_norm{,f}`, `__nv_rnorm{,f}`) as `memory(argmem: read)` with arg 1
+// `readonly noescape` strictly on NVPTX triples, staying bare on host triples
+// and `strictfp` declarations.
+
+!s32i = !cir.int<s, 32>
+!f32 = !cir.float
+!f64 = !cir.double
+
+#strict = #cir<extra({strictfp})>
+
+module attributes {cir.triple = "nvptx64-nvidia-cuda"} {
+  // NVPTX-DAG: #[[MEM_NONE:.*]] = #cir<extra({memory = array<i32: 0, 0, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+  // NVPTX-DAG: #[[MEM_ARG_R:.*]] = #cir<extra({memory = array<i32: 0, 1, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+  // NVPTX-DAG: #[[STRICT:.*]] = #cir<extra({strictfp})>
+
+  // NVPTX: cir.func private @__nv_cospi(!cir.double) -> !cir.double extra(#[[MEM_NONE]])
+  // HOST: cir.func private @__nv_cospi(!cir.double) -> !cir.double{{$}}
+  cir.func private @__nv_cospi(!f64) -> !f64
+
+  // NVPTX: cir.func private @__nv_sinpi(!cir.double) -> !cir.double extra(#[[MEM_NONE]])
+  cir.func private @__nv_sinpi(!f64) -> !f64
+
+  // NVPTX: cir.func private @__nv_lgamma(!cir.double) -> !cir.double extra(#[[MEM_NONE]])
+  cir.func private @__nv_lgamma(!f64) -> !f64
+
+  // NVPTX: cir.func private @__nv_tgamma(!cir.double) -> !cir.double extra(#[[MEM_NONE]])
+  cir.func private @__nv_tgamma(!f64) -> !f64
+
+  // NVPTX: cir.func private @__nv_j0(!cir.double) -> !cir.double extra(#[[MEM_NONE]])
+  cir.func private @__nv_j0(!f64) -> !f64
+
+  // NVPTX: cir.func private @__nv_j0f(!cir.float) -> !cir.float extra(#[[MEM_NONE]])
+  cir.func private @__nv_j0f(!f32) -> !f32
+
+  // NVPTX: cir.func private @__nv_jn(!s32i, !cir.double) -> !cir.double extra(#[[MEM_NONE]])
+  cir.func private @__nv_jn(!s32i, !f64) -> !f64
+
+  // NVPTX: cir.func private @__nv_ynf(!s32i, !cir.float) -> !cir.float extra(#[[MEM_NONE]])
+  cir.func private @__nv_ynf(!s32i, !f32) -> !f32
+
+  // NVPTX: cir.func private @__nv_norm(!s32i, !cir.ptr<!cir.double> {cir.noescape, cir.readonly}) -> !cir.double extra(#[[MEM_ARG_R]])
+  // HOST: cir.func private @__nv_norm(!s32i, !cir.ptr<!cir.double>) -> !cir.double{{$}}
+  cir.func private @__nv_norm(!s32i, !cir.ptr<!f64>) -> !f64
+
+  // NVPTX: cir.func private @__nv_normf(!s32i, !cir.ptr<!cir.float> {cir.noescape, cir.readonly}) -> !cir.float extra(#[[MEM_ARG_R]])
+  cir.func private @__nv_normf(!s32i, !cir.ptr<!f32>) -> !f32
+
+  // NVPTX: cir.func private @__nv_rnorm(!s32i, !cir.ptr<!cir.double> {cir.noescape, cir.readonly}) -> !cir.double extra(#[[MEM_ARG_R]])
+  cir.func private @__nv_rnorm(!s32i, !cir.ptr<!f64>) -> !f64
+
+  // NVPTX: cir.func private @__nv_rnormf(!s32i, !cir.ptr<!cir.float> {cir.noescape, cir.readonly}) -> !cir.float extra(#[[MEM_ARG_R]])
+  cir.func private @__nv_rnormf(!s32i, !cir.ptr<!f32>) -> !f32
+
+  // Negative: `strictfp` declaration stays conservative!
+  // NVPTX: cir.func private @__nv_y0(!cir.double) -> !cir.double extra(#[[STRICT]])
+  cir.func private @__nv_y0(!f64) -> !f64 extra(#strict)
+}

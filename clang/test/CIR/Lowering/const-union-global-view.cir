@@ -1,0 +1,29 @@
+// RUN: cir-translate -cir-to-llvmir --target aarch64-unknown-linux-android29 --disable-cc-lowering -o - %s | FileCheck %s
+
+// A global whose initializer holds a #cir.const_union lowers to a global of
+// the legalized initializer's type, which can have more members than the
+// global's CIR type (here a padding member before the union). A
+// #cir.global_view indexes the CIR type, so the address must not depend on
+// whether the view is lowered before or after the global.
+
+!s32i = !cir.int<s, 32>
+!rec_U = !cir.record<union "U" {!s32i, !cir.float, !cir.double}>
+!rec_S = !cir.record<struct "S" {!s32i, !rec_U, !s32i}>
+
+module attributes {cir.lang = #cir.lang<cxx>} {
+  // Views lowered before the global.
+  cir.global external @early_b = #cir.global_view<@s, [2 : i32]> : !cir.ptr<!s32i>
+  cir.global external @early_u = #cir.global_view<@s, [1 : i32]> : !cir.ptr<!rec_U>
+  // CHECK: @early_b = global ptr getelementptr (i8, ptr @s, i64 16)
+  // CHECK: @early_u = global ptr getelementptr (i8, ptr @s, i64 8)
+
+  // struct S { int a; U u; int b; } s = {1, {.f = 2.0f}, 3};
+  cir.global external @s = #cir.const_record<{#cir.int<1> : !s32i, #cir.const_union<1 = #cir.fp<2.0> : !cir.float> : !rec_U, #cir.int<3> : !s32i}> : !rec_S {alignment = 8 : i64}
+  // CHECK: @s = global { i32, [4 x i8], { float, [4 x i8] }, i32, [4 x i8] } { i32 1, [4 x i8] undef, { float, [4 x i8] } { float 2.000000e+00, [4 x i8] undef }, i32 3, [4 x i8] undef }, align 8
+
+  // Views lowered after the global.
+  cir.global external @late_b = #cir.global_view<@s, [2 : i32]> : !cir.ptr<!s32i>
+  cir.global external @late_u = #cir.global_view<@s, [1 : i32]> : !cir.ptr<!rec_U>
+  // CHECK: @late_b = global ptr getelementptr (i8, ptr @s, i64 16)
+  // CHECK: @late_u = global ptr getelementptr (i8, ptr @s, i64 8)
+}

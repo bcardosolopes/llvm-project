@@ -1,0 +1,75 @@
+// What cir-std-raise records survives a link. The module's `cir.std_records`
+// keeps every input's records, and drops a record two inputs describe
+// differently. When one copy of a function is kept for another, it keeps a
+// `cir.std*` fact only where both copies state it, and of an operand list
+// only the operands both list. Lowering to LLVM IR leaves the facts out, so
+// the IR is the same as without them.
+//
+// RUN: rm -rf %t && split-file %s %t && cd %t
+// RUN: cir-link a.cir b.cir -o merged.cir
+// RUN: FileCheck %s --input-file=merged.cir
+// RUN: cir-link a.cir b.cir --emit-llvm --emit-llvm-text -o with.ll
+// RUN: cd plain && cir-link a.cir b.cir --emit-llvm --emit-llvm-text \
+// RUN:   -o ../without.ll
+// RUN: diff %t/with.ll %t/without.ll
+
+// CHECK: module attributes {cir.std_records = {class.Both = {family = "vector"}, class.OnlyA = {family = "string", sso_cap = 22 : i64}, class.OnlyB = {family = "map"}}}
+
+// CHECK-LABEL: cir.func linkonce_odr @size(
+// CHECK-SAME: cir.std = "string_size"
+// CHECK-SAME: cir.std_readonly_nocapture = [0 : i32]
+// CHECK-NOT: cir.std_write_free
+// CHECK-LABEL: cir.func linkonce_odr @push(
+// CHECK-NOT: cir.std
+
+//--- a.cir
+!s32i = !cir.int<s, 32>
+module attributes {cir.std_records = {"class.Both" = {family = "vector"}, "class.OnlyA" = {family = "string", sso_cap = 22 : i64}, "class.Clash" = {family = "string", sso_cap = 22 : i64}}} {
+  cir.func linkonce_odr @size(%arg0: !cir.ptr<!s32i>, %arg1: !cir.ptr<!s32i>) -> !s32i attributes {cir.std = "string_size", cir.std_readonly_nocapture = [0 : i32, 1 : i32], cir.std_write_free} {
+    %0 = cir.const #cir.int<1> : !s32i
+    cir.return %0 : !s32i
+  }
+  cir.func linkonce_odr @push(%arg0: !cir.ptr<!s32i>) -> !s32i attributes {cir.std = "vector_push_back"} {
+    %0 = cir.const #cir.int<2> : !s32i
+    cir.return %0 : !s32i
+  }
+}
+
+//--- b.cir
+!s32i = !cir.int<s, 32>
+module attributes {cir.std_records = {"class.Both" = {family = "vector"}, "class.OnlyB" = {family = "map"}, "class.Clash" = {family = "string", sso_cap = 15 : i64}}} {
+  cir.func linkonce_odr @size(%arg0: !cir.ptr<!s32i>, %arg1: !cir.ptr<!s32i>) -> !s32i attributes {cir.std = "string_size", cir.std_readonly_nocapture = [0 : i32]} {
+    %0 = cir.const #cir.int<1> : !s32i
+    cir.return %0 : !s32i
+  }
+  cir.func linkonce_odr @push(%arg0: !cir.ptr<!s32i>) -> !s32i attributes {cir.std = "vector_emplace_back"} {
+    %0 = cir.const #cir.int<2> : !s32i
+    cir.return %0 : !s32i
+  }
+}
+
+//--- plain/a.cir
+!s32i = !cir.int<s, 32>
+module {
+  cir.func linkonce_odr @size(%arg0: !cir.ptr<!s32i>, %arg1: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.const #cir.int<1> : !s32i
+    cir.return %0 : !s32i
+  }
+  cir.func linkonce_odr @push(%arg0: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.const #cir.int<2> : !s32i
+    cir.return %0 : !s32i
+  }
+}
+
+//--- plain/b.cir
+!s32i = !cir.int<s, 32>
+module {
+  cir.func linkonce_odr @size(%arg0: !cir.ptr<!s32i>, %arg1: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.const #cir.int<1> : !s32i
+    cir.return %0 : !s32i
+  }
+  cir.func linkonce_odr @push(%arg0: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.const #cir.int<2> : !s32i
+    cir.return %0 : !s32i
+  }
+}

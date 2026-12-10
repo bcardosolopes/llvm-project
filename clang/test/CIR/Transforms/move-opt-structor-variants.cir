@@ -1,0 +1,248 @@
+// copy->move must pick the right *structor variant*.
+//
+// Itanium emits one function per variant. For a class with virtual bases the
+// complete-object variant C1 is (this, source) and the base-object variant C2
+// is (this, VTT, source), so they differ by signature. For a class without
+// virtual bases they share a signature, and only the `variant` field on
+// `#cir.cxx_ctor` tells them apart.
+//
+// Selection is therefore two-step: filter by the copy's function type, which
+// the rewrite requires anyway (it only swaps the callee symbol), then use the
+// variant to break a remaining tie. The variant is a tie-breaker and not a
+// filter on purpose -- see @lone_other_variant_site.
+//
+// RUN: cir-opt %s --cir-move-opt='copy-to-move=true' -cir-move-opt-require-equivalence=false -o - 2>/dev/null \
+// RUN:   | FileCheck %s
+// RUN: cir-opt %s --cir-move-opt='copy-to-move=true' -cir-move-opt-require-equivalence=false -o /dev/null 2>&1 \
+// RUN:   | FileCheck --check-prefix=REMARK %s
+
+!s32i = !cir.int<s, 32>
+!void = !cir.void
+!rec_V = !cir.record<struct "V" {!s32i}>
+!rec_Q = !cir.record<struct "Q" {!s32i}>
+!rec_R = !cir.record<struct "R" {!s32i}>
+!rec_W = !cir.record<struct "W" {!s32i}>
+!rec_S = !cir.record<struct "S" {!s32i}>
+!rec_T = !cir.record<struct "T" {!s32i}>
+
+module {
+  // The copy constructors are defined: one with no body here could keep its
+  // source's address, and the source would escape.
+  //
+  // Record V has virtual bases, so the variants differ by signature.
+  // Complete-object variants: (this, source).
+  cir.func linkonce_odr @_ZN1VC1ERKS_(%arg0: !cir.ptr<!rec_V>, %arg1: !cir.ptr<!rec_V>)
+    special_member<#cir.cxx_ctor<!rec_V, copy, complete>> {
+    cir.return
+  }
+  cir.func private @_ZN1VC1EOS_(!cir.ptr<!rec_V>, !cir.ptr<!rec_V>)
+    special_member<#cir.cxx_ctor<!rec_V, move, complete>>
+
+  // Base-object variants: (this, VTT, source).
+  cir.func linkonce_odr @_ZN1VC2ERKS_(%arg0: !cir.ptr<!rec_V>, %arg1: !cir.ptr<!cir.ptr<!void>>, %arg2: !cir.ptr<!rec_V>)
+    special_member<#cir.cxx_ctor<!rec_V, copy, base>> {
+    cir.return
+  }
+  cir.func private @_ZN1VC2EOS_(!cir.ptr<!rec_V>, !cir.ptr<!cir.ptr<!void>>,
+                                !cir.ptr<!rec_V>)
+    special_member<#cir.cxx_ctor<!rec_V, move, base>>
+
+  // Record Q has no virtual bases: one copy ctor and two move ctors that the
+  // signature filter cannot tell apart. This is the common case -- 31% of the
+  // candidate population -- and the variant is what separates them.
+  cir.func linkonce_odr @_ZN1QC1ERKS_(%arg0: !cir.ptr<!rec_Q>, %arg1: !cir.ptr<!rec_Q>)
+    special_member<#cir.cxx_ctor<!rec_Q, copy, complete>> {
+    cir.return
+  }
+  cir.func private @_ZN1QC1EOS_(!cir.ptr<!rec_Q>, !cir.ptr<!rec_Q>)
+    special_member<#cir.cxx_ctor<!rec_Q, move, complete>>
+  cir.func private @_ZN1QC2EOS_(!cir.ptr<!rec_Q>, !cir.ptr<!rec_Q>)
+    special_member<#cir.cxx_ctor<!rec_Q, move, base>>
+
+  // Record R: two move ctors of the same signature *and* the same variant.
+  // Nothing distinguishes them, so this is the residual ambiguity.
+  cir.func linkonce_odr @_ZN1RC1ERKS_(%arg0: !cir.ptr<!rec_R>, %arg1: !cir.ptr<!rec_R>)
+    special_member<#cir.cxx_ctor<!rec_R, copy, complete>> {
+    cir.return
+  }
+  cir.func private @_ZN1RC1EOS_(!cir.ptr<!rec_R>, !cir.ptr<!rec_R>)
+    special_member<#cir.cxx_ctor<!rec_R, move, complete>>
+  cir.func private @_ZN1RC1EOS_dup(!cir.ptr<!rec_R>, !cir.ptr<!rec_R>)
+    special_member<#cir.cxx_ctor<!rec_R, move, complete>>
+
+  // Record W: a complete-object copy, but only the base-object move was
+  // emitted. With no virtual bases the two are the same code, and there is no
+  // tie to break, so the lone candidate is still the right callee.
+  cir.func linkonce_odr @_ZN1WC1ERKS_(%arg0: !cir.ptr<!rec_W>, %arg1: !cir.ptr<!rec_W>)
+    special_member<#cir.cxx_ctor<!rec_W, copy, complete>> {
+    cir.return
+  }
+  cir.func private @_ZN1WC2EOS_(!cir.ptr<!rec_W>, !cir.ptr<!rec_W>)
+    special_member<#cir.cxx_ctor<!rec_W, move, base>>
+
+  // Records S and T: two *defined* move ctors of the same signature and
+  // variant, as a merged module produces when cir-link canonicalizes the
+  // closures of two lambdas that capture the same types into one record. S's
+  // two are the same code, so either is the copy's move; T's differ, so
+  // neither is safe to pick.
+  cir.func linkonce_odr @_ZN1SC1ERKS_(%arg0: !cir.ptr<!rec_S>, %arg1: !cir.ptr<!rec_S>)
+    special_member<#cir.cxx_ctor<!rec_S, copy, complete>> {
+    cir.return
+  }
+  cir.func @_ZN1SC1EOS_(%arg0: !cir.ptr<!rec_S>, %arg1: !cir.ptr<!rec_S>)
+    special_member<#cir.cxx_ctor<!rec_S, move, complete>> {
+    %0 = cir.get_member %arg1[0] {name = "v"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    %2 = cir.get_member %arg0[0] {name = "v"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+    cir.store %1, %2 : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+  cir.func @_ZN1SC1EOS_twin(%arg0: !cir.ptr<!rec_S>, %arg1: !cir.ptr<!rec_S>)
+    special_member<#cir.cxx_ctor<!rec_S, move, complete>> {
+    %0 = cir.get_member %arg1[0] {name = "v"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    %2 = cir.get_member %arg0[0] {name = "v"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+    cir.store %1, %2 : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+  cir.func linkonce_odr @_ZN1TC1ERKS_(%arg0: !cir.ptr<!rec_T>, %arg1: !cir.ptr<!rec_T>)
+    special_member<#cir.cxx_ctor<!rec_T, copy, complete>> {
+    cir.return
+  }
+  cir.func @_ZN1TC1EOS_(%arg0: !cir.ptr<!rec_T>, %arg1: !cir.ptr<!rec_T>)
+    special_member<#cir.cxx_ctor<!rec_T, move, complete>> {
+    %0 = cir.get_member %arg1[0] {name = "v"} : !cir.ptr<!rec_T> -> !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    %2 = cir.get_member %arg0[0] {name = "v"} : !cir.ptr<!rec_T> -> !cir.ptr<!s32i>
+    cir.store %1, %2 : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+  cir.func @_ZN1TC1EOS_other(%arg0: !cir.ptr<!rec_T>, %arg1: !cir.ptr<!rec_T>)
+    special_member<#cir.cxx_ctor<!rec_T, move, complete>> {
+    %0 = cir.const #cir.int<0> : !s32i
+    %1 = cir.get_member %arg0[0] {name = "v"} : !cir.ptr<!rec_T> -> !cir.ptr<!s32i>
+    cir.store %0, %1 : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+
+  // The C1 copy is rewritten to the C1 move, never to the C2 move.
+  cir.func @c1_site() {
+    // CHECK-LABEL: cir.func @c1_site()
+    %0 = cir.alloca !rec_V, !cir.ptr<!rec_V>, ["a"] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_V, !cir.ptr<!rec_V>, ["b"] {alignment = 4 : i64}
+    %2 = cir.const #cir.int<7> : !s32i
+    %3 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_V> -> !cir.ptr<!s32i>
+    cir.store align(4) %2, %3 : !s32i, !cir.ptr<!s32i>
+    // CHECK: cir.call @_ZN1VC1EOS_(
+    // CHECK-NOT: cir.call @_ZN1VC1ERKS_(
+    // CHECK-NOT: cir.call @_ZN1VC2EOS_(
+    cir.call @_ZN1VC1ERKS_(%1, %0) : (!cir.ptr<!rec_V>, !cir.ptr<!rec_V>) -> ()
+    cir.return
+  }
+
+  // The C2 copy is left alone: operand 1 is the VTT, not the source. The
+  // liveness check asks whether operand 1 is dead, which for (this, VTT,
+  // source) is the wrong value entirely. Counted as MoCopyExtraCallArgs
+  // rather than silently answered.
+  cir.func @c2_site(%vtt: !cir.ptr<!cir.ptr<!void>>) {
+    // CHECK-LABEL: cir.func @c2_site(
+    %0 = cir.alloca !rec_V, !cir.ptr<!rec_V>, ["a"] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_V, !cir.ptr<!rec_V>, ["b"] {alignment = 4 : i64}
+    %2 = cir.const #cir.int<7> : !s32i
+    %3 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_V> -> !cir.ptr<!s32i>
+    cir.store align(4) %2, %3 : !s32i, !cir.ptr<!s32i>
+    // CHECK: cir.call @_ZN1VC2ERKS_(
+    // CHECK-NOT: cir.call @_ZN1VC2EOS_(
+    cir.call @_ZN1VC2ERKS_(%1, %vtt, %0)
+      : (!cir.ptr<!rec_V>, !cir.ptr<!cir.ptr<!void>>, !cir.ptr<!rec_V>) -> ()
+    cir.return
+  }
+
+  // Same signature, different variant: the C1 copy resolves to the C1 move.
+  // Before the variant was recorded this was declined as ambiguous.
+  cir.func @same_signature_site() {
+    // CHECK-LABEL: cir.func @same_signature_site()
+    %0 = cir.alloca !rec_Q, !cir.ptr<!rec_Q>, ["a"] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_Q, !cir.ptr<!rec_Q>, ["b"] {alignment = 4 : i64}
+    %2 = cir.const #cir.int<7> : !s32i
+    %3 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_Q> -> !cir.ptr<!s32i>
+    cir.store align(4) %2, %3 : !s32i, !cir.ptr<!s32i>
+    // CHECK: cir.call @_ZN1QC1EOS_(
+    // CHECK-NOT: cir.call @_ZN1QC1ERKS_(
+    // CHECK-NOT: cir.call @_ZN1QC2EOS_(
+    cir.call @_ZN1QC1ERKS_(%1, %0) : (!cir.ptr<!rec_Q>, !cir.ptr<!rec_Q>) -> ()
+    cir.return
+  }
+
+  // Only the other variant was emitted. One viable candidate, no tie, so the
+  // variant never gets a say: rewritten. Requiring an exact variant match
+  // would decline this, which is why the variant widens and never narrows.
+  cir.func @lone_other_variant_site() {
+    // CHECK-LABEL: cir.func @lone_other_variant_site()
+    %0 = cir.alloca !rec_W, !cir.ptr<!rec_W>, ["a"] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_W, !cir.ptr<!rec_W>, ["b"] {alignment = 4 : i64}
+    %2 = cir.const #cir.int<7> : !s32i
+    %3 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_W> -> !cir.ptr<!s32i>
+    cir.store align(4) %2, %3 : !s32i, !cir.ptr<!s32i>
+    // CHECK: cir.call @_ZN1WC2EOS_(
+    // CHECK-NOT: cir.call @_ZN1WC1ERKS_(
+    cir.call @_ZN1WC1ERKS_(%1, %0) : (!cir.ptr<!rec_W>, !cir.ptr<!rec_W>) -> ()
+    cir.return
+  }
+
+  // Same signature *and* same variant: bail rather than guess.
+  cir.func @ambiguous_site() {
+    // CHECK-LABEL: cir.func @ambiguous_site()
+    %0 = cir.alloca !rec_R, !cir.ptr<!rec_R>, ["a"] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_R, !cir.ptr<!rec_R>, ["b"] {alignment = 4 : i64}
+    %2 = cir.const #cir.int<7> : !s32i
+    %3 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_R> -> !cir.ptr<!s32i>
+    cir.store align(4) %2, %3 : !s32i, !cir.ptr<!s32i>
+    // CHECK: cir.call @_ZN1RC1ERKS_(
+    // CHECK-NOT: cir.call @_ZN1RC1EOS_(
+    cir.call @_ZN1RC1ERKS_(%1, %0) : (!cir.ptr<!rec_R>, !cir.ptr<!rec_R>) -> ()
+    cir.return
+  }
+
+  // Two move ctors that are the same code: either is right, so rewritten.
+  cir.func @identical_bodies_site() {
+    // CHECK-LABEL: cir.func @identical_bodies_site()
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["a"] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["b"] {alignment = 4 : i64}
+    %2 = cir.const #cir.int<7> : !s32i
+    %3 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+    cir.store align(4) %2, %3 : !s32i, !cir.ptr<!s32i>
+    // CHECK: cir.call @_ZN1SC1EOS_(
+    // CHECK-NOT: cir.call @_ZN1SC1ERKS_(
+    cir.call @_ZN1SC1ERKS_(%1, %0) : (!cir.ptr<!rec_S>, !cir.ptr<!rec_S>) -> ()
+    cir.return
+  }
+
+  // Two move ctors that differ: still a bail.
+  cir.func @different_bodies_site() {
+    // CHECK-LABEL: cir.func @different_bodies_site()
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["a"] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["b"] {alignment = 4 : i64}
+    %2 = cir.const #cir.int<7> : !s32i
+    %3 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_T> -> !cir.ptr<!s32i>
+    cir.store align(4) %2, %3 : !s32i, !cir.ptr<!s32i>
+    // CHECK: cir.call @_ZN1TC1ERKS_(
+    // CHECK-NOT: cir.call @_ZN1TC1EOS_
+    cir.call @_ZN1TC1ERKS_(%1, %0) : (!cir.ptr<!rec_T>, !cir.ptr<!rec_T>) -> ()
+    cir.return
+  }
+}
+
+// Each rejection is attributed, not silent. Both missed remarks come from the
+// candidate walk, the applied ones from the rewrite that follows it, so this is
+// the order they are emitted in.
+// REMARK: [CIR-PASS-MISSED:cir-move-opt] copy call has parameters beyond
+// REMARK-SAME: (this, source)
+// REMARK: [CIR-PASS-MISSED:cir-move-opt] several move functions of the record
+// REMARK-SAME: match the copy's signature
+// REMARK: [CIR-PASS-MISSED:cir-move-opt] several move functions of the record
+// REMARK-SAME: match the copy's signature
+// REMARK: [CIR-PASS:cir-move-opt] transformed copy into move
+// REMARK: [CIR-PASS:cir-move-opt] transformed copy into move
+// REMARK: [CIR-PASS:cir-move-opt] transformed copy into move
+// REMARK: [CIR-PASS:cir-move-opt] transformed copy into move

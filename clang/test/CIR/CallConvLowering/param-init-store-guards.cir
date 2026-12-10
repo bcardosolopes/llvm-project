@@ -1,0 +1,205 @@
+// RUN: cir-opt %s -cir-call-conv-lowering -o - \
+// RUN:   | cir-translate --cir-to-llvmir -o %t.ll
+// RUN: opt -passes=verify -disable-output %t.ll
+// RUN: FileCheck %s < %t.ll
+
+// Which local takes over a record parameter's slot, on the path for an argument
+// with one use (`findArgInitStoreChain`) and the one for an argument with more
+// (`replaceArgWithoutInitStoreChain`). The prolog fills the slot before the
+// function's first op, so a store of the argument counts only if it runs once
+// (in the entry block, or the first region of a scope, cleanup scope or try)
+// and is the local's first access, straight into a local marked `init` with no
+// lifetime marker. Otherwise the store stays and stores the value the caller
+// passed. No CIRGen output has these shapes; `forward-records` makes them once
+// it forwards a parameter's local.
+
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+!rec_T = !cir.record<struct "T" {!s32i, !s32i}>
+!rec_S = !cir.record<struct "S" {!rec_T}>
+module attributes {cir.triple = "aarch64-unknown-linux-android26",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @sink(!rec_T)
+  cir.func private @sink64(!u64i)
+  cir.func private @touch(!cir.ptr<!rec_T>)
+  cir.func private @make() -> !rec_T
+
+  // `T r = (touch(&r), x); return r;` after forwarding: the call writes the
+  // local before the argument is stored into it.
+  // CHECK-LABEL: define i64 @writtenFirst(i64 %0)
+  // CHECK: store i64 %0, ptr %[[P:[0-9]+]]
+  // CHECK-NOT: load %struct.T
+  // CHECK: call void @touch(ptr noundef %[[R:[0-9]+]])
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 4 %[[R]], ptr align 4 %[[P]], i64 8, i1 false)
+  // CHECK-NEXT: %[[L:.*]] = load i64, ptr %[[R]]
+  // CHECK-NEXT: ret i64 %[[L]]
+  cir.func @writtenFirst(%arg0: !rec_T) -> !rec_T {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["r", init] {alignment = 4 : i64}
+    cir.call @touch(%0) : (!cir.ptr<!rec_T>) -> ()
+    cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+    %1 = cir.load %0 : !cir.ptr<!rec_T>, !rec_T
+    cir.return %1 : !rec_T
+  }
+
+  // NRVO: the return slot, written before the argument is stored into it.
+  // CHECK-LABEL: define i64 @nrvoTouched(i64 %0)
+  // CHECK: store i64 %0, ptr %[[P:[0-9]+]]
+  // CHECK-NOT: load %struct.T
+  // CHECK: call void @touch(ptr noundef %[[R:[0-9]+]])
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 4 %[[R]], ptr align 4 %[[P]], i64 8, i1 false)
+  // CHECK-NEXT: %[[L:.*]] = load i64, ptr %[[R]]
+  // CHECK-NEXT: ret i64 %[[L]]
+  cir.func @nrvoTouched(%arg0: !rec_T) -> !rec_T {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["__retval", init, return_slot] {alignment = 4 : i64}
+    cir.call @touch(%0) : (!cir.ptr<!rec_T>) -> ()
+    cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+    %1 = cir.load %0 : !cir.ptr<!rec_T>, !rec_T
+    cir.return %1 : !rec_T
+  }
+
+  // The same with a second use of the argument.
+  // CHECK-LABEL: define void @writtenFirstTwoUses(i64 %0)
+  // CHECK: store i64 %0, ptr %[[P:[0-9]+]]
+  // CHECK-NOT: load %struct.T
+  // CHECK: call void @touch(ptr noundef %[[Y:[0-9]+]])
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 4 %[[Y]], ptr align 4 %[[P]], i64 8, i1 false)
+  cir.func @writtenFirstTwoUses(%arg0: !rec_T) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["y", init] {alignment = 4 : i64}
+    cir.call @touch(%0) : (!cir.ptr<!rec_T>) -> ()
+    cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+    %1 = cir.load %0 : !cir.ptr<!rec_T>, !rec_T
+    cir.call @sink(%1) : (!rec_T) -> ()
+    cir.call @sink(%arg0) : (!rec_T) -> ()
+    cir.return
+  }
+
+  // `T y = make(); sink(y); y = x; sink(y);` after forwarding: the local is
+  // stored and read before the argument is stored into it.
+  // CHECK-LABEL: define void @readFirst(i64 %0)
+  // CHECK: store i64 %0, ptr %[[P:[0-9]+]]
+  // CHECK-NOT: load %struct.T
+  // CHECK: call void @sink(
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 4 %[[Y:[0-9]+]], ptr align 4 %[[P]], i64 8, i1 false)
+  // CHECK-NEXT: %[[L:.*]] = load i64, ptr %[[Y]]
+  // CHECK-NEXT: call void @sink(i64 %[[L]])
+  cir.func @readFirst(%arg0: !rec_T) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["y", init] {alignment = 4 : i64}
+    %1 = cir.call @make() : () -> !rec_T
+    cir.store %1, %0 : !rec_T, !cir.ptr<!rec_T>
+    %2 = cir.load %0 : !cir.ptr<!rec_T>, !rec_T
+    cir.call @sink(%2) : (!rec_T) -> ()
+    cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+    %3 = cir.load %0 : !cir.ptr<!rec_T>, !rec_T
+    cir.call @sink(%3) : (!rec_T) -> ()
+    cir.return
+  }
+
+  // A store in a loop body: each iteration must store the argument again.
+  // CHECK-LABEL: define void @inLoop(i64 %0, i1 noundef %1)
+  // CHECK: store i64 %0, ptr %[[P:[0-9]+]]
+  // CHECK-NOT: load %struct.T
+  // CHECK: br i1 %1, label %[[BODY:[0-9]+]]
+  // CHECK: [[BODY]]:
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 4 %[[T:[0-9]+]], ptr align 4 %[[P]], i64 8, i1 false)
+  // CHECK: store i32 5, ptr
+  cir.func @inLoop(%arg0: !rec_T, %arg1: !cir.bool) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["t", init] {alignment = 4 : i64}
+    cir.while {
+      cir.condition(%arg1)
+    } do {
+      cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+      %1 = cir.load %0 : !cir.ptr<!rec_T>, !rec_T
+      cir.call @sink(%1) : (!rec_T) -> ()
+      %2 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_T> -> !cir.ptr<!s32i>
+      %3 = cir.const #cir.int<5> : !s32i
+      cir.store %3, %2 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // A local with lifetime markers keeps them on itself, not on the slot.
+  // CHECK-LABEL: define void @lifetimeLocal(i64 %0)
+  // CHECK: store i64 %0, ptr %[[P:[0-9]+]]
+  // CHECK-NOT: lifetime.start.p0(ptr %[[P]])
+  // CHECK: call void @llvm.lifetime.start.p0(ptr %[[Y:[0-9]+]])
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 4 %[[Y]], ptr align 4 %[[P]], i64 8, i1 false)
+  cir.func @lifetimeLocal(%arg0: !rec_T) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["y", init] {alignment = 4 : i64}
+    cir.lifetime.start %0 : !cir.ptr<!rec_T>
+    cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+    %1 = cir.load %0 : !cir.ptr<!rec_T>, !rec_T
+    cir.call @sink(%1) : (!rec_T) -> ()
+    cir.lifetime.end %0 : !cir.ptr<!rec_T>
+    cir.return
+  }
+
+  // `S::S(T x) : h(x)` after forwarding: the target is a member of `this`,
+  // which must keep its address and get the value.
+  // CHECK-LABEL: define void @memberOfThis(ptr noundef %0, i64 %1)
+  // CHECK: store i64 %1, ptr %[[P:[0-9]+]]
+  // CHECK-NOT: load %struct.T
+  // CHECK: %[[M:.*]] = getelementptr inbounds nuw %struct.S, ptr %{{.*}}, i32 0, i32 0
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 4 %[[M]], ptr align 4 %[[P]], i64 8, i1 false)
+  cir.func @memberOfThis(%arg0: !cir.ptr<!rec_S>, %arg1: !rec_T) {
+    %0 = cir.alloca !cir.ptr<!rec_S>, !cir.ptr<!cir.ptr<!rec_S>>, ["this", init] {alignment = 8 : i64}
+    cir.store %arg0, %0 : !cir.ptr<!rec_S>, !cir.ptr<!cir.ptr<!rec_S>>
+    %1 = cir.load %0 : !cir.ptr<!cir.ptr<!rec_S>>, !cir.ptr<!rec_S>
+    %2 = cir.get_member %1[0] {name = "h"} : !cir.ptr<!rec_S> -> !cir.ptr<!rec_T>
+    cir.store %arg1, %2 : !rec_T, !cir.ptr<!rec_T>
+    cir.return
+  }
+
+  // A store through an address cast into a local read as itself: the local
+  // must be filled.
+  // CHECK-LABEL: define void @castAddress(i64 %0)
+  // CHECK: store i64 %0, ptr %[[P:[0-9]+]]
+  // CHECK-NOT: load %struct.T
+  // CHECK: %[[X:[0-9]+]] = alloca i64
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 4 %[[X]], ptr align 4 %[[P]], i64 8, i1 false)
+  // CHECK-NEXT: %[[L:.*]] = load i64, ptr %[[X]]
+  // CHECK-NEXT: call void @sink64(i64 noundef %[[L]])
+  cir.func @castAddress(%arg0: !rec_T) {
+    %0 = cir.alloca !u64i, !cir.ptr<!u64i>, ["x", init] {alignment = 8 : i64}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!u64i> -> !cir.ptr<!rec_T>
+    cir.store %arg0, %1 : !rec_T, !cir.ptr<!rec_T>
+    %2 = cir.load %0 : !cir.ptr<!u64i>, !u64i
+    cir.call @sink64(%2) : (!u64i) -> ()
+    cir.return
+  }
+
+  // CIRGen stores a parameter inside the cleanup scope of an earlier one.
+  // The store runs once, first: the local still moves onto the slot.
+  // CHECK-LABEL: define void @inCleanupScope(i64 %0)
+  // CHECK-NEXT: %[[P:[0-9]+]] = alloca %struct.T
+  // CHECK-NEXT: store i64 %0, ptr %[[P]]
+  // CHECK-NOT: alloca %struct.T
+  // CHECK: %[[L:.*]] = load i64, ptr %[[P]]
+  // CHECK-NEXT: call void @sink(i64 %[[L]])
+  cir.func @inCleanupScope(%arg0: !rec_T) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init] {alignment = 4 : i64}
+    cir.cleanup.scope {
+      cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+      %1 = cir.load %0 : !cir.ptr<!rec_T>, !rec_T
+      cir.call @sink(%1) : (!rec_T) -> ()
+      cir.yield
+    } cleanup {
+      cir.yield
+    }
+    cir.return
+  }
+
+  // CIRGen's own shape still moves the local onto the slot: no copy.
+  // CHECK-LABEL: define void @cirgen(i64 %0)
+  // CHECK-NEXT: %[[P:[0-9]+]] = alloca %struct.T
+  // CHECK-NEXT: store i64 %0, ptr %[[P]]
+  // CHECK-NEXT: %[[L:.*]] = load i64, ptr %[[P]]
+  // CHECK-NEXT: call void @sink(i64 %[[L]])
+  cir.func @cirgen(%arg0: !rec_T) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+    %1 = cir.load %0 : !cir.ptr<!rec_T>, !rec_T
+    cir.call @sink(%1) : (!rec_T) -> ()
+    cir.return
+  }
+}

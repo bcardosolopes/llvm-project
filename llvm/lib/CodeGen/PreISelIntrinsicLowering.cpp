@@ -131,6 +131,46 @@ static bool lowerLoadRelative(Function &F) {
   return Changed;
 }
 
+// Lower llvm.typeid.load to the load Clang emits without
+// -fmark-polymorphic-typeid: the pointer below the address point, or, for the
+// relative layout, the proxy at the 32-bit offset below it.
+static bool lowerTypeidLoad(Function &F) {
+  if (F.use_empty())
+    return false;
+
+  bool Changed = false;
+  const DataLayout &DL = F.getDataLayout();
+  Type *Int32Ty = Type::getInt32Ty(F.getContext());
+
+  for (Use &U : llvm::make_early_inc_range(F.uses())) {
+    auto *CI = dyn_cast<CallInst>(U.getUser());
+    if (!CI || CI->getCalledOperand() != &F)
+      continue;
+
+    IRBuilder<> B(CI);
+    Value *VTable = CI->getArgOperand(0);
+    Type *PtrTy = CI->getType();
+    Value *Slot;
+    if (cast<ConstantInt>(CI->getArgOperand(2))->isOne()) {
+      Value *OffsetPtr =
+          B.CreatePtrAdd(VTable, ConstantInt::get(Int32Ty, -4, true));
+      Value *Offset = B.CreateAlignedLoad(Int32Ty, OffsetPtr, Align(4));
+      Slot = B.CreatePtrAdd(VTable, Offset);
+    } else {
+      Slot = B.CreateConstInBoundsGEP1_64(PtrTy, VTable, -1ULL);
+    }
+    LoadInst *TypeInfo = B.CreateAlignedLoad(
+        PtrTy, Slot,
+        DL.getPointerABIAlignment(PtrTy->getPointerAddressSpace()));
+    TypeInfo->takeName(CI);
+    CI->replaceAllUsesWith(TypeInfo);
+    CI->eraseFromParent();
+    Changed = true;
+  }
+
+  return Changed;
+}
+
 // ObjCARC has knowledge about whether an obj-c runtime function needs to be
 // always tail-called or never tail-called.
 static CallInst::TailCallKind getOverridingTailCallKind(const Function &F) {
@@ -629,6 +669,9 @@ bool PreISelIntrinsicLowering::lowerIntrinsics(Module &M) const {
       break;
     case Intrinsic::load_relative:
       Changed |= lowerLoadRelative(F);
+      break;
+    case Intrinsic::typeid_load:
+      Changed |= lowerTypeidLoad(F);
       break;
     case Intrinsic::is_constant:
     case Intrinsic::objectsize:

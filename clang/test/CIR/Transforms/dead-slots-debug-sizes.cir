@@ -1,0 +1,51 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-dead-slots))' --verify-each --split-input-file -o - | FileCheck %s
+//
+// cir-dead-slots gives a variable with no expression the stored value only
+// when the variable is known to be no smaller than the slot. A module
+// imported with flat composite types names a composite type by its recId
+// alone; the size comes from the type's entry in `llvm.di_composite_types`.
+// A type whose size is not known gets poison.
+
+!void = !cir.void
+!rec_L = !cir.record<struct "L" {!cir.ptr<!void>}>
+#file = #llvm.di_file<"t.cpp" in "">
+#cu = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_C_plus_plus_14, file = #file, isOptimized = true, emissionKind = Full>
+#sp = #llvm.di_subprogram<id = distinct[1]<>, compileUnit = #cu, scope = #file, name = "f", file = #file, line = 1, scopeLine = 1, subprogramFlags = Definition>
+#L_entry = #llvm.di_composite_type<recId = distinct[2]<>, tag = DW_TAG_structure_type, name = "L", file = #file, line = 1, sizeInBits = 64>
+#L_ref = #llvm.di_composite_type<recId = distinct[2]<>, isRecSelf = true>
+#loc_var = #llvm.di_local_variable<scope = #sp, name = "loc", file = #file, line = 1, arg = 1, type = #L_ref>
+module attributes {llvm.di_composite_types = [#L_entry]} {
+  // CHECK-LABEL: cir.func @flat(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.debug.value %arg0 {{.*}} : !cir.ptr<!void>
+  // CHECK-NEXT:    cir.return
+  cir.func @flat(%arg0: !cir.ptr<!void>) {
+    %0 = cir.alloca !rec_L, !cir.ptr<!rec_L>, [""] {alignment = 8 : i64, cir.debug_local = #loc_var, cir.debug_local_loc = loc("t.cpp":1:10)}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_L> -> !cir.ptr<!cir.ptr<!void>>
+    cir.store align(8) %arg0, %1 : !cir.ptr<!void>, !cir.ptr<!cir.ptr<!void>>
+    cir.return
+  }
+}
+
+// -----
+
+!void = !cir.void
+!rec_L = !cir.record<struct "L" {!cir.ptr<!void>}>
+#file = #llvm.di_file<"t.cpp" in "">
+#cu = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_C_plus_plus_14, file = #file, isOptimized = true, emissionKind = Full>
+#sp = #llvm.di_subprogram<id = distinct[1]<>, compileUnit = #cu, scope = #file, name = "f", file = #file, line = 1, scopeLine = 1, subprogramFlags = Definition>
+#L_ref = #llvm.di_composite_type<recId = distinct[2]<>, isRecSelf = true>
+#loc_var = #llvm.di_local_variable<scope = #sp, name = "loc", file = #file, line = 1, arg = 1, type = #L_ref>
+module {
+  // CHECK-LABEL: cir.func @unsized(
+  // CHECK:         %[[POISON:.*]] = cir.const #cir.poison : !rec_L
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.debug.value %[[POISON]] {{.*}} : !rec_L
+  // CHECK-NEXT:    cir.return
+  cir.func @unsized(%arg0: !cir.ptr<!void>) {
+    %0 = cir.alloca !rec_L, !cir.ptr<!rec_L>, [""] {alignment = 8 : i64, cir.debug_local = #loc_var, cir.debug_local_loc = loc("t.cpp":1:10)}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_L> -> !cir.ptr<!cir.ptr<!void>>
+    cir.store align(8) %arg0, %1 : !cir.ptr<!void>, !cir.ptr<!cir.ptr<!void>>
+    cir.return
+  }
+}

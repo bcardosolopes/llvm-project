@@ -1,0 +1,104 @@
+// RUN: cir-opt %s --cir-function-attrs | FileCheck %s --check-prefix=NVPTX
+// RUN: sed 's/nvptx64-nvidia-cuda/x86_64-unknown-linux-gnu/g' %s | cir-opt --cir-function-attrs | FileCheck %s --check-prefix=HOST
+
+// Verifies `cir-function-attrs` models:
+// 1. Pure, non-convergent scalar/vector `cir.call_llvm_intrinsic` ops via LLVM's
+//    TableGen `Intrinsic::getFnAttributes` (CUDA `nvvm.read.ptx.sreg.tid.x`,
+//    `nvvm.fma.rn.f`, x86 `x86.sse2.pmovmskb.128`, `x86.sse42.crc32.32.32`),
+//    while rejecting non-pure/convergent/sync/timer intrinsics
+//    (`nvvm.read.ptx.sreg.clock64`, `nvvm.barrier0`, `x86.sse2.mfence`,
+//    `x86.rdtsc`).
+// 2. Remaining CUDA 12.8 `libdevice.10.bc` pure scalar `__nv_*` declarations
+//    (`__nv_popc`, `__nv_clz`, `__nv_saturatef`, `__nv_fast_tanhf`,
+//    `__nv_fadd_rn`, `__nv_double2float_rn`) on NVPTX targets only.
+
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!s64i = !cir.int<s, 64>
+!s8i = !cir.int<s, 8>
+!v16s8 = !cir.vector<16 x !s8i>
+
+module attributes {cir.triple = "nvptx64-nvidia-cuda"} {
+  // NVPTX-DAG: #[[PURE_MEM:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 0, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+  // NVPTX-DAG: #[[BODY_PURE:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 0, 0, 0>, nofree, norecurse, nosync, willreturn})>
+
+  // Newly added CUDA 12.8 libdevice pure scalar declarations (NVPTX only).
+  // NVPTX: cir.func private @__nv_popc(!s32i) -> !s32i extra(#[[PURE_MEM]])
+  // HOST: cir.func private @__nv_popc(!s32i) -> !s32i
+  // HOST-NOT: willreturn
+  cir.func private @__nv_popc(!s32i) -> !s32i
+  // NVPTX: cir.func private @__nv_saturatef(!cir.float) -> !cir.float extra(#[[PURE_MEM]])
+  cir.func private @__nv_saturatef(!cir.float) -> !cir.float
+  // NVPTX: cir.func private @__nv_fast_tanhf(!cir.float) -> !cir.float extra(#[[PURE_MEM]])
+  cir.func private @__nv_fast_tanhf(!cir.float) -> !cir.float
+  // NVPTX: cir.func private @__nv_fadd_rn(!cir.float, !cir.float) -> !cir.float extra(#[[PURE_MEM]])
+  cir.func private @__nv_fadd_rn(!cir.float, !cir.float) -> !cir.float
+  // NVPTX: cir.func private @__nv_double2float_rn(!cir.double) -> !cir.float extra(#[[PURE_MEM]])
+  cir.func private @__nv_double2float_rn(!cir.double) -> !cir.float
+
+  // Positive: CUDA helper reading threadIdx.x/ctaid.x/ntid.x + nvvm.fma.rn.f
+  // + __nv_popc + __nv_saturatef + __nv_fast_tanhf infers pure memory(none)
+  // + nofree/norecurse/nosync/willreturn.
+  // NVPTX: cir.func dso_local @cuda_pure_sreg_and_libdevice
+  // NVPTX-SAME: extra(#[[BODY_PURE]])
+  cir.func dso_local @cuda_pure_sreg_and_libdevice(%x: !cir.float, %y: !cir.float) -> !cir.float {
+    %tid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %bid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ctaid.x" : () -> !s32i
+    %bdim = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.x" : () -> !s32i
+    %prod = cir.binop(mul, %bid, %bdim) : !s32i
+    %idx = cir.binop(add, %prod, %tid) : !s32i
+    %bits = cir.call @__nv_popc(%idx) : (!s32i) -> !s32i
+    %bf = cir.cast int_to_float %bits : !s32i -> !cir.float
+    %fma = cir.call_llvm_intrinsic "nvvm.fma.rn.f" %x, %y, %bf : (!cir.float, !cir.float, !cir.float) -> !cir.float
+    %sat = cir.call @__nv_saturatef(%fma) : (!cir.float) -> !cir.float
+    %th = cir.call @__nv_fast_tanhf(%sat) : (!cir.float) -> !cir.float
+    %sum = cir.call @__nv_fadd_rn(%th, %sat) : (!cir.float, !cir.float) -> !cir.float
+    cir.return %sum : !cir.float
+  }
+
+  // Positive: x86-64 pure SIMD & CRC32 intrinsics infer pure memory(none) +
+  // nofree/norecurse/nosync/willreturn on both triples.
+  // NVPTX: cir.func dso_local @x86_pure_simd_crc
+  // NVPTX-SAME: extra(#[[BODY_PURE]])
+  // HOST: cir.func dso_local @x86_pure_simd_crc
+  // HOST-SAME: extra(#fn_attr)
+  cir.func dso_local @x86_pure_simd_crc(%v: !v16s8, %acc: !u32i, %w: !u32i) -> !u32i {
+    %m = cir.call_llvm_intrinsic "x86.sse2.pmovmskb.128" %v : (!v16s8) -> !s32i
+    %mu = cir.cast integral %m : !s32i -> !u32i
+    %c = cir.call_llvm_intrinsic "x86.sse42.crc32.32.32" %acc, %w : (!u32i, !u32i) -> !u32i
+    %r = cir.binop(xor, %mu, %c) : !u32i
+    cir.return %r : !u32i
+  }
+
+  // NEGATIVE 1: `nvvm.read.ptx.sreg.clock64` reads timer state (not NoMem) ->
+  // MUST NOT infer `memory = dense<0>` or `nosync`/`willreturn`.
+  // NVPTX: cir.func dso_local @neg_cuda_clock64() -> !s64i {
+  cir.func dso_local @neg_cuda_clock64() -> !s64i {
+    %t = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.clock64" : () -> !s64i
+    cir.return %t : !s64i
+  }
+
+  // NEGATIVE 2: `nvvm.barrier0` is convergent and synchronizes threads ->
+  // MUST NOT infer `nosync` or `memory = dense<0>`.
+  // NVPTX: cir.func dso_local @neg_cuda_barrier0() {
+  cir.func dso_local @neg_cuda_barrier0() {
+    cir.call_llvm_intrinsic "nvvm.barrier0" : () -> ()
+    cir.return
+  }
+
+  // NEGATIVE 3: `x86.sse2.mfence` orders memory -> MUST NOT infer `nosync`
+  // or `memory = dense<0>`.
+  // NVPTX: cir.func dso_local @neg_x86_mfence() {
+  cir.func dso_local @neg_x86_mfence() {
+    cir.call_llvm_intrinsic "x86.sse2.mfence" : () -> ()
+    cir.return
+  }
+
+  // NEGATIVE 4: `x86.rdtsc` reads TSC (not NoMem) -> MUST NOT infer
+  // `memory = dense<0>`.
+  // NVPTX: cir.func dso_local @neg_x86_rdtsc() -> !s64i {
+  cir.func dso_local @neg_x86_rdtsc() -> !s64i {
+    %t = cir.call_llvm_intrinsic "x86.rdtsc" : () -> !s64i
+    cir.return %t : !s64i
+  }
+}

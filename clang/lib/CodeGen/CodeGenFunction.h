@@ -2108,6 +2108,10 @@ private:
   ImplicitParamDecl *CXXStructorImplicitParamDecl = nullptr;
   llvm::Value *CXXStructorImplicitParamValue = nullptr;
 
+  /// While a destructor resets the vtable pointers of its object, its class if
+  /// -skip-local-dtor-vptr-resets may drop those stores, else null.
+  const CXXRecordDecl *LocalDtorVPtrResetClass = nullptr;
+
   /// OutermostConditional - Points to the outermost active
   /// conditional control.  This is used so that we know if a
   /// temporary should be destroyed conditionally.

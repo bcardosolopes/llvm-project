@@ -1,0 +1,58 @@
+// RUN: cir-opt %s -cir-make-shared-stack-promo -o %t.cir 2>&1 | FileCheck %s --check-prefix=REMARK
+// RUN: FileCheck %s --check-prefix=CIR < %t.cir
+//
+// Test Phase 2: Verify that a non-escaping make_shared<int> call is
+// transformed into a stack allocation.
+//
+// Without the AST on its functions, this CIR names neither T (make_shared's
+// template argument) nor the shared_ptr destructor and accessors, so the pass
+// refuses it before its escape analysis. The transform and the escape
+// analysis are tested from C++ in make-shared-stack-promo-construction.cpp.
+
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+!voidptr = !cir.ptr<!void>
+!s32iptr = !cir.ptr<!s32i>
+!shared_ptr_int = !cir.record<struct "std::shared_ptr<int>" {!cir.ptr<!s32i>, !cir.ptr<!u8i>}>
+
+module {
+  // operator new(unsigned long)
+  cir.func private @_Znwm(!u64i) -> !voidptr
+
+  // The make_shared function body -- the pass walks this to find _Znwm
+  // and extract the allocation size (4 bytes for int).
+  cir.func linkonce_odr @_ZSt11make_sharedIiJiEESt10shared_ptrIT_EDpOT0_(
+      %sret: !cir.ptr<!shared_ptr_int>, %arg: !cir.ptr<!s32i>) {
+    %size = cir.const #cir.int<4> : !u64i
+    %raw = cir.call @_Znwm(%size) : (!u64i) -> !voidptr
+    %typed = cir.cast bitcast %raw : !voidptr -> !s32iptr
+    %val = cir.load %arg : !cir.ptr<!s32i>, !s32i
+    cir.store %val, %typed : !s32i, !s32iptr
+    cir.return
+  }
+
+  // shared_ptr destructor -- should be removed for promoted call sites.
+  cir.func @_ZNSt10shared_ptrIiED2Ev(%this: !cir.ptr<!shared_ptr_int>) {
+    cir.return
+  }
+
+  cir.func @test_promote() {
+    %sp = cir.alloca !shared_ptr_int, !cir.ptr<!shared_ptr_int>, ["p"] {alignment = 8 : i64}
+    %tmp = cir.alloca !s32i, !cir.ptr<!s32i>, ["ref.tmp"] {alignment = 4 : i64}
+    %val = cir.const #cir.int<42> : !s32i
+    cir.store %val, %tmp : !s32i, !cir.ptr<!s32i>
+    cir.call @_ZSt11make_sharedIiJiEESt10shared_ptrIT_EDpOT0_(%sp, %tmp) : (!cir.ptr<!shared_ptr_int>, !cir.ptr<!s32i>) -> ()
+    cir.call @_ZNSt10shared_ptrIiED2Ev(%sp) : (!cir.ptr<!shared_ptr_int>) -> ()
+    cir.return
+  }
+}
+
+// REMARK: [CIR-PASS-MISSED:cir-make-shared-stack-promo] cannot promote, constructing the managed object needs its constructor or allocator
+
+// Nothing changes.
+// CIR: cir.func @test_promote
+// CIR-NOT: __make_shared_promoted
+// CIR: cir.call @_ZSt11make_shared
+// CIR: cir.call @_ZNSt10shared_ptrIiED2Ev

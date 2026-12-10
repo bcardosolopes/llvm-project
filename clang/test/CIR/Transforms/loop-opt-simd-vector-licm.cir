@@ -1,0 +1,277 @@
+// RUN: cir-opt %s --cir-loop-opt="transforms=licm" | FileCheck %s
+// RUN: cir-opt %s --cir-loop-opt="transforms=licm" \
+// RUN:   | cir-translate --cir-to-llvmir - | FileCheck %s --check-prefix=LLVM
+
+// Verifies `LoopAnalysis` and `LoopOpt` hoist loop-invariant pure SIMD vector
+// operations (`cir.vec.splat`, `cir.vec.create`, `cir.vec.shuffle`, pow2
+// `cir.vec.shuffle.dynamic`, `cir.vec.ternary`, `cir.vec.cmp`, constant
+// in-bounds `cir.vec.extract`/`cir.vec.insert`, `cir.vec.reduce.*`, and FP
+// vector division), chain them into pure SIMD LLVM intrinsics without leaving
+// dead duplicates, strip `nnan`/`ninf` on hoisted FP `cir.vec.cmp`, and keep
+// unsafe ops (dynamic/OOB `vec.extract`/`vec.insert`, non-pow2
+// `vec.shuffle.dynamic`, `strictfp` FP vector ops, and integer vector div)
+// inside the loop.
+
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!s64i = !cir.int<s, 64>
+!f32 = !cir.float
+!v16i8 = !cir.vector<16 x !s8i>
+!v4i32 = !cir.vector<4 x !s32i>
+!v3i32 = !cir.vector<3 x !s32i>
+!v4f32 = !cir.vector<4 x !f32>
+
+#fn_strictfp = #cir<extra({strictfp})>
+
+module attributes {
+  cir.triple = "x86_64-unknown-linux-gnu",
+  cir.lang = #cir.lang<cxx>
+} {
+  // 1. Positive: F14-style SIMD chain (`vec.splat` -> `vec.cmp` -> SSE2
+  // `pmovmskb` intrinsic) all hoisted before `cir.for` with zero duplicate ops.
+  // CHECK-LABEL: cir.func dso_local @hoist_simd_intrinsic_chain(
+  // CHECK: cir.vec.splat
+  // CHECK: cir.vec.cmp(eq,
+  // CHECK: cir.call_llvm_intrinsic "x86.sse2.pmovmskb.128"
+  // CHECK: cir.for : cond
+  // CHECK-NOT: cir.vec.splat
+  // CHECK-NOT: cir.vec.cmp
+  // CHECK-NOT: pmovmskb
+  // CHECK: cir.return
+  // LLVM-LABEL: define dso_local void @hoist_simd_intrinsic_chain(
+  // LLVM: call i32 @llvm.x86.sse2.pmovmskb.128(
+  cir.func dso_local @hoist_simd_intrinsic_chain(%tag: !s8i, %needle: !v16i8,
+                                                 %out: !cir.ptr<!s32i>,
+                                                 %n: !s32i) {
+    %i_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    cir.store %c0, %i_slot : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %tv = cir.vec.splat %tag : !s8i, !v16i8
+      %eq = cir.vec.cmp(eq, %tv, %needle) : !v16i8, !v16i8
+      %mask = cir.call_llvm_intrinsic "x86.sse2.pmovmskb.128" %eq : (!v16i8) -> !s32i
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      cir.store %mask, %p : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %next = cir.binop(add, %iv, %one) : !s32i
+      cir.store %next, %i_slot : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 2. Positive: `vec.create`, `vec.shuffle`, pow2 `vec.shuffle.dynamic`,
+  // `vec.ternary`, in-bounds const `vec.insert`/`vec.extract`, `vec.reduce.add`,
+  // `vec.reduce.fmax`, FP `vec.cmp` (with `nnan ninf` stripped!), and FP vector div.
+  // CHECK-LABEL: cir.func dso_local @hoist_vec_ops(
+  // CHECK: cir.vec.create
+  // CHECK: cir.vec.shuffle(
+  // CHECK: cir.vec.shuffle.dynamic
+  // CHECK: cir.vec.insert
+  // CHECK: cir.vec.extract
+  // CHECK: cir.vec.reduce.add
+  // CHECK: cir.vec.cmp(lt, {{.*}}) reassoc : !cir.vector<4 x !cir.float>
+  // CHECK: cir.vec.ternary(
+  // CHECK: cir.binop(div, {{.*}}) : !cir.vector<4 x !cir.float>
+  // CHECK: cir.vec.reduce.fmax
+  // CHECK: cir.for : cond
+  // CHECK-NOT: cir.vec.create
+  // CHECK-NOT: cir.vec.shuffle
+  // CHECK-NOT: cir.vec.insert
+  // CHECK-NOT: cir.vec.extract
+  // CHECK-NOT: cir.vec.reduce.
+  // CHECK-NOT: cir.vec.cmp
+  // CHECK-NOT: cir.vec.ternary
+  // CHECK-NOT: cir.binop(div,
+  // CHECK: cir.return
+  cir.func dso_local @hoist_vec_ops(%a: !s32i, %b: !s32i, %idxv: !v4i32,
+                                    %fa: !v4f32, %fb: !v4f32,
+                                    %out: !cir.ptr<!f32>, %iout: !cir.ptr<!s32i>,
+                                    %n: !s32i) {
+    %i_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    cir.store %c0, %i_slot : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %v = cir.vec.create(%a, %b, %a, %b : !s32i, !s32i, !s32i, !s32i) : !v4i32
+      %sh = cir.vec.shuffle(%v, %idxv : !v4i32) [#cir.int<3> : !s64i, #cir.int<2> : !s64i, #cir.int<1> : !s64i, #cir.int<0> : !s64i] : !v4i32
+      %sd = cir.vec.shuffle.dynamic %sh : !v4i32, %idxv : !v4i32
+      %k2 = cir.const #cir.int<2> : !s32i
+      %ins = cir.vec.insert %a, %sd[%k2 : !s32i] : !v4i32
+      %ex = cir.vec.extract %ins[%k2 : !s32i] : !v4i32
+      %sum = cir.vec.reduce.add %ins : !v4i32 -> !s32i
+      %isum = cir.binop(add, %ex, %sum) : !s32i
+      %ip = cir.ptr_stride %iout, %iv : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      cir.store %isum, %ip : !s32i, !cir.ptr<!s32i>
+
+      %fcmp = cir.vec.cmp(lt, %fa, %fb) nnan|ninf|reassoc : !v4f32, !v4i32
+      %sel = cir.vec.ternary(%fcmp, %fa, %fb) : !v4i32, !v4f32
+      %div = cir.binop(div, %sel, %fb) nnan : !v4f32
+      %fmax = cir.vec.reduce.fmax %div : !v4f32 -> !f32
+      %fp = cir.ptr_stride %out, %iv : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+      cir.store %fmax, %fp : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %next = cir.binop(add, %iv, %one) : !s32i
+      cir.store %next, %i_slot : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 3. Negatives: dynamic/OOB extract & insert, non-pow2 shuffle.dynamic, and
+  // integer vector div MUST stay inside `cir.for`.
+  // CHECK-LABEL: cir.func dso_local @neg_unsafe_vec_ops(
+  // CHECK: cir.for : cond
+  // CHECK: cir.vec.extract
+  // CHECK: cir.vec.insert
+  // CHECK: cir.vec.shuffle.dynamic
+  // CHECK: cir.binop(div,
+  // CHECK: cir.return
+  cir.func dso_local @neg_unsafe_vec_ops(%v: !v4i32, %v2: !v4i32, %dyn: !s32i,
+                                         %v3: !v3i32, %v3i: !v3i32,
+                                         %out: !cir.ptr<!s32i>,
+                                         %vout: !cir.ptr<!v4i32>,
+                                         %v3out: !cir.ptr<!v3i32>, %n: !s32i) {
+    %i_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    cir.store %c0, %i_slot : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %ex = cir.vec.extract %v[%dyn : !s32i] : !v4i32
+      %oob = cir.const #cir.int<4> : !s32i
+      %ins = cir.vec.insert %ex, %v[%oob : !s32i] : !v4i32
+      %sd3 = cir.vec.shuffle.dynamic %v3 : !v3i32, %v3i : !v3i32
+      %idiv = cir.binop(div, %ins, %v2) : !v4i32
+      %p0 = cir.ptr_stride %out, %iv : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      cir.store %ex, %p0 : !s32i, !cir.ptr<!s32i>
+      %p1 = cir.ptr_stride %vout, %iv : (!cir.ptr<!v4i32>, !s32i) -> !cir.ptr<!v4i32>
+      cir.store %idiv, %p1 : !v4i32, !cir.ptr<!v4i32>
+      %p2 = cir.ptr_stride %v3out, %iv : (!cir.ptr<!v3i32>, !s32i) -> !cir.ptr<!v3i32>
+      cir.store %sd3, %p2 : !v3i32, !cir.ptr<!v3i32>
+      cir.yield
+    } step {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %next = cir.binop(add, %iv, %one) : !s32i
+      cir.store %next, %i_slot : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 4. Negative: `strictfp` function MUST NOT hoist FP `vec.cmp` or `vec.reduce.fmax`.
+  // CHECK-LABEL: cir.func dso_local @neg_strictfp_vec(
+  // CHECK: cir.for : cond
+  // CHECK: cir.vec.cmp(lt,
+  // CHECK: cir.vec.reduce.fmax
+  // CHECK: cir.return
+  cir.func dso_local @neg_strictfp_vec(%fa: !v4f32, %fb: !v4f32,
+                                       %out: !cir.ptr<!f32>, %n: !s32i) extra(#fn_strictfp) {
+    %i_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    cir.store %c0, %i_slot : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %fcmp = cir.vec.cmp(lt, %fa, %fb) : !v4f32, !v4i32
+      %sel = cir.vec.ternary(%fcmp, %fa, %fb) : !v4i32, !v4f32
+      %fmax = cir.vec.reduce.fmax %sel : !v4f32 -> !f32
+      %fp = cir.ptr_stride %out, %iv : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+      cir.store %fmax, %fp : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %next = cir.binop(add, %iv, %one) : !s32i
+      cir.store %next, %i_slot : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 5. Duplicate-operand (`vec.create(%c, %c, %c, %c)` & `vec.cmp(eq, %tv, %tv)`)
+  // and non-immediate ancestor diamond (`[%sh, %tv]` where `%sh` uses `%tv`)
+  // must erase dead in-loop producers cleanly without use-after-free.
+  // CHECK-LABEL: cir.func dso_local @hoist_diamond_and_dup_operands(
+  // CHECK: cir.vec.splat
+  // CHECK: cir.vec.cmp(eq,
+  // CHECK: cir.call_llvm_intrinsic "x86.sse2.pmovmskb.128"
+  // CHECK: cir.vec.shuffle(
+  // CHECK: cir.call_llvm_intrinsic "x86.sse2.pmovmskb.128"
+  // CHECK: cir.vec.create
+  // CHECK: cir.vec.reduce.add
+  // CHECK: cir.for : cond
+  // CHECK-NOT: cir.vec.create
+  // CHECK-NOT: cir.vec.splat
+  // CHECK-NOT: cir.vec.cmp
+  // CHECK-NOT: cir.vec.shuffle
+  // CHECK-NOT: pmovmskb
+  // CHECK: cir.return
+  cir.func dso_local @hoist_diamond_and_dup_operands(%tag: !s8i, %needle: !v16i8,
+                                                     %out: !cir.ptr<!s32i>,
+                                                     %n: !s32i) {
+    %i_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    cir.store %c0, %i_slot : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %c7 = cir.const #cir.int<7> : !s32i
+      %dup = cir.vec.create(%c7, %c7, %c7, %c7 : !s32i, !s32i, !s32i, !s32i) : !v4i32
+      %s = cir.vec.reduce.add %dup : !v4i32 -> !s32i
+
+      %tv = cir.vec.splat %tag : !s8i, !v16i8
+      %eq = cir.vec.cmp(eq, %tv, %tv) : !v16i8, !v16i8
+      %m1 = cir.call_llvm_intrinsic "x86.sse2.pmovmskb.128" %eq : (!v16i8) -> !s32i
+
+      %tv2 = cir.vec.splat %tag : !s8i, !v16i8
+      %sh = cir.vec.shuffle(%tv2, %needle : !v16i8) [
+        #cir.int<0> : !s64i, #cir.int<1> : !s64i, #cir.int<2> : !s64i, #cir.int<3> : !s64i,
+        #cir.int<4> : !s64i, #cir.int<5> : !s64i, #cir.int<6> : !s64i, #cir.int<7> : !s64i,
+        #cir.int<8> : !s64i, #cir.int<9> : !s64i, #cir.int<10> : !s64i, #cir.int<11> : !s64i,
+        #cir.int<12> : !s64i, #cir.int<13> : !s64i, #cir.int<14> : !s64i, #cir.int<15> : !s64i
+      ] : !v16i8
+      %dm = cir.vec.cmp(eq, %sh, %tv2) : !v16i8, !v16i8
+      %m2 = cir.call_llvm_intrinsic "x86.sse2.pmovmskb.128" %dm : (!v16i8) -> !s32i
+
+      %t0 = cir.binop(add, %s, %m1) : !s32i
+      %t1 = cir.binop(add, %t0, %m2) : !s32i
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      cir.store %t1, %p : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %next = cir.binop(add, %iv, %one) : !s32i
+      cir.store %next, %i_slot : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+}

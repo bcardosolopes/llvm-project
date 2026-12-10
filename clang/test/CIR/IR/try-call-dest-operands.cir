@@ -1,0 +1,57 @@
+// RUN: cir-opt %s --verify-roundtrip | FileCheck %s
+
+// The destinations of a cir.try_call take values, as with llvm.invoke. They
+// follow the call's own operands, the hidden ones included.
+
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+!void = !cir.void
+module {
+  cir.func private @__gxx_personality_v0(...) -> !s32i
+  cir.func private @may_throw(!s32i)
+  cir.func private @use(!s32i)
+
+  // CHECK-LABEL: cir.func @direct
+  // CHECK:         cir.try_call @may_throw(%arg0) ^bb1(%arg0 : !s32i), ^bb2(%arg1, %arg0 : !s32i, !s32i) : (!s32i) -> ()
+  // CHECK:       ^bb1(%{{.*}}: !s32i):
+  // CHECK:       ^bb2(%{{.*}}: !s32i, %{{.*}}: !s32i):
+  cir.func @direct(%a: !s32i, %b: !s32i) personality(@__gxx_personality_v0) {
+    cir.try_call @may_throw(%a) ^bb1(%a : !s32i), ^bb2(%b, %a : !s32i, !s32i) : (!s32i) -> ()
+  ^bb1(%x: !s32i):
+    cir.call @use(%x) : (!s32i) -> ()
+    cir.return
+  ^bb2(%y: !s32i, %z: !s32i):
+    %exn, %sel = cir.eh.inflight_exception cleanup
+    cir.call @use(%y) : (!s32i) -> ()
+    cir.resume.flat %exn, %sel
+  }
+
+  // Only the unwind destination takes a value.
+  // CHECK-LABEL: cir.func @unwind_only
+  // CHECK:         cir.try_call @may_throw(%arg0) ^bb1, ^bb2(%arg1 : !s32i) : (!s32i) -> ()
+  cir.func @unwind_only(%a: !s32i, %b: !s32i) personality(@__gxx_personality_v0) {
+    cir.try_call @may_throw(%a) ^bb1, ^bb2(%b : !s32i) : (!s32i) -> ()
+  ^bb1:
+    cir.return
+  ^bb2(%y: !s32i):
+    %exn, %sel = cir.eh.inflight_exception cleanup
+    cir.call @use(%y) : (!s32i) -> ()
+    cir.resume.flat %exn, %sel
+  }
+
+  // An indirect call with a static chain and a runtime pointer-authentication
+  // discriminator: the hidden operands stay with the call operands, and the
+  // destination values follow them.
+  // CHECK-LABEL: cir.func @hidden_operands
+  // CHECK:         cir.try_call %arg0(%arg1, %arg2, %arg3) ^bb1(%arg1 : !s32i), ^bb2(%arg4 : !s32i) {cir.ptrauth = [0 : i32, 0], cir.runtime_ptrauth, cir.static_chain} : (!cir.ptr<!cir.func<(!s32i)>>, !s32i, !cir.ptr<!void>, !u64i) -> ()
+  cir.func @hidden_operands(%fp: !cir.ptr<!cir.func<(!s32i)>>, %a: !s32i, %chain: !cir.ptr<!void>, %disc: !u64i, %b: !s32i) personality(@__gxx_personality_v0) {
+    cir.try_call %fp(%a, %chain, %disc) ^bb1(%a : !s32i), ^bb2(%b : !s32i) {cir.static_chain, cir.runtime_ptrauth, cir.ptrauth = [0 : i32, 0 : i64]} : (!cir.ptr<!cir.func<(!s32i)>>, !s32i, !cir.ptr<!void>, !u64i) -> ()
+  ^bb1(%x: !s32i):
+    cir.call @use(%x) : (!s32i) -> ()
+    cir.return
+  ^bb2(%y: !s32i):
+    %exn, %sel = cir.eh.inflight_exception cleanup
+    cir.call @use(%y) : (!s32i) -> ()
+    cir.resume.flat %exn, %sel
+  }
+}

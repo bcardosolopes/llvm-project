@@ -29,7 +29,9 @@ void scalar_to_complex() {
 //      LLVM: %[[REAL:.*]] = load double, ptr {{.*}}, align 8
 // LLVM-NEXT: %[[TMP:.*]] = insertvalue { double, double } undef, double %[[REAL]], 0
 // LLVM-NEXT: %[[COMPLEX:.*]] = insertvalue { double, double } %[[TMP]], double 0.000000e+00, 1
-// LLVM-NEXT: store { double, double } %[[COMPLEX]], ptr {{.*}}, align 8
+// LLVM-NEXT: extractvalue { double, double } %[[COMPLEX]], 0
+// LLVM: store double {{.*}}, ptr {{.*}}, align 8
+// LLVM: store double {{.*}}, ptr {{.*}}, align {{[0-9]+}}
 
 // OGCG: %[[REAL:.*]] = load double, ptr {{.*}}, align 8
 // OGCG: store double %[[REAL]], ptr {{.*}}, align 8
@@ -44,7 +46,9 @@ void scalar_to_complex() {
 //      LLVM: %[[REAL:.*]] = load i32, ptr {{.*}}, align 4
 // LLVM-NEXT: %[[TMP:.*]] = insertvalue { i32, i32 } undef, i32 %[[REAL]], 0
 // LLVM-NEXT: %[[COMPLEX:.*]] = insertvalue { i32, i32 } %[[TMP]], i32 0, 1
-// LLVM-NEXT: store { i32, i32 } %[[COMPLEX]], ptr {{.*}}, align 4
+// LLVM-NEXT: extractvalue { i32, i32 } %[[COMPLEX]], 0
+// LLVM: store i32 {{.*}}, ptr {{.*}}, align 4
+// LLVM: store i32 {{.*}}, ptr {{.*}}, align {{[0-9]+}}
 
 // OGCG:  %[[REAL:.*]] = load i32, ptr {{.*}}, align 4
 // OGCG: store i32 %[[REAL]], ptr {{.*}}, align 4
@@ -62,7 +66,9 @@ void scalar_to_complex() {
 // LLVM-NEXT: %[[REAL:.*]] = sitofp i32 %[[TMP]] to double
 // LLVM-NEXT: %[[TMP_2:.*]] = insertvalue { double, double } undef, double %[[REAL]], 0
 // LLVM-NEXT: %[[COMPLEX:.*]] = insertvalue { double, double } %[[TMP_2]], double 0.000000e+00, 1
-// LLVM-NEXT: store { double, double } %[[COMPLEX]], ptr {{.*}}, align 8
+// LLVM-NEXT: extractvalue { double, double } %[[COMPLEX]], 0
+// LLVM: store double {{.*}}, ptr {{.*}}, align 8
+// LLVM: store double {{.*}}, ptr {{.*}}, align {{[0-9]+}}
 
 // OGCG: %[[TMP:.*]] = load i32, ptr {{.*}}, align 4
 // OGCG: %[[REAL:.*]] = sitofp i32 %[[TMP]] to double
@@ -81,7 +87,9 @@ void scalar_to_complex() {
 // LLVM-NEXT: %[[REAL:.*]] = fptosi double %[[TMP]] to i32
 // LLVM-NEXT: %[[TMP_2:.*]] = insertvalue { i32, i32 } undef, i32 %[[REAL]], 0
 // LLVM-NEXT: %[[COMPLEX:.*]] = insertvalue { i32, i32 } %[[TMP_2]], i32 0, 1
-// LLVM-NEXT:  store { i32, i32 } %[[COMPLEX]], ptr {{.*}}, align 4
+// LLVM-NEXT:  extractvalue { i32, i32 } %[[COMPLEX]], 0
+// LLVM:  store i32 {{.*}}, ptr {{.*}}, align 4
+// LLVM:  store i32 {{.*}}, ptr {{.*}}, align {{[0-9]+}}
 
 // OGCG: %[[TMP:.*]] = load double, ptr {{.*}}, align 8
 // OGCG: %[[REAL:.*]] = fptosi double %[[TMP]] to i32
@@ -104,7 +112,9 @@ void scalar_to_complex_explicit() {
 //      LLVM: %[[REAL:.*]] = load double, ptr {{.*}}, align 8
 // LLVM-NEXT: %[[TMP:.*]] = insertvalue { double, double } undef, double %[[REAL]], 0
 // LLVM-NEXT: %[[COMPLEX:.*]] = insertvalue { double, double } %[[TMP]], double 0.000000e+00, 1
-// LLVM-NEXT: store { double, double } %[[COMPLEX]], ptr {{.*}}, align 8
+// LLVM-NEXT: extractvalue { double, double } %[[COMPLEX]], 0
+// LLVM: store double {{.*}}, ptr {{.*}}, align 8
+// LLVM: store double {{.*}}, ptr {{.*}}, align {{[0-9]+}}
 
 // OGCG: %[[REAL:.*]] = load double, ptr {{.*}}, align 8
 // OGCG: store double %[[REAL]], ptr {{.*}}, align 8
@@ -119,7 +129,9 @@ void scalar_to_complex_explicit() {
 //      LLVM: %[[REAL:.*]] = load i32, ptr {{.*}}, align 4
 // LLVM-NEXT: %[[TMP:.*]] = insertvalue { i32, i32 } undef, i32 %[[REAL]], 0
 // LLVM-NEXT: %[[COMPLEX:.*]] = insertvalue { i32, i32 } %[[TMP]], i32 0, 1
-// LLVM-NEXT: store { i32, i32 } %[[COMPLEX]], ptr {{.*}}, align 4
+// LLVM-NEXT: extractvalue { i32, i32 } %[[COMPLEX]], 0
+// LLVM: store i32 {{.*}}, ptr {{.*}}, align 4
+// LLVM: store i32 {{.*}}, ptr {{.*}}, align {{[0-9]+}}
 
 // OGCG:  %[[REAL:.*]] = load i32, ptr {{.*}}, align 4
 // OGCG: store i32 %[[REAL]], ptr {{.*}}, align 4
@@ -137,7 +149,9 @@ void scalar_to_complex_explicit() {
 // LLVM-NEXT: %[[REAL:.*]] = sitofp i32 %[[TMP]] to double
 // LLVM-NEXT: %[[TMP_2:.*]] = insertvalue { double, double } undef, double %[[REAL]], 0
 // LLVM-NEXT: %[[COMPLEX:.*]] = insertvalue { double, double } %[[TMP_2]], double 0.000000e+00, 1
-// LLVM-NEXT: store { double, double } %[[COMPLEX]], ptr {{.*}}, align 8
+// LLVM-NEXT: extractvalue { double, double } %[[COMPLEX]], 0
+// LLVM: store double {{.*}}, ptr {{.*}}, align 8
+// LLVM: store double {{.*}}, ptr {{.*}}, align {{[0-9]+}}
 
 // OGCG: %[[TMP:.*]] = load i32, ptr {{.*}}, align 4
 // OGCG: %[[REAL:.*]] = sitofp i32 %[[TMP]] to double
@@ -156,7 +170,9 @@ void scalar_to_complex_explicit() {
 // LLVM-NEXT: %[[REAL:.*]] = fptosi double %[[TMP]] to i32
 // LLVM-NEXT: %[[TMP_2:.*]] = insertvalue { i32, i32 } undef, i32 %[[REAL]], 0
 // LLVM-NEXT: %[[COMPLEX:.*]] = insertvalue { i32, i32 } %[[TMP_2]], i32 0, 1
-// LLVM-NEXT:  store { i32, i32 } %[[COMPLEX]], ptr {{.*}}, align 4
+// LLVM-NEXT:  extractvalue { i32, i32 } %[[COMPLEX]], 0
+// LLVM:  store i32 {{.*}}, ptr {{.*}}, align 4
+// LLVM:  store i32 {{.*}}, ptr {{.*}}, align {{[0-9]+}}
 
 // OGCG: %[[TMP:.*]] = load double, ptr {{.*}}, align 8
 // OGCG: %[[REAL:.*]] = fptosi double %[[TMP]] to i32
@@ -236,7 +252,7 @@ void complex_to_bool() {
 // LLVM-NEXT: %[[IMAG:.*]] = extractvalue { double, double } %{{.*}}, 1
 // LLVM-NEXT: %[[REAL_TO_BOOL:.*]] = fcmp une double %[[REAL]], 0.000000e+00
 // LLVM-NEXT: %[[IMAG_TO_BOOL:.*]] = fcmp une double %[[IMAG]], 0.000000e+00
-// LLVM-NEXT: %[[OR:.*]] = or i1 %[[REAL_TO_BOOL]], %[[IMAG_TO_BOOL]]
+// LLVM-NEXT: %[[OR:.*]] = select i1 %[[REAL_TO_BOOL]], i1 true, i1 %[[IMAG_TO_BOOL]]
 // LLVM-NEXT: %[[RESULT:.*]] = zext i1 %[[OR]] to i8
 // LLVM-NEXT: store i8 %[[RESULT]], ptr {{.*}}, align 1
 
@@ -261,7 +277,7 @@ void complex_to_bool() {
 // LLVM-NEXT: %[[IMAG:.*]] = extractvalue { i32, i32 } %{{.*}}, 1
 // LLVM-NEXT: %[[REAL_TO_BOOL:.*]] = icmp ne i32 %[[REAL]], 0
 // LLVM-NEXT: %[[IMAG_TO_BOOL:.*]] = icmp ne i32 %[[IMAG]], 0
-// LLVM-NEXT: %[[OR:.*]] = or i1 %[[REAL_TO_BOOL]], %[[IMAG_TO_BOOL]]
+// LLVM-NEXT: %[[OR:.*]] = select i1 %[[REAL_TO_BOOL]], i1 true, i1 %[[IMAG_TO_BOOL]]
 // LLVM-NEXT: %[[RESULT:.*]] = zext i1 %[[OR]] to i8
 // LLVM-NEXT: store i8 %[[RESULT]], ptr {{.*}}, align 1
 
@@ -293,7 +309,9 @@ void complex_to_complex_cast() {
 // LLVM: %[[IMAG_FP_CAST:.*]] = fpext float %[[IMAG]] to double
 // LLVM: %[[TMP:.*]] = insertvalue { double, double } undef, double %[[REAL_FP_CAST]], 0
 // LLVM: %[[COMPLEX:.*]] = insertvalue { double, double } %[[TMP]], double %[[IMAG_FP_CAST]], 1
-// LLVM: store { double, double } %[[COMPLEX]], ptr {{.*}}, align 8
+// LLVM: extractvalue { double, double } %[[COMPLEX]], 0
+// LLVM: store double {{.*}}, ptr {{.*}}, align 8
+// LLVM: store double {{.*}}, ptr {{.*}}, align {{[0-9]+}}
 
 // OGCG: %[[REAL:.*]] = load float, ptr {{.*}}, align 4
 // OGCG: %[[IMAG:.*]] = load float, ptr getelementptr inbounds nuw ({ float, float }, ptr {{.*}}, i32 0, i32 1), align 4
@@ -317,7 +335,9 @@ void complex_to_complex_cast() {
 // LLVM: %[[IMAG_INT_CAST:.*]] = sext i16 %[[IMAG]] to i32
 // LLVM: %[[TMP:.*]] = insertvalue { i32, i32 } undef, i32 %[[REAL_INT_CAST]], 0
 // LLVM: %[[COMPLEX:.*]] = insertvalue { i32, i32 } %[[TMP]], i32 %[[IMAG_INT_CAST]], 1
-// LLVM: store { i32, i32 } %[[COMPLEX]], ptr {{.*}}, align 4
+// LLVM: extractvalue { i32, i32 } %[[COMPLEX]], 0
+// LLVM: store i32 {{.*}}, ptr {{.*}}, align 4
+// LLVM: store i32 {{.*}}, ptr {{.*}}, align {{[0-9]+}}
 
 // OGCG:  %[[REAL:.*]] = load i16, ptr {{.*}}, align 2
 // OGCG: %[[IMAG:.*]] = load i16, ptr getelementptr inbounds nuw ({ i16, i16 }, ptr {{.*}}, i32 0, i32 1), align 2
@@ -342,8 +362,14 @@ void lvalue_to_rvalue_bitcast() {
 
 // LLVM: %[[PTR_ADDR:.*]] = alloca %struct.CX, i64 1, align 8
 // LLVM: %[[COMPLEX_ADDR:.*]] = alloca { double, double }, i64 1, align 8
-// LLVM: %[[PTR_TO_COMPLEX:.*]] = load { double, double }, ptr %[[PTR_ADDR]], align 8
-// LLVM: store { double, double } %[[PTR_TO_COMPLEX]], ptr %[[COMPLEX_ADDR]], align 8
+// LLVM: getelementptr inbounds nuw { double, double }, ptr %[[PTR_ADDR]], i32 0, i32 0
+// LLVM: %[[PTR_TO_COMPLEX_RE:.*]] = load double, ptr {{.*}}, align 8
+// LLVM: %[[PTR_TO_COMPLEX_IM:.*]] = load double, ptr {{.*}}, align {{[0-9]+}}
+// LLVM: %[[PTR_TO_COMPLEX:.*]] = insertvalue { double, double } {{.*}}, double %[[PTR_TO_COMPLEX_IM]], 1
+// LLVM: extractvalue { double, double } %[[PTR_TO_COMPLEX]], 0
+// LLVM: getelementptr inbounds nuw { double, double }, ptr %[[COMPLEX_ADDR]], i32 0, i32 0
+// LLVM: store double {{.*}}, ptr {{.*}}, align 8
+// LLVM: store double {{.*}}, ptr {{.*}}, align {{[0-9]+}}
 
 // OGCG: %[[A_ADDR:.*]] = alloca %struct.CX, align 8
 // OGCG: %[[B_ADDR:.*]] = alloca { double, double }, align 8
@@ -366,7 +392,9 @@ void lvalue_bitcast() {
 // CIR-AFTER: %{{.*}} = cir.cast bitcast %{{.*}} : !cir.ptr<!rec_CX> -> !cir.ptr<!cir.complex<!cir.double>>
 
 // LLVM: %[[A_ADDR:.*]] = alloca %struct.CX, i64 1, align 8
-// LLVM: store { double, double } zeroinitializer, ptr %[[A_ADDR]], align 8
+// LLVM: getelementptr inbounds nuw { double, double }, ptr %[[A_ADDR]], i32 0, i32 0
+// LLVM: store double 0.000000e+00, ptr {{.*}}, align 8
+// LLVM: store double 0.000000e+00, ptr {{.*}}, align {{[0-9]+}}
 
 // OGCG: %[[A_ADDR]] = alloca %struct.CX, align 8
 // OGCG: %[[A_REAL_PTR:.*]] = getelementptr inbounds nuw { double, double }, ptr %[[A_ADDR]], i32 0, i32 0

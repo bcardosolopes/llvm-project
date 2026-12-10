@@ -1,0 +1,3 @@
+# Sample baseline for debug-uses-check.test.
+a.cpp 1
+b.cpp 1

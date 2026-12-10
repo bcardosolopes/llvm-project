@@ -1,0 +1,67 @@
+// RUN: cir-opt %s -cir-make-shared-stack-promo -o %t.cir 2>&1 | FileCheck %s --check-prefix=REMARK
+// RUN: FileCheck %s --check-prefix=CIR < %t.cir
+//
+// Test: shared_ptr accessor via base_class_addr is correctly handled by the
+// escape analysis.  The operator-> call is routed through a
+// base_class_addr cast (shared_ptr -> __shared_ptr_access), which the
+// escape analysis must treat as a transparent pointer cast and recursively
+// verify that the result is only used by safe accessor methods.
+//
+// Without the AST on its functions, this CIR names neither T (make_shared's
+// template argument) nor the shared_ptr destructor and accessors, so the pass
+// refuses it before its escape analysis. The transform and the escape
+// analysis are tested from C++ in make-shared-stack-promo-construction.cpp.
+
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+!voidptr = !cir.ptr<!void>
+!widget = !cir.record<struct "Widget" {!s32i, !s32i, !s32i}>
+!widgetptr = !cir.ptr<!widget>
+!shared_ptr_widget = !cir.record<struct "std::shared_ptr<Widget>" {!cir.ptr<!widget>, !cir.ptr<!u8i>}>
+!shared_ptr_base = !cir.record<struct "std::__shared_ptr_access<Widget>" padded {!u8i}>
+
+module {
+  cir.func private @_Znwm(!u64i) -> !voidptr
+
+  cir.func linkonce_odr @_ZSt11make_sharedI6WidgetJEESt10shared_ptrIT_EDpOT0_(
+      %sret: !cir.ptr<!shared_ptr_widget>) {
+    %size = cir.const #cir.int<12> : !u64i
+    %raw = cir.call @_Znwm(%size) : (!u64i) -> !voidptr
+    %typed = cir.cast bitcast %raw : !voidptr -> !widgetptr
+    cir.return
+  }
+
+  cir.func @_ZNSt10shared_ptrI6WidgetED2Ev(%this: !cir.ptr<!shared_ptr_widget>) {
+    cir.return
+  }
+
+  // operator-> : a known-safe shared_ptr accessor.
+  cir.func @_ZNKSt19__shared_ptr_accessI6WidgetLN9__gnu_cxx12_Lock_policyE2ELb0ELb0EEptEv(
+      %this: !cir.ptr<!shared_ptr_base>) -> !widgetptr {
+    %null = cir.const #cir.ptr<null> : !widgetptr
+    cir.return %null : !widgetptr
+  }
+
+  cir.func @test_base_class_addr() {
+    %sp = cir.alloca !shared_ptr_widget, !cir.ptr<!shared_ptr_widget>, ["p"] {alignment = 8 : i64}
+    cir.call @_ZSt11make_sharedI6WidgetJEESt10shared_ptrIT_EDpOT0_(%sp) : (!cir.ptr<!shared_ptr_widget>) -> ()
+    // base_class_addr to cast shared_ptr -> __shared_ptr_access for operator->
+    %base = cir.base_class_addr %sp : !cir.ptr<!shared_ptr_widget> nonnull [0] -> !cir.ptr<!shared_ptr_base>
+    %wptr = cir.call @_ZNKSt19__shared_ptr_accessI6WidgetLN9__gnu_cxx12_Lock_policyE2ELb0ELb0EEptEv(%base) nothrow : (!cir.ptr<!shared_ptr_base>) -> !widgetptr
+    %field = cir.get_member %wptr[0] {name = "x"} : !widgetptr -> !cir.ptr<!s32i>
+    %val = cir.const #cir.int<42> : !s32i
+    cir.store %val, %field : !s32i, !cir.ptr<!s32i>
+    cir.call @_ZNSt10shared_ptrI6WidgetED2Ev(%sp) : (!cir.ptr<!shared_ptr_widget>) -> ()
+    cir.return
+  }
+}
+
+// REMARK: [CIR-PASS-MISSED:cir-make-shared-stack-promo] cannot promote, constructing the managed object needs its constructor or allocator
+
+// Nothing changes.
+// CIR: cir.func @test_base_class_addr
+// CIR-NOT: __make_shared_promoted
+// CIR: cir.call @_ZSt11make_shared
+// CIR: cir.call @_ZNSt10shared_ptrI6WidgetED2Ev

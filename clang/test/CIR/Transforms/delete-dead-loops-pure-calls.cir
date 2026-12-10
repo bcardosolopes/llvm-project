@@ -1,0 +1,454 @@
+// RUN: cir-opt %s --cir-delete-dead-loops -o - | FileCheck %s
+// RUN: cir-opt %s --cir-function-attrs --cir-delete-dead-loops -o - | FileCheck %s --check-prefix=PIPE
+
+// Verifies `DeleteDeadLoopsPass` erases dead `mustprogress` loops whose bodies
+// invoke pure scalar/vector `cir.llvm.intrinsic` ops or direct read-only
+// `nothrow`+`willreturn`+`nofree`+`nosync` calls (including those inferred by
+// `FunctionAttrsPass`), while preserving loops with synchronizing/convergent
+// intrinsics, writing/inaccessible-mod/throwing/non-willreturn/convergent/
+// strictfp/exception calls, or live post-loop uses.
+
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!u64i = !cir.int<u, 64>
+!f32 = !cir.float
+!v16s8 = !cir.vector<16 x !s8i>
+
+#pure_none = #cir<extra({memory = array<i32: 0, 0, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+#pure_read = #cir<extra({memory = array<i32: 1, 1, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+#inacc_mod = #cir<extra({memory = array<i32: 0, 0, 3, 3>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+#arg_mod = #cir<extra({memory = array<i32: 0, 2, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+#no_willret = #cir<extra({memory = array<i32: 0, 0, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow})>
+#may_throw = #cir<extra({memory = array<i32: 0, 0, 0, 0>, nocallback, nofree, norecurse, nosync, willreturn})>
+#may_sync = #cir<extra({memory = array<i32: 0, 0, 0, 0>, nocallback, nofree, norecurse, nothrow, willreturn})>
+#conv_pure = #cir<extra({convergent, memory = array<i32: 0, 0, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+#strictfp_pure = #cir<extra({memory = array<i32: 0, 0, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, strictfp, willreturn})>
+#callsite_conv = #cir<extra({convergent = #cir.convergent, nothrow = #cir.nothrow})>
+#callsite_strictfp = #cir<extra({nothrow = #cir.nothrow, strictfp})>
+#fn_strictfp = #cir<extra({strictfp})>
+
+module attributes {cir.triple = "nvptx64-nvidia-cuda"} {
+  cir.func private @pure_math(!f32) -> !f32 extra(#pure_none)
+  cir.func private @readonly_scan(!cir.ptr<!s8i>, !u64i) -> !s32i extra(#pure_read)
+  cir.func private @clock_inacc() -> !u64i extra(#inacc_mod)
+  cir.func private @writes_arg(!cir.ptr<!s32i>) -> !s32i extra(#arg_mod)
+  cir.func private @may_loop(!s32i) -> !s32i extra(#no_willret)
+  cir.func private @may_throw_fn(!s32i) -> !s32i extra(#may_throw)
+  cir.func private @may_sync_fn(!s32i) -> !s32i extra(#may_sync)
+  cir.func private @conv_fn(!s32i) -> !s32i extra(#conv_pure)
+  cir.func private @strictfp_fn(!f32) -> !f32 extra(#strictfp_pure)
+  cir.func private @__nv_expf(!f32) -> !f32
+
+  // 1. Positive: pure NVPTX scalar/math intrinsics + dead accumulator -> erased.
+  // CHECK-LABEL: cir.func @dead_nvvm_intrinsics
+  // CHECK-NOT: cir.for
+  // CHECK: cir.return
+  cir.func @dead_nvvm_intrinsics(%n: !s32i, %x: !f32) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init]
+    %acc = cir.alloca !f32, !cir.ptr<!f32>, ["acc", init]
+    %zero = cir.const #cir.int<0> : !s32i
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.store %x, %acc : !f32, !cir.ptr<!f32>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %tid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+      %a = cir.load %acc : !cir.ptr<!f32>, !f32
+      %f = cir.call_llvm_intrinsic "nvvm.fma.rn.f" %a, %x, %x : (!f32, !f32, !f32) -> !f32
+      cir.store %f, %acc : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } {loopHint = {mustprogress = true}}
+    cir.return
+  }
+
+  // 2. Positive: pure x86 SSE2 pmovmskb intrinsic -> erased.
+  // CHECK-LABEL: cir.func @dead_x86_pmovmskb
+  // CHECK-NOT: cir.for
+  // CHECK: cir.return
+  cir.func @dead_x86_pmovmskb(%n: !s32i, %v: !v16s8) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init]
+    %acc = cir.alloca !s32i, !cir.ptr<!s32i>, ["acc", init]
+    %zero = cir.const #cir.int<0> : !s32i
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.store %zero, %acc : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %m = cir.call_llvm_intrinsic "x86.sse2.pmovmskb.128" %v : (!v16s8) -> !s32i
+      %a = cir.load %acc : !cir.ptr<!s32i>, !s32i
+      %s = cir.binop(add, %a, %m) : !s32i
+      cir.store %s, %acc : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } {loopHint = {mustprogress = true}}
+    cir.return
+  }
+
+  // 3. Positive: direct memory(none) and memory(read) calls -> erased.
+  // CHECK-LABEL: cir.func @dead_pure_and_readonly_calls
+  // CHECK-NOT: cir.for
+  // CHECK: cir.return
+  cir.func @dead_pure_and_readonly_calls(%n: !s32i, %x: !f32, %p: !cir.ptr<!s8i>, %len: !u64i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init]
+    %acc = cir.alloca !s32i, !cir.ptr<!s32i>, ["acc", init]
+    %zero = cir.const #cir.int<0> : !s32i
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.store %zero, %acc : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %r1 = cir.call @pure_math(%x) : (!f32) -> !f32
+      %r2 = cir.call @readonly_scan(%p, %len) : (!cir.ptr<!s8i>, !u64i) -> !s32i
+      cir.store %r2, %acc : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } {loopHint = {mustprogress = true}}
+    cir.return
+  }
+
+  // 4. Pipeline positive: __nv_expf starts unannotated (kept by standalone
+  //    DeleteDeadLoops), inferred pure by FunctionAttrs, then erased!
+  // CHECK-LABEL: cir.func @dead_nv_expf_pipeline
+  // CHECK: cir.for
+  // PIPE-LABEL: cir.func @dead_nv_expf_pipeline
+  // PIPE-NOT: cir.for
+  // PIPE: cir.return
+  cir.func @dead_nv_expf_pipeline(%n: !s32i, %x: !f32) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init]
+    %acc = cir.alloca !f32, !cir.ptr<!f32>, ["acc", init]
+    %zero = cir.const #cir.int<0> : !s32i
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.store %x, %acc : !f32, !cir.ptr<!f32>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %a = cir.load %acc : !cir.ptr<!f32>, !f32
+      %e = cir.call @__nv_expf(%a) : (!f32) -> !f32
+      cir.store %e, %acc : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } {loopHint = {mustprogress = true}}
+    cir.return
+  }
+
+  // 5. Negative: NVPTX barrier / warp sync intrinsic -> kept.
+  // CHECK-LABEL: cir.func @keep_nvvm_barrier
+  // CHECK: cir.for
+  cir.func @keep_nvvm_barrier(%n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init]
+    %zero = cir.const #cir.int<0> : !s32i
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      cir.call_llvm_intrinsic "nvvm.barrier0" : () -> ()
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } {loopHint = {mustprogress = true}}
+    cir.return
+  }
+
+  // 6. Negatives: inaccessible mod, arg mod, missing willreturn, may throw,
+  //    may sync, convergent, strictfp -> ALL kept.
+  // CHECK-LABEL: cir.func @keep_effectful_calls
+  // CHECK: cir.call @clock_inacc()
+  // CHECK: cir.call @writes_arg(
+  // CHECK: cir.call @may_loop(
+  // CHECK: cir.call @may_throw_fn(
+  // CHECK: cir.call @may_sync_fn(
+  // CHECK: cir.call @conv_fn(
+  // CHECK: cir.call @strictfp_fn(
+  cir.func @keep_effectful_calls(%n: !s32i, %p: !cir.ptr<!s32i>, %x: !f32) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init]
+    %zero = cir.const #cir.int<0> : !s32i
+    %one = cir.const #cir.int<1> : !s32i
+
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %t = cir.call @clock_inacc() : () -> !u64i
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } {loopHint = {mustprogress = true}}
+
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %t = cir.call @writes_arg(%p) : (!cir.ptr<!s32i>) -> !s32i
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } {loopHint = {mustprogress = true}}
+
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %t = cir.call @may_loop(%n) : (!s32i) -> !s32i
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } {loopHint = {mustprogress = true}}
+
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %t = cir.call @may_throw_fn(%n) : (!s32i) -> !s32i
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } {loopHint = {mustprogress = true}}
+
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %t = cir.call @may_sync_fn(%n) : (!s32i) -> !s32i
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } {loopHint = {mustprogress = true}}
+
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %t = cir.call @conv_fn(%n) : (!s32i) -> !s32i
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } {loopHint = {mustprogress = true}}
+
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %t = cir.call @strictfp_fn(%x) : (!f32) -> !f32
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } {loopHint = {mustprogress = true}}
+
+    cir.return
+  }
+
+  // 7. Negative: live post-loop read of accumulator -> kept.
+  // CHECK-LABEL: cir.func @keep_live_pure_loop
+  // CHECK: cir.for
+  // CHECK: cir.return
+  cir.func @keep_live_pure_loop(%n: !s32i, %x: !f32) -> !f32 {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init]
+    %acc = cir.alloca !f32, !cir.ptr<!f32>, ["acc", init]
+    %zero = cir.const #cir.int<0> : !s32i
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.store %x, %acc : !f32, !cir.ptr<!f32>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %a = cir.load %acc : !cir.ptr<!f32>, !f32
+      %r = cir.call @pure_math(%a) : (!f32) -> !f32
+      cir.store %r, %acc : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } {loopHint = {mustprogress = true}}
+    %res = cir.load %acc : !cir.ptr<!f32>, !f32
+    cir.return %res : !f32
+  }
+
+  // 8. Negative: callsite `extra({convergent})` and `extra({strictfp})` on a
+  //    pure callee -> BOTH kept!
+  // CHECK-LABEL: cir.func @keep_callsite_conv_and_strictfp
+  // CHECK: cir.call @pure_math({{.*}}) : {{.*}} extra(#
+  // CHECK: cir.call @pure_math({{.*}}) : {{.*}} extra(#
+  cir.func @keep_callsite_conv_and_strictfp(%n: !s32i, %x: !f32) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init]
+    %zero = cir.const #cir.int<0> : !s32i
+    %one = cir.const #cir.int<1> : !s32i
+
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %r = cir.call @pure_math(%x) : (!f32) -> !f32 extra(#callsite_conv)
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } {loopHint = {mustprogress = true}}
+
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %r = cir.call @pure_math(%x) : (!f32) -> !f32 extra(#callsite_strictfp)
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } {loopHint = {mustprogress = true}}
+
+    cir.return
+  }
+
+  // 9. Negative: `cir.call_llvm_intrinsic` with `{cir.call_strictfp}` or
+  //    inside a `strictfp` function -> BOTH kept!
+  // CHECK-LABEL: cir.func @keep_strictfp_intrinsic_and_fn
+  // CHECK: cir.call_llvm_intrinsic "nvvm.fma.rn.f"
+  // CHECK: cir.call @pure_math(
+  cir.func @keep_strictfp_intrinsic_and_fn(%n: !s32i, %x: !f32) extra(#fn_strictfp) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init]
+    %zero = cir.const #cir.int<0> : !s32i
+    %one = cir.const #cir.int<1> : !s32i
+
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %f = cir.call_llvm_intrinsic "nvvm.fma.rn.f" %x, %x, %x : (!f32, !f32, !f32) -> !f32 {cir.call_strictfp}
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } {loopHint = {mustprogress = true}}
+
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %r = cir.call @pure_math(%x) : (!f32) -> !f32
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } {loopHint = {mustprogress = true}}
+
+    cir.return
+  }
+
+  // Two read-only calls in one loop, the second to a function defined after
+  // the loop's function: each callee is found in the module's table.
+  // CHECK-LABEL: cir.func @dead_two_calls
+  // CHECK-NOT: cir.for
+  // CHECK: cir.return
+  cir.func @dead_two_calls(%n: !s32i, %x: !f32) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init]
+    %zero = cir.const #cir.int<0> : !s32i
+    %one = cir.const #cir.int<1> : !s32i
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %r = cir.call @pure_math(%x) : (!f32) -> !f32
+      %s = cir.call @pure_math_later(%r) : (!f32) -> !f32
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } {loopHint = {mustprogress = true}}
+    cir.return
+  }
+  cir.func private @pure_math_later(!f32) -> !f32 extra(#pure_none)
+}

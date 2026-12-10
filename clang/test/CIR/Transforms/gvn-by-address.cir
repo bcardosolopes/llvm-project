@@ -1,0 +1,112 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-gvn))' -o - | FileCheck %s
+
+// CallConvLowering hands a callee, or the caller, the memory a whole value of
+// a type it coerces was loaded from, instead of a copy. A local read that way
+// escapes, and a call may write it.
+
+!s32i = !cir.int<s, 32>
+!rec_Fn = !cir.record<struct "Fn" {!cir.ptr<!s32i>, !cir.ptr<!s32i>}>
+!rec_Big = !cir.record<struct "Big" {!s32i, !s32i, !s32i, !s32i, !s32i}>
+!rec_Box = !cir.record<struct "Box" {!s32i, !rec_Fn}>
+module {
+  cir.func private @take(!rec_Fn)
+  cir.func private @takeBig(!rec_Big)
+  cir.func private @takeInt(!s32i)
+  cir.func private @g()
+  cir.global external @gi = #cir.int<0> : !s32i
+
+  // An argument of a record that is not trivial for calls (such as
+  // std::function): the callee gets the temporary itself, and may move from
+  // it. The read of its field after the call stays.
+  // CHECK-LABEL: cir.func @argTemporary
+  // CHECK: cir.call @take
+  // CHECK-NEXT: %[[V:.*]] = cir.load align(8) %{{.*}} : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i>
+  // CHECK-NEXT: cir.return %[[V]]
+  cir.func @argTemporary(%arg0: !cir.ptr<!s32i>) -> !cir.ptr<!s32i> {
+    %0 = cir.alloca !rec_Fn, !cir.ptr<!rec_Fn>, ["agg.tmp"] {alignment = 8 : i64}
+    %1 = cir.get_member %0[1] {name = "pol"} : !cir.ptr<!rec_Fn> -> !cir.ptr<!cir.ptr<!s32i>>
+    cir.store align(8) %arg0, %1 : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>
+    %2 = cir.load align(8) %0 : !cir.ptr<!rec_Fn>, !rec_Fn
+    cir.call @take(%2) : (!rec_Fn) -> ()
+    %3 = cir.load align(8) %1 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i>
+    cir.return %3 : !cir.ptr<!s32i>
+  }
+
+  // An argument too large for registers: the callee gets the temporary and
+  // may write its parameter.
+  // CHECK-LABEL: cir.func @argBig
+  // CHECK: cir.call @takeBig
+  // CHECK-NEXT: %[[V:.*]] = cir.load %{{.*}} : !cir.ptr<!s32i>, !s32i
+  // CHECK-NEXT: cir.return %[[V]]
+  cir.func @argBig(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_Big, !cir.ptr<!rec_Big>, ["agg.tmp"] {alignment = 4 : i64}
+    %1 = cir.get_member %0[4] {name = "e"} : !cir.ptr<!rec_Big> -> !cir.ptr<!s32i>
+    cir.store %arg0, %1 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.load %0 : !cir.ptr<!rec_Big>, !rec_Big
+    cir.call @takeBig(%2) : (!rec_Big) -> ()
+    %3 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    cir.return %3 : !s32i
+  }
+
+  // A record member of a local handed to a call: the whole local escapes, so
+  // its other member is reread too.
+  // CHECK-LABEL: cir.func @argMember
+  // CHECK: cir.call @take
+  // CHECK-NEXT: %[[V:.*]] = cir.load %{{.*}} : !cir.ptr<!s32i>, !s32i
+  // CHECK-NEXT: cir.return %[[V]]
+  cir.func @argMember(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_Box, !cir.ptr<!rec_Box>, ["box"] {alignment = 8 : i64}
+    %1 = cir.get_member %0[0] {name = "n"} : !cir.ptr<!rec_Box> -> !cir.ptr<!s32i>
+    cir.store %arg0, %1 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.get_member %0[1] {name = "fn"} : !cir.ptr<!rec_Box> -> !cir.ptr<!rec_Fn>
+    %3 = cir.load align(8) %2 : !cir.ptr<!rec_Fn>, !rec_Fn
+    cir.call @take(%3) : (!rec_Fn) -> ()
+    %4 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    cir.return %4 : !s32i
+  }
+
+  // A local whose whole value is returned through memory becomes the caller's
+  // result slot, the object being initialized, which a call may write and a
+  // global may be.
+  // CHECK-LABEL: cir.func @returned
+  // CHECK: cir.call @g()
+  // CHECK-NEXT: cir.load %{{.*}} : !cir.ptr<!s32i>, !s32i
+  // CHECK: cir.store %{{.*}}, %{{.*}} : !s32i, !cir.ptr<!s32i>
+  // CHECK-NEXT: cir.load %{{.*}} : !cir.ptr<!s32i>, !s32i
+  cir.func @returned(%arg0: !s32i) -> !rec_Big {
+    %0 = cir.alloca !rec_Big, !cir.ptr<!rec_Big>, ["r"] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_Big> -> !cir.ptr<!s32i>
+    cir.store %arg0, %1 : !s32i, !cir.ptr<!s32i>
+    cir.call @g() : () -> ()
+    %2 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    %3 = cir.get_global @gi : !cir.ptr<!s32i>
+    cir.store %2, %3 : !s32i, !cir.ptr<!s32i>
+    %4 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    %5 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_Big> -> !cir.ptr<!s32i>
+    cir.store %4, %5 : !s32i, !cir.ptr<!s32i>
+    %6 = cir.load %0 : !cir.ptr<!rec_Big>, !rec_Big
+    cir.return %6 : !rec_Big
+  }
+
+  // A value of a type passed as it is, and a record copied to another local,
+  // leave the local private: the calls do not write it.
+  // CHECK-LABEL: cir.func @notByAddress
+  // CHECK: cir.call @takeInt(%arg0)
+  // CHECK: cir.call @take(
+  // CHECK-NEXT: cir.return %arg0
+  cir.func @notByAddress(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["i"] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.call @takeInt(%1) : (!s32i) -> ()
+    %2 = cir.alloca !rec_Box, !cir.ptr<!rec_Box>, ["src"] {alignment = 8 : i64}
+    %3 = cir.alloca !rec_Box, !cir.ptr<!rec_Box>, ["dst"] {alignment = 8 : i64}
+    %4 = cir.load align(8) %2 : !cir.ptr<!rec_Box>, !rec_Box
+    cir.store align(8) %4, %3 : !rec_Box, !cir.ptr<!rec_Box>
+    %5 = cir.get_member %3[1] {name = "fn"} : !cir.ptr<!rec_Box> -> !cir.ptr<!rec_Fn>
+    %6 = cir.load align(8) %5 : !cir.ptr<!rec_Fn>, !rec_Fn
+    cir.call @take(%6) : (!rec_Fn) -> ()
+    %7 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %7 : !s32i
+  }
+}

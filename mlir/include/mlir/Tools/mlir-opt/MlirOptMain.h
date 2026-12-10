@@ -128,6 +128,13 @@ public:
     return emitBytecodeVersion;
   }
 
+  /// Set the producer string bytecode output records.
+  MlirOptMainConfig &setEmitBytecodeProducer(StringRef producer) {
+    emitBytecodeProducer = producer.str();
+    return *this;
+  }
+  StringRef bytecodeProducerToEmit() const { return emitBytecodeProducer; }
+
   /// Set the callback to populate the pass manager.
   MlirOptMainConfig &
   setPassPipelineSetupFn(std::function<LogicalResult(PassManager &)> callback) {
@@ -308,6 +315,9 @@ protected:
 
   /// Emit bytecode at given version.
   std::optional<int64_t> emitBytecodeVersion = std::nullopt;
+
+  /// The producer bytecode output records (empty: the writer's default).
+  std::string emitBytecodeProducer;
 
   /// The callback to populate the pass manager.
   std::function<LogicalResult(PassManager &)> passPipelineCallback;

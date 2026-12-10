@@ -153,17 +153,41 @@ AliasScopeAttr::verify(function_ref<InFlightDiagnostic()> emitError,
 }
 
 //===----------------------------------------------------------------------===//
+// DIAnnotationAttr
+//===----------------------------------------------------------------------===//
+
+LogicalResult
+DIAnnotationAttr::verify(function_ref<InFlightDiagnostic()> emitError,
+                         StringAttr name, Attribute value) {
+  (void)name;
+  // These are the two kinds DwarfUnit::addAnnotation knows how to emit, and
+  // the two the debug info importer knows how to read back.
+  if (auto intValue = llvm::dyn_cast<IntegerAttr>(value)) {
+    if (!intValue.getType().isSignlessInteger())
+      return emitError() << "integer value of a debug info annotation must "
+                            "have a signless integer type";
+    return success();
+  }
+  if (!llvm::isa<StringAttr>(value))
+    return emitError() << "value of a debug info annotation must be a "
+                          "StringAttr or an IntegerAttr";
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // DINodeAttr
 //===----------------------------------------------------------------------===//
 
 bool DINodeAttr::classof(Attribute attr) {
-  return llvm::isa<
-      DIBasicTypeAttr, DICommonBlockAttr, DICompileUnitAttr,
-      DICompositeTypeAttr, DIDerivedTypeAttr, DIFileAttr, DIGenericSubrangeAttr,
-      DIGlobalVariableAttr, DIImportedEntityAttr, DILabelAttr,
-      DILexicalBlockAttr, DILexicalBlockFileAttr, DILocalVariableAttr,
-      DIModuleAttr, DINamespaceAttr, DINullTypeAttr, DIAnnotationAttr,
-      DIStringTypeAttr, DISubprogramAttr, DISubrangeAttr, DISubroutineTypeAttr>(
+  return llvm::isa<DIBasicTypeAttr, DICommonBlockAttr, DICompileUnitAttr,
+                   DICompositeTypeAttr, DIDerivedTypeAttr, DIEnumeratorAttr,
+                   DIFileAttr, DITemplateTypeParameterAttr,
+                   DITemplateValueParameterAttr, DIGenericSubrangeAttr,
+                   DIGlobalVariableAttr, DIImportedEntityAttr, DILabelAttr,
+                   DILexicalBlockAttr, DILexicalBlockFileAttr,
+                   DILocalVariableAttr, DIModuleAttr, DINamespaceAttr,
+                   DINullTypeAttr, DIAnnotationAttr, DIStringTypeAttr,
+                   DISubprogramAttr, DISubrangeAttr, DISubroutineTypeAttr>(
       attr);
 }
 
@@ -210,6 +234,34 @@ bool DITypeAttr::classof(Attribute attr) {
 
 bool TBAANodeAttr::classof(Attribute attr) {
   return llvm::isa<TBAATypeDescriptorAttr, TBAARootAttr>(attr);
+}
+
+//===----------------------------------------------------------------------===//
+// MemProfMIBAttr
+//===----------------------------------------------------------------------===//
+
+LogicalResult
+MemProfMIBAttr::verify(function_ref<InFlightDiagnostic()> emitError,
+                       DenseI64ArrayAttr callStack, ArrayAttr tags,
+                       ArrayAttr contextSizes) {
+  // The shape LLVM's `Verifier::visitMemProfMetadata` accepts: a non-empty
+  // call stack, then at least one allocation-type tag, then any number of
+  // `(context id, total size)` pairs. Rejecting the other shapes here is what
+  // lets the export path read the elements without re-checking them.
+  if (callStack.empty())
+    return emitError() << "call stack of a memprof MemInfoBlock must not be "
+                          "empty";
+  if (tags.empty())
+    return emitError() << "a memprof MemInfoBlock must have at least one "
+                          "allocation type tag";
+  if (!llvm::all_of(tags, llvm::IsaPred<StringAttr>))
+    return emitError() << "allocation type tags of a memprof MemInfoBlock must "
+                          "be StringAttrs";
+  if (contextSizes &&
+      !llvm::all_of(contextSizes, llvm::IsaPred<MemProfContextSizeAttr>))
+    return emitError() << "context sizes of a memprof MemInfoBlock must be "
+                          "memprof_context_size attributes";
+  return success();
 }
 
 //===----------------------------------------------------------------------===//
@@ -314,37 +366,58 @@ void printExpressionArg(AsmPrinter &printer, uint64_t opcode,
 // DICompositeTypeAttr
 //===----------------------------------------------------------------------===//
 
-DIRecursiveTypeAttrInterface
-DICompositeTypeAttr::withRecId(DistinctAttr recId) {
+DIRecursiveTypeAttrInterface DICompositeTypeAttr::withRecId(Attribute recId) {
   return DICompositeTypeAttr::get(
       getContext(), recId, getIsRecSelf(), getTag(), getName(), getFile(),
       getLine(), getScope(), getBaseType(), getFlags(), getSizeInBits(),
       getAlignInBits(), getDataLocation(), getRank(), getAllocated(),
-      getAssociated(), getElements());
+      getAssociated(), getAnnotations(), getElements(), getIdentifier(),
+      getTemplateParams(), getVtableHolder(), getId(), getUniqued(),
+      getDiscriminator(), getEnumKind());
 }
 
-DIRecursiveTypeAttrInterface
-DICompositeTypeAttr::getRecSelf(DistinctAttr recId) {
+DIRecursiveTypeAttrInterface DICompositeTypeAttr::getRecSelf(Attribute recId) {
   return DICompositeTypeAttr::get(recId.getContext(), recId, /*isRecSelf=*/true,
                                   0, {}, {}, 0, {}, {}, DIFlags(), 0, 0, {}, {},
-                                  {}, {}, {});
+                                  {}, {}, {}, {}, {}, {}, {}, {}, false, {},
+                                  std::nullopt);
 }
 
 //===----------------------------------------------------------------------===//
 // DISubprogramAttr
 //===----------------------------------------------------------------------===//
 
-DIRecursiveTypeAttrInterface DISubprogramAttr::withRecId(DistinctAttr recId) {
-  return DISubprogramAttr::get(getContext(), recId, getIsRecSelf(), getId(),
-                               getCompileUnit(), getScope(), getName(),
-                               getLinkageName(), getFile(), getLine(),
-                               getScopeLine(), getSubprogramFlags(), getType(),
-                               getRetainedNodes(), getAnnotations());
+DIRecursiveTypeAttrInterface DISubprogramAttr::withRecId(Attribute recId) {
+  return DISubprogramAttr::get(
+      getContext(), recId, getIsRecSelf(), getId(), getCompileUnit(),
+      getScope(), getName(), getLinkageName(), getFile(), getLine(),
+      getScopeLine(), getFlags(), getSubprogramFlags(), getType(),
+      getRetainedNodes(), getAnnotations(), getKeyInstructions(),
+      getDeclaration(), getTemplateParams(), getContainingType(),
+      getVirtualIndex(), getThisAdjustment(), getThrownTypes());
 }
 
-DIRecursiveTypeAttrInterface DISubprogramAttr::getRecSelf(DistinctAttr recId) {
+DIRecursiveTypeAttrInterface DISubprogramAttr::getRecSelf(Attribute recId) {
   return DISubprogramAttr::get(recId.getContext(), recId, /*isRecSelf=*/true,
-                               {}, {}, {}, {}, {}, {}, 0, 0, {}, {}, {}, {});
+                               {}, {}, {}, {}, {}, {}, 0, 0, DIFlags::Zero, {},
+                               {}, {}, {}, false, {}, {}, {}, 0, 0, {});
+}
+
+LogicalResult DISubprogramAttr::verify(
+    function_ref<InFlightDiagnostic()> emitError, Attribute recId,
+    bool isRecSelf, DistinctAttr id, DICompileUnitAttr compileUnit,
+    DIScopeAttr scope, StringAttr name, StringAttr linkageName, DIFileAttr file,
+    unsigned line, unsigned scopeLine, DIFlags flags,
+    DISubprogramFlags subprogramFlags, DISubroutineTypeAttr type,
+    ArrayRef<DINodeAttr> retainedNodes, ArrayRef<DINodeAttr> annotations,
+    bool keyInstructions, DIScopeAttr declaration,
+    ArrayRef<DINodeAttr> templateParams, DITypeAttr containingType,
+    unsigned virtualIndex, int thisAdjustment,
+    ArrayRef<DINodeAttr> thrownTypes) {
+  if (declaration && !llvm::isa<DISubprogramAttr>(declaration))
+    return emitError()
+           << "declaration of a subprogram must be a DISubprogramAttr";
+  return success();
 }
 
 //===----------------------------------------------------------------------===//
@@ -521,10 +594,13 @@ ModuleFlagAttr::verify(function_ref<InFlightDiagnostic()> emitError,
     return success();
   }
 
-  if (key == LLVMDialect::getModuleFlagKeyProfileSummaryName()) {
-    if (!isa<ModuleFlagProfileSummaryAttr>(value))
-      return emitError() << "'ProfileSummary' key expects a "
-                            "'#llvm.profile_summary' attribute";
+  // The context-sensitive profile's summary has the same form.
+  if (key == LLVMDialect::getModuleFlagKeyProfileSummaryName() ||
+      key == "CSProfileSummary") {
+    if (!llvm::isa<ModuleFlagProfileSummaryAttr>(value))
+      return emitError() << "'" << key.getValue()
+                         << "' key expects a '#llvm.profile_summary' "
+                            "attribute";
     return success();
   }
 

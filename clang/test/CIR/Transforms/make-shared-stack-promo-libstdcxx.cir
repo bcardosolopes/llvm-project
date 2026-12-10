@@ -1,0 +1,31 @@
+// RUN: cir-opt %s -cir-make-shared-stack-promo -o /dev/null 2>&1 | FileCheck %s
+//
+// Test that the pass handles the real libstdc++ shared_ptr layout where
+// the second member is __shared_count<...> (a struct wrapping the pointer),
+// not a direct pointer.
+//
+// Its make_shared takes the constructor argument by value, not as the
+// reference that make_shared takes, so the pass cannot tell what
+// construction it is and refuses.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+
+// Real libstdc++ layout: __shared_count is a struct, not a pointer.
+!__shared_count = !cir.record<struct "__gnu_cxx::__shared_count" {!cir.ptr<!u8i>}>
+!shared_ptr_int = !cir.record<struct "std::__shared_ptr<int, _S_atomic>" {!cir.ptr<!s32i>, !__shared_count}>
+
+module {
+  cir.func private @_ZSt11make_sharedIiJiEESt10shared_ptrIT_EDpOT0_(
+    !cir.ptr<!shared_ptr_int>, !s32i) -> !void
+
+  cir.func @test_libstdcxx_layout() {
+    %0 = cir.alloca !shared_ptr_int, !cir.ptr<!shared_ptr_int>, ["sp"] {alignment = 8 : i64}
+    %1 = cir.const #cir.int<42> : !s32i
+    cir.call @_ZSt11make_sharedIiJiEESt10shared_ptrIT_EDpOT0_(%0, %1) : (!cir.ptr<!shared_ptr_int>, !s32i) -> ()
+    cir.return
+  }
+}
+
+// CHECK: [CIR-PASS-MISSED:cir-make-shared-stack-promo] cannot promote, constructing the managed object needs its constructor or allocator

@@ -1,0 +1,2 @@
+# Sample shape baseline for debug-shape-check.test.
+d.cpp 1

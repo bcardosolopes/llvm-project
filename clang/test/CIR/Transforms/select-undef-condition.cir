@@ -1,0 +1,42 @@
+// RUN: cir-opt -cir-canonicalize -o - %s | FileCheck %s
+// RUN: cir-opt -cir-to-llvm -o - %s | FileCheck %s --check-prefix=LLVM
+
+// A `cir.select` folds only on a constant boolean condition. An undef or
+// poison condition, which mem2reg makes from a slot read before any store,
+// keeps the select instead of asserting in the folder.
+
+!s32i = !cir.int<s, 32>
+
+module {
+  // CHECK-LABEL: cir.func @undef_cond
+  // CHECK: cir.select if
+  // LLVM-LABEL: llvm.func @undef_cond
+  // LLVM: llvm.select
+  cir.func @undef_cond(%a: !s32i, %b: !s32i) -> !s32i {
+    %c = cir.const #cir.undef : !cir.bool
+    %r = cir.select if %c then %a else %b : (!cir.bool, !s32i, !s32i) -> !s32i
+    cir.return %r : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @poison_cond
+  // CHECK: cir.select if
+  // LLVM-LABEL: llvm.func @poison_cond
+  // LLVM: llvm.select
+  cir.func @poison_cond(%a: !s32i, %b: !s32i) -> !s32i {
+    %c = cir.const #cir.poison : !cir.bool
+    %r = cir.select if %c then %a else %b : (!cir.bool, !s32i, !s32i) -> !s32i
+    cir.return %r : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @true_cond
+  // CHECK-NOT: cir.select
+  // CHECK: cir.return %arg0 : !s32i
+  // LLVM-LABEL: llvm.func @true_cond
+  // LLVM-NOT: llvm.select
+  // LLVM: llvm.return %arg0 : i32
+  cir.func @true_cond(%a: !s32i, %b: !s32i) -> !s32i {
+    %c = cir.const #cir.bool<true> : !cir.bool
+    %r = cir.select if %c then %a else %b : (!cir.bool, !s32i, !s32i) -> !s32i
+    cir.return %r : !s32i
+  }
+}

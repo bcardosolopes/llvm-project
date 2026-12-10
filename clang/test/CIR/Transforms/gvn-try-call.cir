@@ -1,0 +1,42 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-gvn))' -o - | FileCheck %s
+
+// After FlattenCFG a call with an unwind edge is a `cir.try_call`, a
+// terminator. It may write what any call may: the global is reread after it.
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func private @f()
+  cir.global external @gv = #cir.int<0> : !s32i
+
+  // CHECK-LABEL: cir.func @tryCallGlobal
+  // CHECK: cir.try_call @f() ^bb1, ^bb2
+  // CHECK: ^bb1:
+  // CHECK-NEXT: %[[V:.*]] = cir.load align(4) %{{.*}} : !cir.ptr<!s32i>, !s32i
+  // CHECK-NEXT: cir.return %[[V]]
+  cir.func @tryCallGlobal() -> !s32i {
+    %g = cir.get_global @gv : !cir.ptr<!s32i>
+    %k = cir.const #cir.int<1> : !s32i
+    cir.store align(4) %k, %g : !s32i, !cir.ptr<!s32i>
+    cir.try_call @f() ^bb1, ^bb2 : () -> ()
+  ^bb1:
+    %3 = cir.load align(4) %g : !cir.ptr<!s32i>, !s32i
+    cir.return %3 : !s32i
+  ^bb2:
+    cir.return %k : !s32i
+  }
+
+  // A private local is not written by it: the load still folds.
+  // CHECK-LABEL: cir.func @tryCallLocal
+  // CHECK: ^bb1:
+  // CHECK-NEXT: cir.return %arg0
+  cir.func @tryCallLocal(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["x"] {alignment = 4 : i64}
+    cir.store align(4) %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    cir.try_call @f() ^bb1, ^bb2 : () -> ()
+  ^bb1:
+    %1 = cir.load align(4) %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  ^bb2:
+    cir.return %arg0 : !s32i
+  }
+}

@@ -1,0 +1,102 @@
+// RUN: cir-opt %s --verify-roundtrip | FileCheck %s
+// RUN: cir-opt %s --emit-bytecode | cir-opt | FileCheck %s
+//
+// `cir.if`, `cir.scope` and `cir.ternary` may yield several values.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+
+module {
+  // CHECK-LABEL: cir.func @if_results(
+  // CHECK:         %[[R:.*]]:2 = cir.if %arg0 -> (!s32i, !u8i) {
+  // CHECK-NEXT:      cir.yield %arg1, %arg2 : !s32i, !u8i
+  // CHECK-NEXT:    } else {
+  // CHECK-NEXT:      cir.yield %arg3, %arg2 : !s32i, !u8i
+  // CHECK-NEXT:    }
+  // CHECK:         cir.return %[[R]]#0 : !s32i
+  cir.func @if_results(%c: !cir.bool, %a: !s32i, %b: !u8i, %d: !s32i) -> !s32i {
+    %r:2 = cir.if %c -> (!s32i, !u8i) {
+      cir.yield %a, %b : !s32i, !u8i
+    } else {
+      cir.yield %d, %b : !s32i, !u8i
+    }
+    cir.return %r#0 : !s32i
+  }
+
+  // One result prints without parentheses.
+  // CHECK-LABEL: cir.func @if_one_result(
+  // CHECK:         %[[R:.*]] = cir.if %arg0 -> !s32i {
+  cir.func @if_one_result(%c: !cir.bool, %a: !s32i) -> !s32i {
+    %r = cir.if %c -> !s32i {
+      cir.yield %a : !s32i
+    } else {
+      %z = cir.const #cir.int<0> : !s32i
+      cir.yield %z : !s32i
+    }
+    cir.return %r : !s32i
+  }
+
+  // A region may also end with a terminator other than cir.yield.
+  // CHECK-LABEL: cir.func @if_results_return(
+  // CHECK:         cir.if %arg0 -> !s32i {
+  // CHECK-NEXT:      cir.return %arg1 : !s32i
+  cir.func @if_results_return(%c: !cir.bool, %a: !s32i) -> !s32i {
+    %r = cir.if %c -> !s32i {
+      cir.return %a : !s32i
+    } else {
+      cir.yield %a : !s32i
+    }
+    cir.return %r : !s32i
+  }
+
+  // An if without results prints as before.
+  // CHECK-LABEL: cir.func @if_no_results(
+  // CHECK:         cir.if %arg0 {
+  cir.func @if_no_results(%c: !cir.bool) {
+    cir.if %c {
+    }
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @scope_results(
+  // CHECK:         %[[R:.*]]:2 = cir.scope {
+  // CHECK:           cir.yield %{{.*}}, %arg0 : !s32i, !s32i
+  // CHECK-NEXT:    } : !s32i, !s32i
+  cir.func @scope_results(%a: !s32i, %b: !s32i) -> !s32i {
+    %r:2 = cir.scope {
+      %x = cir.binop(add, %a, %b) : !s32i
+      cir.yield %x, %a : !s32i, !s32i
+    } : !s32i, !s32i
+    %s = cir.binop(sub, %r#0, %r#1) : !s32i
+    cir.return %s : !s32i
+  }
+
+  // The cleanup region of a scope with results passes no values: the
+  // scope's results are the values its body yields.
+  // CHECK-LABEL: cir.func @scope_results_cleanup(
+  // CHECK:         %[[R:.*]] = cir.scope {
+  // CHECK-NEXT:      cir.yield %arg0 : !s32i
+  // CHECK-NEXT:    } cleanup {
+  // CHECK-NEXT:    } : !s32i
+  cir.func @scope_results_cleanup(%a: !s32i) -> !s32i {
+    %r = cir.scope {
+      cir.yield %a : !s32i
+    } cleanup {
+      cir.yield
+    } : !s32i
+    cir.return %r : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @ternary_results(
+  // CHECK:         %[[R:.*]]:2 = cir.ternary(%arg0, true {
+  // CHECK:         }) : (!cir.bool) -> (!s32i, !s32i)
+  cir.func @ternary_results(%c: !cir.bool, %a: !s32i, %b: !s32i) -> !s32i {
+    %r:2 = cir.ternary(%c, true {
+      cir.yield %a, %b : !s32i, !s32i
+    }, false {
+      cir.yield %b, %b : !s32i, !s32i
+    }) : (!cir.bool) -> (!s32i, !s32i)
+    %s = cir.binop(sub, %r#0, %r#1) : !s32i
+    cir.return %s : !s32i
+  }
+}

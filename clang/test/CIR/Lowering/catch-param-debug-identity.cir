@@ -1,0 +1,67 @@
+// RUN: cir-opt %s --cir-to-llvm='from-stage=cir-flat' -o %t.g.mlir
+// RUN: FileCheck %s --input-file=%t.g.mlir
+// RUN: sed -e '/llvm.intr.dbg/d' -e '/^#di/d' %t.g.mlir | cir-opt -o %t.g.stripped
+// RUN: sed -e '/cir.debug/d' %s | cir-opt --cir-to-llvm='from-stage=cir-flat' -o %t.n.mlir
+// RUN: diff %t.g.stripped %t.n.mlir
+//
+// The lowering of `cir.catch_param` makes the same code with and without
+// debug ops (-g): they do not hide the terminate call after a catch, and do
+// not hide the landing pad at the start of a block.
+
+!s32i = !cir.int<s, 32>
+!void = !cir.void
+#di_basic_type = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "int", sizeInBits = 32, encoding = DW_ATE_signed>
+#di_file = #llvm.di_file<"t.cpp" in "">
+#di_compile_unit = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_C_plus_plus_14, file = #di_file, producer = "clang", isOptimized = true, emissionKind = Full>
+#di_subprogram = #llvm.di_subprogram<id = distinct[1]<>, compileUnit = #di_compile_unit, scope = #di_file, name = "f", file = #di_file, line = 1, subprogramFlags = Definition>
+#di_local_variable = #llvm.di_local_variable<scope = #di_subprogram, name = "x", file = #di_file, line = 1, type = #di_basic_type>
+module {
+  cir.func private @__gxx_personality_v0(...) -> i32
+  cir.func private @may_throw()
+  cir.func private @_ZSt9terminatev()
+
+  // `catch (...) { note(x); std::terminate(); }` with `note` inlined: a
+  // debug value of its parameter sits between the catch and the terminate
+  // call, and one between the call and the unreachable. The three still
+  // fold into one call of __clang_call_terminate, and the debug values go
+  // with the terminate call.
+  // CHECK-LABEL: llvm.func @terminate_handler(
+  // CHECK:         llvm.landingpad
+  // CHECK-NEXT:    llvm.extractvalue
+  // CHECK-NEXT:    llvm.call @__clang_call_terminate(
+  // CHECK-NEXT:    llvm.unreachable
+  cir.func @terminate_handler(%arg0: !s32i) personality(@__gxx_personality_v0) {
+    cir.try_call @may_throw() ^bb1, ^bb2 : () -> ()
+  ^bb1:
+    cir.return
+  ^bb2:
+    %e, %t = cir.eh.inflight_exception catch_all
+    %0 = cir.catch_param begin %e : !cir.ptr<!void>
+    cir.debug.value %arg0 {varInfo = #di_local_variable} : !s32i
+    cir.call @_ZSt9terminatev() nothrow : () -> ()
+    cir.debug.value %arg0 {varInfo = #di_local_variable} : !s32i
+    cir.unreachable
+  }
+
+  // A debug value at the start of the landing pad's block does not hide the
+  // pad: the end of the catch, inside the handler the pad enters, still
+  // becomes an invoke that unwinds to it.
+  // CHECK-LABEL: llvm.func @end_catch_enclosing(
+  // CHECK:         llvm.invoke @may_throw() to ^bb1 unwind ^[[PAD:bb[0-9]+]]
+  // CHECK:       ^[[PAD]]:
+  // CHECK-NEXT:    llvm.landingpad
+  // CHECK:         llvm.invoke @__cxa_end_catch() to ^{{bb[0-9]+}} unwind ^[[PAD]]
+  cir.func @end_catch_enclosing(%arg0: !s32i) personality(@__gxx_personality_v0) {
+    cir.try_call @may_throw() ^bb1, ^bb2 : () -> ()
+  ^bb1:
+    cir.return
+  ^bb2:
+    cir.debug.value %arg0 {varInfo = #di_local_variable} : !s32i
+    %e, %t = cir.eh.inflight_exception catch_all
+    %0 = cir.catch_param begin %e : !cir.ptr<!void>
+    cir.br ^bb3
+  ^bb3:
+    cir.catch_param end {cir.end_catch_enclosing_eh}
+    cir.br ^bb1
+  }
+}

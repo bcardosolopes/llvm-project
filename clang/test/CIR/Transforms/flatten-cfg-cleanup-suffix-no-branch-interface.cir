@@ -1,0 +1,75 @@
+// RUN: cir-opt --allow-unregistered-dialect --cir-flatten-cfg %s -o - | FileCheck %s
+
+// cir-flatten-cfg shares the common end of cleanup landing pads only when
+// every edge that leaves a shared unit can carry the exception pair, which
+// takes a BranchOpInterface. No registered op has block successors without
+// one, but an unregistered op can. Here the cleanup of each pad leaves a
+// block through "test.br", which has no BranchOpInterface, so each pad keeps
+// its own cleanup code. Before, the two pads shared it, and the edge of
+// "test.br" to the next shared block passed no exception pair.
+
+// CHECK-LABEL: cir.func @no_branch_interface(
+// CHECK:         %[[E0:[a-z_0-9]+]], %[[T0:[a-z_0-9]+]] = cir.eh.inflight_exception cleanup
+// CHECK-NEXT:    cir.call @_ZN1SD1Ev(%arg2)
+// CHECK-NEXT:    "test.br"(%arg3)[^{{bb[0-9]+}}, ^[[TAIL0:bb[0-9]+]]] : (!cir.ptr<!void>) -> ()
+// CHECK:       ^[[TAIL0]]:
+// CHECK-NEXT:    cir.call @_ZN1SD1Ev(%arg0)
+// CHECK-NEXT:    cir.resume.flat %[[E0]], %[[T0]]
+// CHECK:         %[[E1:[a-z_0-9]+]], %[[T1:[a-z_0-9]+]] = cir.eh.inflight_exception cleanup
+// CHECK-NEXT:    "test.br"(%arg3)[^{{bb[0-9]+}}, ^[[TAIL1:bb[0-9]+]]] : (!cir.ptr<!void>) -> ()
+// CHECK:       ^[[TAIL1]]:
+// CHECK-NEXT:    cir.call @_ZN1SD1Ev(%arg0)
+// CHECK-NEXT:    cir.resume.flat %[[E1]], %[[T1]]
+
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!void = !cir.void
+!rec_S = !cir.record<struct "S" {!s32i}>
+module {
+  cir.func private @__gxx_personality_v0(...) -> !s32i
+  cir.func private @may_throw()
+  cir.func private @_ZN1SD1Ev(!cir.ptr<!rec_S>)
+
+  cir.func @no_branch_interface(%a: !cir.ptr<!rec_S>, %b: !cir.ptr<!rec_S>, %c: !cir.ptr<!rec_S>, %addr: !cir.ptr<!void>) personality(@__gxx_personality_v0) {
+    cir.try synthetic cleanup {
+      cir.call exception @may_throw() : () -> () cleanup {
+        cir.call @_ZN1SD1Ev(%c) nothrow : (!cir.ptr<!rec_S>) -> ()
+        cir.scope {
+          cir.br ^bb1
+        ^bb1:
+          "test.br"(%addr)[^bb2, ^bb3] : (!cir.ptr<!void>) -> ()
+        ^bb2:
+          cir.call @_ZN1SD1Ev(%b) nothrow : (!cir.ptr<!rec_S>) -> ()
+          cir.br ^bb3
+        ^bb3:
+          cir.yield
+        }
+        cir.call @_ZN1SD1Ev(%a) nothrow : (!cir.ptr<!rec_S>) -> ()
+        cir.yield
+      }
+      cir.yield
+    } unwind {
+      cir.resume
+    }
+    cir.try synthetic cleanup {
+      cir.call exception @may_throw() : () -> () cleanup {
+        cir.scope {
+          cir.br ^bb1
+        ^bb1:
+          "test.br"(%addr)[^bb2, ^bb3] : (!cir.ptr<!void>) -> ()
+        ^bb2:
+          cir.call @_ZN1SD1Ev(%b) nothrow : (!cir.ptr<!rec_S>) -> ()
+          cir.br ^bb3
+        ^bb3:
+          cir.yield
+        }
+        cir.call @_ZN1SD1Ev(%a) nothrow : (!cir.ptr<!rec_S>) -> ()
+        cir.yield
+      }
+      cir.yield
+    } unwind {
+      cir.resume
+    }
+    cir.return
+  }
+}

@@ -230,6 +230,14 @@ public:
   /// be printed.
   virtual LogicalResult printAlias(Type type);
 
+  /// Returns true if `type` has an alias whose definition this printer prints
+  /// on its own, apart from the current use: the definition is printed, or is
+  /// printed later, and is not the one being printed now. A dialect whose
+  /// parser resolves a type before its definition is read, such as an
+  /// identified mutable type, can then print a short reference to the type
+  /// where printAlias fails because the definition comes later.
+  virtual bool hasTypeAliasDefinition(Type type);
+
   /// Print the given string as a keyword, or a quoted and escaped string if it
   /// has any special or non-printable characters in it.
   virtual void printKeywordOrString(StringRef keyword);

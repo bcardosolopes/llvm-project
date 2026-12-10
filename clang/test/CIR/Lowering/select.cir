@@ -24,6 +24,8 @@ module {
   // LLVM-NEXT:   ret i1 %[[#RES]]
   // LLVM-NEXT: }
 
+  // `%arg1` has no `noundef`, so it can be poison. An `and` would then be
+  // poison when `%arg0` is false; the select is false. The select stays.
   cir.func @logical_and(%arg0 : !cir.bool, %arg1 : !cir.bool) -> !cir.bool {
     %0 = cir.const #cir.bool<false> : !cir.bool
     %1 = cir.select if %arg0 then %arg1 else %0 : (!cir.bool, !cir.bool, !cir.bool) -> !cir.bool
@@ -31,10 +33,11 @@ module {
   }
 
   //      LLVM: define i1 @logical_and(i1 %[[#ARG0:]], i1 %[[#ARG1:]])
-  // LLVM-NEXT:   %[[#RES:]] = and i1 %[[#ARG0]], %[[#ARG1]]
+  // LLVM-NEXT:   %[[#RES:]] = select i1 %[[#ARG0]], i1 %[[#ARG1]], i1 false
   // LLVM-NEXT:   ret i1 %[[#RES]]
   // LLVM-NEXT: }
 
+  // `%arg1` can be poison, so the select stays here too.
   cir.func @logical_or(%arg0 : !cir.bool, %arg1 : !cir.bool) -> !cir.bool {
     %0 = cir.const #cir.bool<true> : !cir.bool
     %1 = cir.select if %arg0 then %0 else %arg1 : (!cir.bool, !cir.bool, !cir.bool) -> !cir.bool
@@ -42,7 +45,7 @@ module {
   }
 
   //      LLVM: define i1 @logical_or(i1 %[[#ARG0:]], i1 %[[#ARG1:]])
-  // LLVM-NEXT:   %[[#RES:]] = or i1 %[[#ARG0]], %[[#ARG1]]
+  // LLVM-NEXT:   %[[#RES:]] = select i1 %[[#ARG0]], i1 true, i1 %[[#ARG1]]
   // LLVM-NEXT:   ret i1 %[[#RES]]
   // LLVM-NEXT: }
 }

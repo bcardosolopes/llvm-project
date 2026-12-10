@@ -1,0 +1,82 @@
+// RUN: cir-opt %s -cir-hierarchy-devirt="remarks=true" -o %t.cir 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=REMARK
+// RUN: FileCheck %s --check-prefix=CIR --input-file=%t.cir
+
+// Verifies a mutating call as the very first op of a vtable-guard ternary's
+// `true` block prevents devirtualizing the guarded `bitcast`
+// (`noWriteBeforeInBlock` must inspect `trueBlock.front()` inclusive).
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!rec_Base = !cir.record<struct "Base" {!cir.vptr}>
+!rec_FinalImpl = !cir.record<struct "FinalImpl" {!rec_Base}>
+!rec_vtable = !cir.record<struct {!cir.array<!cir.ptr<!u8i> x 5>}>
+
+module attributes {cir.class_hierarchy} {
+  cir.global "private" constant external @_ZTV4Base : !rec_vtable {alignment = 8 : i64, unnamed_addr}
+  cir.global "private" constant external @_ZTV9FinalImpl : !rec_vtable {alignment = 8 : i64, unnamed_addr}
+  cir.global "private" constant external @_ZTI4Base : !cir.ptr<!u8i>
+  cir.global "private" constant external @_ZTI9FinalImpl : !cir.ptr<!u8i>
+  cir.func private @_ZNK4Base7computeEi(!cir.ptr<!rec_Base>, !s32i) -> !s32i
+  cir.func private @_ZN4BaseD1Ev(!cir.ptr<!rec_Base>)
+  cir.func private @_ZN4BaseD0Ev(!cir.ptr<!rec_Base>)
+  cir.func private @_ZNK9FinalImpl7computeEi(!cir.ptr<!rec_FinalImpl>, !s32i) -> !s32i
+  cir.func private @_ZN9FinalImplD1Ev(!cir.ptr<!rec_FinalImpl>)
+  cir.func private @_ZN9FinalImplD0Ev(!cir.ptr<!rec_FinalImpl>)
+  cir.func private @placement_swap(!cir.ptr<!rec_Base>)
+
+  cir.class_info linkonce_odr @"class:_ZTS4Base" {
+    address_points = [#cir.vtable_address_point<bases = [@"class:_ZTS4Base"], offset = 0, vtable_index = 0, address_point_index = 2, offset_to_top = 0, slots = [
+      #cir.vtable_slot<kind = method, fn = @_ZNK4Base7computeEi, fn_type = !cir.func<(!cir.ptr<!rec_Base>, !s32i) -> !s32i>>,
+      #cir.vtable_slot<kind = complete_dtor, fn = @_ZN4BaseD1Ev, fn_type = !cir.func<(!cir.ptr<!rec_Base>)>>,
+      #cir.vtable_slot<kind = deleting_dtor, fn = @_ZN4BaseD0Ev, fn_type = !cir.func<(!cir.ptr<!rec_Base>)>>
+    ]>],
+    bases = [],
+    key_function = @_ZNK4Base7computeEi,
+    record = !rec_Base,
+    type_id = "_ZTS4Base",
+    typeinfo = @_ZTI4Base,
+    vtable = @_ZTV4Base
+  }
+
+  cir.class_info linkonce_odr @"class:_ZTS9FinalImpl" {
+    address_points = [#cir.vtable_address_point<bases = [@"class:_ZTS9FinalImpl", @"class:_ZTS4Base"], offset = 0, vtable_index = 0, address_point_index = 2, offset_to_top = 0, slots = [
+      #cir.vtable_slot<kind = method, fn = @_ZNK9FinalImpl7computeEi, fn_type = !cir.func<(!cir.ptr<!rec_FinalImpl>, !s32i) -> !s32i>>,
+      #cir.vtable_slot<kind = complete_dtor, fn = @_ZN9FinalImplD1Ev, fn_type = !cir.func<(!cir.ptr<!rec_FinalImpl>)>, may_be_absent = true>,
+      #cir.vtable_slot<kind = deleting_dtor, fn = @_ZN9FinalImplD0Ev, fn_type = !cir.func<(!cir.ptr<!rec_FinalImpl>)>, may_be_absent = true>
+    ]>],
+    bases = [#cir.class_base<base = @"class:_ZTS4Base", offset = 0>],
+    final,
+    key_function = @_ZNK9FinalImpl7computeEi,
+    record = !rec_FinalImpl,
+    type_id = "_ZTS9FinalImpl",
+    typeinfo = @_ZTI9FinalImpl,
+    vtable = @_ZTV9FinalImpl
+  }
+
+  // REMARK: remark: hierarchy devirtualization: kept_external
+  // CIR-LABEL: cir.func dso_local @neg_mut_first_op
+  // CIR: cir.vtable.load_virtual_fn
+  // CIR-NOT: cir.get_global @_ZNK9FinalImpl7computeEi
+  // CIR: cir.return
+  cir.func dso_local @neg_mut_first_op(%p: !cir.ptr<!rec_Base>, %x: !s32i) -> !s32i {
+    %ap = cir.vtable.address_point(@_ZTV9FinalImpl, address_point = <index = 0, offset = 2>) : !cir.vptr
+    %vp = cir.vtable.get_vptr %p : !cir.ptr<!rec_Base> -> !cir.ptr<!cir.vptr>
+    %vt = cir.load align(8) %vp : !cir.ptr<!cir.vptr>, !cir.vptr
+    %eq = cir.cmp(eq, %vt, %ap) : !cir.vptr, !cir.bool
+    %d = cir.ternary(%eq, true {
+      cir.call @placement_swap(%p) : (!cir.ptr<!rec_Base>) -> ()
+      %bc = cir.cast bitcast %p : !cir.ptr<!rec_Base> -> !cir.ptr<!rec_FinalImpl>
+      cir.yield %bc : !cir.ptr<!rec_FinalImpl>
+    }, false {
+      %null = cir.const #cir.ptr<null> : !cir.ptr<!rec_FinalImpl>
+      cir.yield %null : !cir.ptr<!rec_FinalImpl>
+    }) : (!cir.bool) -> !cir.ptr<!rec_FinalImpl>
+    %b = cir.base_class_addr %d : !cir.ptr<!rec_FinalImpl> nonnull [0] -> !cir.ptr<!rec_Base>
+    %vp2 = cir.vtable.get_vptr %b : !cir.ptr<!rec_Base> -> !cir.ptr<!cir.vptr>
+    %vt2 = cir.load align(8) %vp2 : !cir.ptr<!cir.vptr>, !cir.vptr
+    %fn = cir.vtable.load_virtual_fn %vt2, @"class:_ZTS4Base"[0] {alignment = 8 : i64} : !cir.vptr -> !cir.ptr<!cir.func<(!cir.ptr<!rec_Base>, !s32i) -> !s32i>>
+    %r = cir.call %fn(%b, %x) : (!cir.ptr<!cir.func<(!cir.ptr<!rec_Base>, !s32i) -> !s32i>>, !cir.ptr<!rec_Base>, !s32i) -> !s32i
+    cir.return %r : !s32i
+  }
+}

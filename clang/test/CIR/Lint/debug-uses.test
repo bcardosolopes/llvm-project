@@ -1,0 +1,13 @@
+# With -g, cir.debug.value and cir.debug.declare are users of the values they
+# describe, so a transform that decides from use_empty(), hasOneUse(),
+# getUsers() or a use count can make different code under -g. A new use query
+# in the ClangIR transforms must skip debug users, or say on its line why no
+# debug op can use the value there (`// debug-uses: <why>`). The baseline holds
+# the queries each file had when this check was added; lower it as they go
+# (check_debug_uses.py <dir> <baseline> --write).
+
+# RUN: %python %S/Inputs/check_debug_uses.py \
+# RUN:   %src_dir/lib/CIR/Dialect/Transforms %S/Inputs/debug-uses-baseline.txt \
+# RUN:   | FileCheck %s
+# CHECK-NOT: ABOVE BASELINE
+# CHECK: files, 0 files above their baseline

@@ -1,0 +1,119 @@
+// Audit hypothesis F: effectivelyDominates() promotes a move through *any*
+// enclosing cir.scope, including the scope's `cleanup` region -- which runs
+// only on the exception-unwind path. Once promoted to the cir.scope op itself,
+// MLIR's properlyDominates(..., enclosingOpOk=true) happily reports that the
+// move dominates a destructor placed after the scope, so an unwind-only move
+// authorises eliding a *normal-path* destructor. On the non-throwing path the
+// source was never moved from, so its object is simply never destroyed.
+//
+// isInCleanupRegion() already exists for exactly this reason, but it is only
+// consulted on the interprocedural path (eliminateDtorsViaIPA), never by
+// effectivelyDominates().
+//
+// This is written at the IR level on purpose: cir.scope's cleanup region is
+// only ever populated by coroutine and OpenMP codegen today, so no ordinary
+// C++ source reaches it -- but effectivelyDominates() is shared by every
+// caller, so the hole is real and must be closed at the helper.
+//
+// Note this test only became possible after dropping the unused `astCtx`
+// assertion in the pass's runOnOperation(), which used to abort cir-opt on
+// every input.
+//
+// Gated in phase 2: effectivelyDominates() now refuses to promote out of a
+// cleanup region and reports it through DmdtCleanupPromotion, so the move
+// below no longer dominates anything. @body_move is the positive control and
+// must keep firing.
+
+// RUN: cir-opt %s --cir-dead-moved-from-dtor \
+// RUN:   -o - 2>/dev/null | FileCheck %s
+
+!s32i = !cir.int<s, 32>
+!rec_W = !cir.record<struct "W" {!s32i}>
+
+module {
+  // The special members are dso_local, as clang emits them for AArch64 PIC:
+  // the points-to analysis reads only a body that a call is sure to run.
+  cir.func dso_local @_ZN1WC1Ev(%this: !cir.ptr<!rec_W>)
+    special_member<#cir.cxx_ctor<!rec_W, default, complete>> {
+    cir.return
+  }
+  // The move constructor and the destructor carry real bodies because the pass
+  // will not erase a destructor it cannot prove is a no-op on the moved-from
+  // state; a bare declaration is MoveCtorNotVisible and
+  // nothing fires. The move clears W's only member, and the destructor's only
+  // side effect is guarded by a test of that member -- so after a move the
+  // destructor provably does nothing, which is what the checks below rely on.
+  cir.func private @_Z7releasei(!s32i)
+
+  cir.func dso_local @_ZN1WC1EOS_(%this: !cir.ptr<!rec_W>, %o: !cir.ptr<!rec_W>)
+    special_member<#cir.cxx_ctor<!rec_W, move, complete>> {
+    %0 = cir.alloca !cir.ptr<!rec_W>, !cir.ptr<!cir.ptr<!rec_W>>,
+      ["this", init] {alignment = 8 : i64}
+    %1 = cir.alloca !cir.ptr<!rec_W>, !cir.ptr<!cir.ptr<!rec_W>>,
+      ["o", init] {alignment = 8 : i64}
+    cir.store %this, %0 : !cir.ptr<!rec_W>, !cir.ptr<!cir.ptr<!rec_W>>
+    cir.store %o, %1 : !cir.ptr<!rec_W>, !cir.ptr<!cir.ptr<!rec_W>>
+    %2 = cir.load %0 : !cir.ptr<!cir.ptr<!rec_W>>, !cir.ptr<!rec_W>
+    %3 = cir.get_member %2[0] {name = "n"} : !cir.ptr<!rec_W> -> !cir.ptr<!s32i>
+    %4 = cir.load %1 : !cir.ptr<!cir.ptr<!rec_W>>, !cir.ptr<!rec_W>
+    %5 = cir.get_member %4[0] {name = "n"} : !cir.ptr<!rec_W> -> !cir.ptr<!s32i>
+    %6 = cir.load %5 : !cir.ptr<!s32i>, !s32i
+    cir.store %6, %3 : !s32i, !cir.ptr<!s32i>
+    // Clearing the source is the whole point: this store is what makes the
+    // destructor below provably dead afterwards.
+    %7 = cir.const #cir.int<0> : !s32i
+    cir.store %7, %5 : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+
+  cir.func dso_local @_ZN1WD1Ev(%this: !cir.ptr<!rec_W>)
+    special_member<#cir.cxx_dtor<!rec_W, complete>> {
+    %0 = cir.alloca !cir.ptr<!rec_W>, !cir.ptr<!cir.ptr<!rec_W>>,
+      ["this", init] {alignment = 8 : i64}
+    cir.store %this, %0 : !cir.ptr<!rec_W>, !cir.ptr<!cir.ptr<!rec_W>>
+    %1 = cir.load %0 : !cir.ptr<!cir.ptr<!rec_W>>, !cir.ptr<!rec_W>
+    %2 = cir.get_member %1[0] {name = "n"} : !cir.ptr<!rec_W> -> !cir.ptr<!s32i>
+    %3 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    %4 = cir.cast int_to_bool %3 : !s32i -> !cir.bool
+    cir.if %4 {
+      cir.call @_Z7releasei(%3) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+  cir.func private @_Z3useR1W(!cir.ptr<!rec_W>)
+
+  // The move of %0 lives in the scope's cleanup region, so it executes only if
+  // @_Z3useR1W throws. The destructor after the scope runs on the normal path,
+  // where %0 is still a fully constructed object: it must be preserved.
+  cir.func @cleanup_only_move() {
+    // CHECK-LABEL: cir.func @cleanup_only_move()
+    %0 = cir.alloca !rec_W, !cir.ptr<!rec_W>, ["a"] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_W, !cir.ptr<!rec_W>, ["b"] {alignment = 4 : i64}
+    cir.call @_ZN1WC1Ev(%0) : (!cir.ptr<!rec_W>) -> ()
+    cir.scope {
+      cir.call @_Z3useR1W(%1) : (!cir.ptr<!rec_W>) -> ()
+    } cleanup {
+      cir.call @_ZN1WC1EOS_(%1, %0) : (!cir.ptr<!rec_W>, !cir.ptr<!rec_W>) -> ()
+    }
+    // CHECK: cir.call @_ZN1WD1Ev(%[[#]])
+    cir.call @_ZN1WD1Ev(%0) : (!cir.ptr<!rec_W>) -> ()
+    cir.return
+  }
+
+  // Positive control: the move is in the scope *body*, which always executes
+  // when the scope is entered, so promoting it to the cir.scope is sound and
+  // the destructor after the scope is genuinely dead.
+  cir.func @body_move() {
+    // CHECK-LABEL: cir.func @body_move()
+    %0 = cir.alloca !rec_W, !cir.ptr<!rec_W>, ["a"] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_W, !cir.ptr<!rec_W>, ["b"] {alignment = 4 : i64}
+    cir.call @_ZN1WC1Ev(%0) : (!cir.ptr<!rec_W>) -> ()
+    cir.scope {
+      cir.call @_ZN1WC1EOS_(%1, %0) : (!cir.ptr<!rec_W>, !cir.ptr<!rec_W>) -> ()
+    }
+    // CHECK-NOT: cir.call @_ZN1WD1Ev
+    cir.call @_ZN1WD1Ev(%0) : (!cir.ptr<!rec_W>) -> ()
+    cir.return
+  }
+}

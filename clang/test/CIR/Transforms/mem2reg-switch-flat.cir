@@ -1,0 +1,38 @@
+// mem2reg promotes a local whose merge point has a `cir.switch.flat`
+// predecessor: the switch forwards the reaching value as a successor operand.
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(mem2reg))' | FileCheck %s
+
+!s32i = !cir.int<s, 32>
+module {
+  // CHECK-LABEL: cir.func @f
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.switch.flat %arg0 : !s32i, ^[[MERGE:.*]](%arg1 : !s32i) [
+  // CHECK-NEXT:      1: ^[[ONE:.*]],
+  // CHECK-NEXT:      2: ^[[TWO:.*]]
+  // CHECK-NEXT:    ]
+  // CHECK:       ^[[ONE]]:
+  // CHECK:         cir.br ^[[MERGE]](%{{.*}} : !s32i)
+  // CHECK:       ^[[TWO]]:
+  // CHECK:         cir.br ^[[MERGE]](%{{.*}} : !s32i)
+  // CHECK:       ^[[MERGE]](%[[X:.*]]: !s32i):
+  // CHECK-NEXT:    cir.return %[[X]] : !s32i
+  cir.func @f(%c: !s32i, %a: !s32i) -> !s32i {
+    %x = cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init] {alignment = 4 : i64}
+    cir.store %a, %x : !s32i, !cir.ptr<!s32i>
+    cir.switch.flat %c : !s32i, ^bb3 [
+      1: ^bb1,
+      2: ^bb2
+    ]
+  ^bb1:
+    %three = cir.const #cir.int<3> : !s32i
+    cir.store %three, %x : !s32i, !cir.ptr<!s32i>
+    cir.br ^bb3
+  ^bb2:
+    %five = cir.const #cir.int<5> : !s32i
+    cir.store %five, %x : !s32i, !cir.ptr<!s32i>
+    cir.br ^bb3
+  ^bb3:
+    %r = cir.load %x : !cir.ptr<!s32i>, !s32i
+    cir.return %r : !s32i
+  }
+}

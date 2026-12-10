@@ -1,0 +1,72 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir-structured-ipsccp{erase-dead-tails=true evaluate-casts=true})' -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: sed -e '/cir.debug/d' -e '/#cir.poison/d' -e '/cir.const #cir.int<7>/d' %t.g.cir > %t.g.stripped
+// RUN: sed -e '/cir.debug/d' %s \
+// RUN:   | cir-opt -pass-pipeline='builtin.module(cir-structured-ipsccp{erase-dead-tails=true evaluate-casts=true})' \
+// RUN:   | sed -e '/cir.const #cir.int<7>/d' > %t.n.cir
+// RUN: diff %t.g.stripped %t.n.cir
+//
+// cir-structured-ipsccp makes the same code with and without debug ops
+// (-g). A debug value in a loop's condition does not keep a loop whose
+// condition is false; a value only debug values use is dead; an argument
+// only debug values use takes no constant. An erased constant's debug
+// values keep an equal constant at the start of the function, and other
+// erased values' debug values take poison there.
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func private @use(!s32i)
+
+  // CHECK-LABEL: cir.func @dead_loop(
+  // CHECK-NOT:     cir.while
+  // CHECK:         cir.return
+  cir.func @dead_loop(%arg0: !s32i) {
+    %z = cir.const #cir.int<0> : !s32i
+    cir.while {
+      %b = cir.cast int_to_bool %z : !s32i -> !cir.bool
+      cir.debug.value %arg0 {varInfo = "x"} : !s32i
+      cir.condition(%b)
+    } do {
+      cir.call @use(%arg0) : (!s32i) -> ()
+      cir.continue
+    }
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @dead_arith(
+  // CHECK-NEXT:    %[[P:.*]] = cir.const #cir.poison : !s32i
+  // CHECK-NOT:     cir.binop
+  // CHECK:         cir.debug.value %[[P]] {varInfo = "y"} : !s32i
+  cir.func @dead_arith(%arg0: !s32i) {
+    cir.call @use(%arg0) : (!s32i) -> ()
+    %0 = cir.binop(add, %arg0, %arg0) nsw : !s32i
+    cir.debug.value %0 {varInfo = "y"} : !s32i
+    cir.return
+  }
+
+  // A constant only a debug value uses stays exact, at the start.
+  // CHECK-LABEL: cir.func @dead_constant(
+  // CHECK-NEXT:    %[[C:.*]] = cir.const #cir.int<7> : !s32i
+  // CHECK-NEXT:    cir.call @use(%arg0)
+  // CHECK-NEXT:    cir.debug.value %[[C]] {varInfo = "c"} : !s32i
+  cir.func @dead_constant(%arg0: !s32i) {
+    cir.call @use(%arg0) : (!s32i) -> ()
+    %0 = cir.const #cir.int<7> : !s32i
+    cir.debug.value %0 {varInfo = "c"} : !s32i
+    cir.return
+  }
+
+  // Every call passes 5, but only a debug value uses the argument.
+  // CHECK-LABEL: cir.func internal private @callee(
+  // CHECK-NEXT:    cir.debug.value %arg0 {varInfo = "a"} : !s32i
+  // CHECK-NEXT:    cir.return
+  cir.func internal private @callee(%arg0: !s32i) {
+    cir.debug.value %arg0 {varInfo = "a"} : !s32i
+    cir.return
+  }
+  cir.func @caller() {
+    %0 = cir.const #cir.int<5> : !s32i
+    cir.call @callee(%0) : (!s32i) -> ()
+    cir.return
+  }
+}

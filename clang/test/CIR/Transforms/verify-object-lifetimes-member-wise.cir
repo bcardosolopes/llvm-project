@@ -1,0 +1,73 @@
+// RUN: cir-opt %s -cir-verify-object-lifetimes -cir-object-lifetime-check-debug -o /dev/null 2>&1 | FileCheck %s
+
+// Two shapes of an object whose members are written before the object as a
+// whole is built. A store of -ftrivial-auto-var-init=pattern into each
+// member, after its memset, fills the storage and builds nothing. An
+// aggregate built member by member is a cir.obj.init of kind aggregate, whose
+// body builds the members; with calls only, the member-by-member code gives
+// up on the object.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!u64i = !cir.int<u, 64>
+!void = !cir.void
+!rec_S = !cir.record<struct "S" padded {!u8i}>
+!rec_B = !cir.record<struct "B" {!cir.ptr<!s32i>, !cir.ptr<!s32i>}>
+!rec_E = !cir.record<struct "E" {!s32i, !rec_S}>
+module {
+  cir.func private @_ZN1SC1Ev(!cir.ptr<!rec_S>) special_member<#cir.cxx_ctor<!rec_S, default, complete>>
+  cir.func private @_ZN1BC1Ev(!cir.ptr<!rec_B>) special_member<#cir.cxx_ctor<!rec_B, default, complete>>
+  cir.func private @_ZN1BD1Ev(!cir.ptr<!rec_B>) special_member<#cir.cxx_dtor<!rec_B, complete>>
+  cir.func private @_ZN1ED1Ev(!cir.ptr<!rec_E>) special_member<#cir.cxx_dtor<!rec_E, complete>>
+  cir.func private @_Z3useP1E(!cir.ptr<!rec_E>)
+
+  // CHECK-DAG: object-lifetime[pass] member_fill 'b': proved
+  cir.func @member_fill() {
+    %0 = cir.alloca !rec_B, !cir.ptr<!rec_B>, ["b", init] {alignment = 8 : i64}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_B> -> !cir.ptr<!void>
+    %2 = cir.const #cir.int<16> : !u64i
+    %3 = cir.const #cir.int<0> : !s32i
+    cir.libc.memset %2 bytes from %1 set to %3 {cir.auto_init} : !cir.ptr<!void>, !s32i, !u64i
+    %4 = cir.get_member %0[0] {name = "first"} : !cir.ptr<!rec_B> -> !cir.ptr<!cir.ptr<!s32i>>
+    %5 = cir.const #cir.ptr<-6148914691236517206 : i64> : !cir.ptr<!s32i>
+    cir.store %5, %4 {cir.auto_init} : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>
+    %6 = cir.get_member %0[1] {name = "last"} : !cir.ptr<!rec_B> -> !cir.ptr<!cir.ptr<!s32i>>
+    cir.store %5, %6 {cir.auto_init} : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>
+    cir.call @_ZN1BC1Ev(%0) : (!cir.ptr<!rec_B>) -> ()
+    cir.call @_ZN1BD1Ev(%0) nothrow : (!cir.ptr<!rec_B>) -> ()
+    cir.return
+  }
+
+  // CHECK-DAG: object-lifetime[pass] aggregate_op 'e': proved
+  cir.func @aggregate_op() {
+    %0 = cir.alloca !rec_E, !cir.ptr<!rec_E>, ["e", init] {alignment = 4 : i64}
+    cir.obj.init %0 : !cir.ptr<!rec_E> class(custom) kind(aggregate) {
+      %1 = cir.get_member %0[0] {name = "n"} : !cir.ptr<!rec_E> -> !cir.ptr<!s32i>
+      %2 = cir.const #cir.int<1> : !s32i
+      cir.store %2, %1 : !s32i, !cir.ptr<!s32i>
+      %3 = cir.get_member %0[1] {name = "s"} : !cir.ptr<!rec_E> -> !cir.ptr<!rec_S>
+      cir.obj.init %3 : !cir.ptr<!rec_S> class(custom) kind(default) ctor(@_ZN1SC1Ev) {
+        cir.call @_ZN1SC1Ev(%3) : (!cir.ptr<!rec_S>) -> ()
+        cir.yield
+      }
+      cir.yield
+    }
+    cir.call @_Z3useP1E(%0) : (!cir.ptr<!rec_E>) -> ()
+    cir.call @_ZN1ED1Ev(%0) nothrow : (!cir.ptr<!rec_E>) -> ()
+    cir.return
+  }
+
+  // The same object built with calls only.
+  // CHECK-DAG: object-lifetime[pass] aggregate_calls 'e': unproved: member-wise initialization
+  cir.func @aggregate_calls() {
+    %0 = cir.alloca !rec_E, !cir.ptr<!rec_E>, ["e", init] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "n"} : !cir.ptr<!rec_E> -> !cir.ptr<!s32i>
+    %2 = cir.const #cir.int<1> : !s32i
+    cir.store %2, %1 : !s32i, !cir.ptr<!s32i>
+    %3 = cir.get_member %0[1] {name = "s"} : !cir.ptr<!rec_E> -> !cir.ptr<!rec_S>
+    cir.call @_ZN1SC1Ev(%3) : (!cir.ptr<!rec_S>) -> ()
+    cir.call @_Z3useP1E(%0) : (!cir.ptr<!rec_E>) -> ()
+    cir.call @_ZN1ED1Ev(%0) nothrow : (!cir.ptr<!rec_E>) -> ()
+    cir.return
+  }
+}

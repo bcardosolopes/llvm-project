@@ -1,0 +1,328 @@
+// RUN: cir-opt %s --cir-dead-arg-elim -o - | FileCheck %s
+//
+// Verifies `--cir-dead-arg-elim`:
+// 1. Removes dead parameters from internal non-address-taken functions and
+//    rewrites all direct call sites (preserving arg_attrs on kept params).
+// 2. Converts unread return values of internal functions to `!cir.void` and
+//    in the next round removes parameters that only fed the dead return.
+// 3. Keeps external/dso_local functions, address-taken internal functions,
+//    `optnone` functions, GPU `ptx_kernel` functions, and functions with at
+//    least one live return-value use completely untouched.
+
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+
+module attributes {cir.llvm_used = [@llvm_used_kept], cir.llvm_compiler_used = [@llvm_compiler_used_kept]} {
+  // 1. Internal helper with dead middle parameter `%unused`: removed!
+  // CHECK-LABEL: cir.func internal private dso_local @drop_dead_param(%arg0: !s32i, %arg1: !s32i) -> !s32i
+  cir.func internal private dso_local @drop_dead_param(%a: !s32i, %unused: !u64i, %b: !s32i) -> !s32i {
+    %s = cir.binop(add, %a, %b) : !s32i
+    cir.return %s : !s32i
+  }
+
+  // 2. Internal helper whose return value is never used AND whose `%ret_only`
+  //    param only feeds the return -> return becomes void AND `%ret_only` drops!
+  // CHECK-LABEL: cir.func internal private dso_local @drop_ret_and_param(%arg0: !cir.ptr<!s32i>)
+  // CHECK-NOT: -> !s32i
+  // CHECK: cir.return
+  cir.func internal private dso_local @drop_ret_and_param(%p: !cir.ptr<!s32i>, %ret_only: !s32i) -> !s32i {
+    %c1 = cir.const #cir.int<1> : !s32i
+    cir.store align(4) %c1, %p : !s32i, !cir.ptr<!s32i>
+    cir.return %ret_only : !s32i
+  }
+
+  // 2b. Regression V3: dropping a dead return MUST strip `returned` /
+  //     `cir.returned` from surviving parameter `arg_attrs` on both callee and
+  //     rebuilt calls so LLVM verifier stays clean.
+  // CHECK-LABEL: cir.func internal private dso_local @drop_ret_strips_returned(%arg0: !cir.ptr<!s32i>)
+  // CHECK-NOT: returned
+  cir.func internal private dso_local @drop_ret_strips_returned(%self: !cir.ptr<!s32i> {cir.returned}) -> !cir.ptr<!s32i> {
+    %c7 = cir.const #cir.int<7> : !s32i
+    cir.store align(4) %c7, %self : !s32i, !cir.ptr<!s32i>
+    cir.return %self : !cir.ptr<!s32i>
+  }
+
+  // 3. Negative: external linkage MUST stay untouched!
+  // CHECK-LABEL: cir.func dso_local @external_kept(%arg0: !s32i, %arg1: !s32i) -> !s32i
+  cir.func dso_local @external_kept(%a: !s32i, %unused: !s32i) -> !s32i {
+    cir.return %a : !s32i
+  }
+
+  // 4. Negative: address-taken internal function MUST stay untouched!
+  // CHECK-LABEL: cir.func internal private dso_local @addr_taken_kept(%arg0: !s32i, %arg1: !s32i) -> !s32i
+  cir.func internal private dso_local @addr_taken_kept(%a: !s32i, %unused: !s32i) -> !s32i {
+    cir.return %a : !s32i
+  }
+
+  // 5. Negative: `optnone` internal function MUST stay untouched!
+  // CHECK-LABEL: cir.func optnone internal private dso_local @optnone_kept(%arg0: !s32i, %arg1: !s32i) -> !s32i
+  cir.func optnone internal private dso_local @optnone_kept(%a: !s32i, %unused: !s32i) -> !s32i {
+    cir.return %a : !s32i
+  }
+
+  // 6. Negative: GPU `ptx_kernel` MUST stay untouched!
+  // CHECK-LABEL: cir.func internal private dso_local @kernel_kept(%arg0: !s32i) cc(ptx_kernel)
+  cir.func internal private dso_local @kernel_kept(%unused: !s32i) cc(ptx_kernel) {
+    cir.return
+  }
+
+  // 8. Negative (V2): naked, llvm.used, llvm.compiler.used, and coroutine
+  //    internal functions MUST stay completely untouched!
+  // CHECK-LABEL: cir.func internal private dso_local @naked_kept(%arg0: !s32i, %arg1: !s32i) -> !s32i
+  cir.func internal private dso_local @naked_kept(%a: !s32i, %unused: !s32i) -> !s32i extra(#cir<extra({naked})>) {
+    cir.return %a : !s32i
+  }
+
+  // CHECK-LABEL: cir.func internal private dso_local @llvm_used_kept(%arg0: !s32i, %arg1: !s32i) -> !s32i
+  cir.func internal private dso_local @llvm_used_kept(%a: !s32i, %unused: !s32i) -> !s32i {
+    cir.return %a : !s32i
+  }
+
+  // CHECK-LABEL: cir.func internal private dso_local @llvm_compiler_used_kept(%arg0: !s32i, %arg1: !s32i) -> !s32i
+  cir.func internal private dso_local @llvm_compiler_used_kept(%a: !s32i, %unused: !s32i) -> !s32i {
+    cir.return %a : !s32i
+  }
+
+  // CHECK-LABEL: cir.func coroutine internal private dso_local @coro_kept(%arg0: !s32i, %arg1: !s32i) -> !s32i
+  cir.func coroutine internal private dso_local @coro_kept(%a: !s32i, %unused: !s32i) -> !s32i {
+    cir.return %a : !s32i
+  }
+
+  // 7. Negative: non-passthrough return value used at one call site -> return stays `!s32i`!
+  // CHECK-LABEL: cir.func internal private dso_local @ret_live_kept(%arg0: !s32i) -> !s32i
+  cir.func internal private dso_local @ret_live_kept(%a: !s32i) -> !s32i {
+    %r = cir.binop(add, %a, %a) : !s32i
+    cir.return %r : !s32i
+  }
+
+  // CHECK-LABEL: cir.func dso_local @driver
+  // CHECK: cir.call @drop_dead_param(%arg0, %arg1) : (!s32i, !s32i) -> !s32i
+  // CHECK: cir.call @drop_ret_and_param(%arg2) : (!cir.ptr<!s32i>) -> ()
+  // CHECK: cir.call @external_kept(%arg0, %arg1) : (!s32i, !s32i) -> !s32i
+  // CHECK: cir.get_global @addr_taken_kept
+  // CHECK: cir.call @optnone_kept(%arg0, %arg1) : (!s32i, !s32i) -> !s32i
+  // CHECK: cir.call @ret_live_kept(%arg0) : (!s32i) -> !s32i
+  cir.func dso_local @driver(%x: !s32i, %y: !s32i, %p: !cir.ptr<!s32i>) -> !s32i {
+    %u = cir.const #cir.int<99> : !u64i
+    %r0 = cir.call @drop_dead_param(%x, %u, %y) : (!s32i, !u64i, !s32i) -> !s32i
+    %dead = cir.call @drop_ret_and_param(%p, %x) : (!cir.ptr<!s32i>, !s32i) -> !s32i
+    %dead_this = cir.call @drop_ret_strips_returned(%p) : (!cir.ptr<!s32i>) -> !cir.ptr<!s32i>
+    %r1 = cir.call @external_kept(%x, %y) : (!s32i, !s32i) -> !s32i
+    %fp = cir.get_global @addr_taken_kept : !cir.ptr<!cir.func<(!s32i, !s32i) -> !s32i>>
+    %r2 = cir.call @addr_taken_kept(%x, %y) : (!s32i, !s32i) -> !s32i
+    %r3 = cir.call @optnone_kept(%x, %y) : (!s32i, !s32i) -> !s32i
+    %r4 = cir.call @naked_kept(%x, %y) : (!s32i, !s32i) -> !s32i
+    %r5 = cir.call @llvm_used_kept(%x, %y) : (!s32i, !s32i) -> !s32i
+    %r6 = cir.call @llvm_compiler_used_kept(%x, %y) : (!s32i, !s32i) -> !s32i
+    %r7 = cir.call @coro_kept(%x, %y) : (!s32i, !s32i) -> !s32i
+    %unused_ret = cir.call @ret_live_kept(%x) : (!s32i) -> !s32i
+    %live_ret = cir.call @ret_live_kept(%x) : (!s32i) -> !s32i
+    %s0 = cir.binop(add, %r0, %r1) : !s32i
+    %s1 = cir.binop(add, %r2, %r3) : !s32i
+    %s2 = cir.binop(add, %s0, %s1) : !s32i
+    %s3 = cir.binop(add, %s2, %live_ret) : !s32i
+    cir.return %s3 : !s32i
+  }
+
+  // Wave 31: uniform constant parameter propagation (including recursive
+  // self-pass-through!) + uniform constant return propagation (keeping side-
+  // effecting void call!).
+  cir.func private @side_effect(!s32i)
+  // CHECK-LABEL: cir.func internal private dso_local @const_param_and_ret(%arg0: !s32i) {
+  // CHECK-NOT: cir.return %
+  // CHECK: cir.const #cir.int<7> : !s32i
+  // CHECK: cir.call @side_effect
+  // CHECK: cir.return
+  cir.func internal private dso_local @const_param_and_ret(%x: !s32i, %k: !s32i, %flag: !cir.bool) -> !s32i {
+    %s = cir.binop(add, %x, %k) : !s32i
+    cir.if %flag {
+      cir.call @side_effect(%s) : (!s32i) -> ()
+    }
+    %c0 = cir.const #cir.int<0> : !s32i
+    %lt = cir.cmp(gt, %x, %c0) : !s32i, !cir.bool
+    cir.if %lt {
+      %c1 = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(sub, %x, %c1) : !s32i
+      %rec = cir.call @const_param_and_ret(%nx, %k, %flag) : (!s32i, !s32i, !cir.bool) -> !s32i
+    }
+    %ret42 = cir.const #cir.int<42> : !s32i
+    cir.return %ret42 : !s32i
+  }
+
+  // Wave 31 negative: differing constants at two call sites MUST keep param,
+  // and differing return constants MUST keep return!
+  // CHECK-LABEL: cir.func internal private dso_local @mixed_const_kept(%arg0: !s32i, %arg1: !cir.bool) -> !s32i
+  cir.func internal private dso_local @mixed_const_kept(%k: !s32i, %b: !cir.bool) -> !s32i {
+    cir.if %b {
+      %r1 = cir.const #cir.int<1> : !s32i
+      cir.return %r1 : !s32i
+    }
+    cir.call @side_effect(%k) : (!s32i) -> ()
+    %r2 = cir.const #cir.int<2> : !s32i
+    cir.return %r2 : !s32i
+  }
+
+  // CHECK-LABEL: cir.func dso_local @wave31_caller
+  // CHECK: cir.call @const_param_and_ret(%arg0) : (!s32i) -> ()
+  // CHECK: %[[C42:.*]] = cir.const #cir.int<42> : !s32i
+  // CHECK: cir.call @mixed_const_kept(
+  // CHECK: cir.call @mixed_const_kept(
+  cir.func dso_local @wave31_caller(%n: !s32i, %b: !cir.bool) -> !s32i {
+    %c7 = cir.const #cir.int<7> : !s32i
+    %c8 = cir.const #cir.int<8> : !s32i
+    %tr = cir.const #cir.bool<true> : !cir.bool
+    %a = cir.call @const_param_and_ret(%n, %c7, %tr) : (!s32i, !s32i, !cir.bool) -> !s32i
+    %b0 = cir.call @const_param_and_ret(%n, %c7, %tr) : (!s32i, !s32i, !cir.bool) -> !s32i
+    %m0 = cir.call @mixed_const_kept(%c7, %b) : (!s32i, !cir.bool) -> !s32i
+    %m1 = cir.call @mixed_const_kept(%c8, %b) : (!s32i, !cir.bool) -> !s32i
+    %s0 = cir.binop(add, %a, %b0) : !s32i
+    %s1 = cir.binop(add, %m0, %m1) : !s32i
+    %out = cir.binop(add, %s0, %s1) : !s32i
+    cir.return %out : !s32i
+  }
+
+  // Wave 31 V2 escape, alias, linkage, musttail, and varargs refusal suite.
+  cir.func private @take_fn_ptr(!cir.ptr<!cir.func<(!s32i) -> !s32i>>)
+
+  // 1. Address taken via `cir.get_global` (passed/stored/cast) -> REFUSED!
+  // CHECK-LABEL: cir.func internal private dso_local @escaped_get_global_kept(%arg0: !s32i) -> !s32i
+  cir.func internal private dso_local @escaped_get_global_kept(%k: !s32i) -> !s32i {
+    cir.call @side_effect(%k) : (!s32i) -> ()
+    %r = cir.const #cir.int<11> : !s32i
+    cir.return %r : !s32i
+  }
+
+  // 2. Referenced from a `cir.global` function-pointer table -> REFUSED!
+  // CHECK-LABEL: cir.func internal private dso_local @escaped_table_kept(%arg0: !s32i) -> !s32i
+  cir.func internal private dso_local @escaped_table_kept(%k: !s32i) -> !s32i {
+    cir.call @side_effect(%k) : (!s32i) -> ()
+    %r = cir.const #cir.int<12> : !s32i
+    cir.return %r : !s32i
+  }
+  cir.global external dso_local @fn_table = #cir.const_array<[#cir.global_view<@escaped_table_kept> : !cir.ptr<!cir.void>]> : !cir.array<!cir.ptr<!cir.void> x 1>
+
+  // 3. Referenced from a `cir.global` struct/vtable initializer -> REFUSED!
+  // CHECK-LABEL: cir.func internal private dso_local @escaped_vtable_kept(%arg0: !s32i) -> !s32i
+  cir.func internal private dso_local @escaped_vtable_kept(%k: !s32i) -> !s32i {
+    cir.call @side_effect(%k) : (!s32i) -> ()
+    %r = cir.const #cir.int<13> : !s32i
+    cir.return %r : !s32i
+  }
+  cir.global external dso_local @vtable_like = #cir.const_record<{#cir.global_view<@escaped_vtable_kept> : !cir.ptr<!cir.void>}> : !cir.record<struct {!cir.ptr<!cir.void>}>
+
+  // 4. Target of a `cir.func` alias -> REFUSED!
+  // CHECK-LABEL: cir.func internal private dso_local @escaped_aliased_kept(%arg0: !s32i) -> !s32i
+  cir.func internal private dso_local @escaped_aliased_kept(%k: !s32i) -> !s32i {
+    cir.call @side_effect(%k) : (!s32i) -> ()
+    %r = cir.const #cir.int<14> : !s32i
+    cir.return %r : !s32i
+  }
+  cir.func dso_local @public_alias_of_internal(!s32i) -> !s32i alias(@escaped_aliased_kept)
+
+  // 5. Non-internal linkage -> REFUSED!
+  // CHECK-LABEL: cir.func dso_local @external_const_param_kept(%arg0: !s32i) -> !s32i
+  cir.func dso_local @external_const_param_kept(%k: !s32i) -> !s32i {
+    cir.call @side_effect(%k) : (!s32i) -> ()
+    %r = cir.const #cir.int<15> : !s32i
+    cir.return %r : !s32i
+  }
+
+  // 6. Called via `musttail` -> REFUSED!
+  // CHECK-LABEL: cir.func internal private dso_local @musttail_callee_kept(%arg0: !s32i) -> !s32i
+  cir.func internal private dso_local @musttail_callee_kept(%k: !s32i) -> !s32i {
+    cir.call @side_effect(%k) : (!s32i) -> ()
+    %r = cir.const #cir.int<16> : !s32i
+    cir.return %r : !s32i
+  }
+  cir.func dso_local @musttail_caller(%x: !s32i) -> !s32i {
+    %c7 = cir.const #cir.int<7> : !s32i
+    %r = cir.call must_tail @musttail_callee_kept(%c7) : (!s32i) -> !s32i
+    cir.return %r : !s32i
+  }
+
+  // 7. Varargs callee -> REFUSED!
+  // CHECK-LABEL: cir.func internal private dso_local @varargs_const_param_kept(%arg0: !s32i, ...) -> !s32i
+  cir.func internal private dso_local @varargs_const_param_kept(%k: !s32i, ...) -> !s32i {
+    cir.call @side_effect(%k) : (!s32i) -> ()
+    %r = cir.const #cir.int<17> : !s32i
+    cir.return %r : !s32i
+  }
+
+  cir.func dso_local @wave31_v2_escape_driver() -> !s32i {
+    %c7 = cir.const #cir.int<7> : !s32i
+    %fp = cir.get_global @escaped_get_global_kept : !cir.ptr<!cir.func<(!s32i) -> !s32i>>
+    cir.call @take_fn_ptr(%fp) : (!cir.ptr<!cir.func<(!s32i) -> !s32i>>) -> ()
+    %r0 = cir.call @escaped_get_global_kept(%c7) : (!s32i) -> !s32i
+    %r1 = cir.call @escaped_table_kept(%c7) : (!s32i) -> !s32i
+    %r2 = cir.call @escaped_vtable_kept(%c7) : (!s32i) -> !s32i
+    %r3 = cir.call @escaped_aliased_kept(%c7) : (!s32i) -> !s32i
+    %r4 = cir.call @external_const_param_kept(%c7) : (!s32i) -> !s32i
+    %r5 = cir.call @varargs_const_param_kept(%c7, %c7) : (!s32i, !s32i) -> !s32i
+    %s0 = cir.binop(add, %r0, %r1) : !s32i
+    %s1 = cir.binop(add, %r2, %r3) : !s32i
+    %s2 = cir.binop(add, %r4, %r5) : !s32i
+    %s3 = cir.binop(add, %s0, %s1) : !s32i
+    %out = cir.binop(add, %s3, %s2) : !s32i
+    cir.return %out : !s32i
+  }
+
+  // Wave 44: returned-parameter propagation (direct & single-store entry slot
+  // like C++ `return this;`) and identical-argument merging (`fn(x, x)`).
+
+  // 1. Positive: `return this;` through entry-block local slot -> caller gets
+  //    `%p` directly and callee drops return value to `void`!
+  // CHECK-LABEL: cir.func internal private dso_local @wave44_return_this(%arg0: !cir.ptr<!s32i>) {
+  // CHECK-NOT: cir.return %
+  cir.func internal private dso_local @wave44_return_this(%this: !cir.ptr<!s32i>) -> !cir.ptr<!s32i> {
+    %slot = cir.alloca !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, ["this"] {alignment = 8 : i64}
+    cir.store %this, %slot : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>
+    %p0 = cir.load %slot : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i>
+    %c99 = cir.const #cir.int<99> : !s32i
+    cir.store %c99, %p0 : !s32i, !cir.ptr<!s32i>
+    %p1 = cir.load %slot : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i>
+    cir.return %p1 : !cir.ptr<!s32i>
+  }
+
+  // 2. Positive: identical arguments at every call site (`fn(x, x)`) merge
+  //    param 1 into param 0 and drop param 1!
+  // CHECK-LABEL: cir.func internal private dso_local @wave44_dup_args(%arg0: !s32i) -> !s32i
+  cir.func internal private dso_local @wave44_dup_args(%a: !s32i, %b: !s32i) -> !s32i {
+    %sum = cir.binop(add, %a, %b) : !s32i
+    cir.return %sum : !s32i
+  }
+
+  // 3. Negative: slot overwritten in body -> return MUST NOT be dropped;
+  //    different arguments at one call site -> dup merge MUST NOT fire!
+  // CHECK-LABEL: cir.func internal private dso_local @wave44_overwritten_slot_kept(%arg0: !s32i) -> !s32i
+  cir.func internal private dso_local @wave44_overwritten_slot_kept(%x: !s32i) -> !s32i {
+    %slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["x"] {alignment = 4 : i64}
+    cir.store %x, %slot : !s32i, !cir.ptr<!s32i>
+    %c1 = cir.const #cir.int<1> : !s32i
+    cir.store %c1, %slot : !s32i, !cir.ptr<!s32i>
+    %r = cir.load %slot : !cir.ptr<!s32i>, !s32i
+    cir.return %r : !s32i
+  }
+
+  // CHECK-LABEL: cir.func internal private dso_local @wave44_distinct_args_kept(%arg0: !s32i, %arg1: !s32i) -> !s32i
+  cir.func internal private dso_local @wave44_distinct_args_kept(%a: !s32i, %b: !s32i) -> !s32i {
+    %sum = cir.binop(add, %a, %b) : !s32i
+    cir.return %sum : !s32i
+  }
+
+  // CHECK-LABEL: cir.func dso_local @wave44_driver
+  // CHECK: cir.call @wave44_return_this(%arg0) : (!cir.ptr<!s32i>) -> ()
+  // CHECK: cir.call @wave44_dup_args(%arg1) : (!s32i) -> !s32i
+  cir.func dso_local @wave44_driver(%p: !cir.ptr<!s32i>, %x: !s32i, %y: !s32i) -> !s32i {
+    %rp = cir.call @wave44_return_this(%p) : (!cir.ptr<!s32i>) -> !cir.ptr<!s32i>
+    %lv = cir.load %rp : !cir.ptr<!s32i>, !s32i
+    %d0 = cir.call @wave44_dup_args(%x, %x) : (!s32i, !s32i) -> !s32i
+    %d1 = cir.call @wave44_dup_args(%y, %y) : (!s32i, !s32i) -> !s32i
+    %ow = cir.call @wave44_overwritten_slot_kept(%x) : (!s32i) -> !s32i
+    %nk = cir.call @wave44_distinct_args_kept(%x, %y) : (!s32i, !s32i) -> !s32i
+    %s0 = cir.binop(add, %lv, %d0) : !s32i
+    %s1 = cir.binop(add, %d1, %ow) : !s32i
+    %s2 = cir.binop(add, %s0, %s1) : !s32i
+    %out = cir.binop(add, %s2, %nk) : !s32i
+    cir.return %out : !s32i
+  }
+}

@@ -1,0 +1,257 @@
+// RUN: cir-opt %s --cir-simplify="enable-cmp-chain-simplify=true" -o - | FileCheck %s --check-prefix=ON
+// RUN: cir-opt %s --cir-simplify -o - | FileCheck %s --check-prefix=OFF
+//
+// Verifies `--cir-simplify="enable-cmp-chain-simplify=true"` (and confirms
+// `--cir-simplify` with the option off leaves comparison chains untouched):
+// 1. Merges C++ `&&` (`cir.ternary`) ASCII range check `x >= 97 && x <= 122`
+//    into a single unsigned `(uint)(x - 97) < 26` test!
+// 2. Merges C++ `||` (`cir.ternary`) out-of-range check `x < 48 || x > 57`
+//    into a single unsigned `(uint)(x - 48) >= 10` test!
+// 3. Collapses contradictions (`x < 5 && x >= 10 -> false`), tautologies
+//    (`x < 10 || x >= 5 -> true`), singletons (`x >= 7 && x <= 7 -> x == 7`),
+//    negated int cmps, reflexive int cmps, and unsigned `x < 0 -> false`.
+// 4. Keeps floating-point cmps, impure ternary arms, and `optnone` untouched!
+
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!f32 = !cir.float
+#true = #cir.bool<true> : !cir.bool
+#false = #cir.bool<false> : !cir.bool
+
+module {
+  cir.func private @side_effect()
+
+  // 1. ASCII lowercase range check `x >= 97 && x <= 122` -> `(u32)(x - 97) < 26`!
+  // ON-LABEL: cir.func dso_local @is_lower_range_merge
+  // ON-NOT: cir.ternary
+  // ON: cir.cast integral %arg0 : !s32i -> !u32i
+  // ON: %[[C97:.*]] = cir.const #cir.int<97> : !u32i
+  // ON: %[[SUB:.*]] = cir.binop(sub, {{.*}}, %[[C97]]) : !u32i
+  // ON: %[[C26:.*]] = cir.const #cir.int<26> : !u32i
+  // ON: %[[RES:.*]] = cir.cmp(lt, %[[SUB]], %[[C26]]) : !u32i, !cir.bool
+  // ON: cir.return %[[RES]] : !cir.bool
+  // OFF-LABEL: cir.func dso_local @is_lower_range_merge
+  // OFF: cir.cmp(ge, %arg0,
+  // OFF: cir.cmp(le, %arg0,
+  // OFF-NOT: cir.binop(sub,
+  cir.func dso_local @is_lower_range_merge(%x: !s32i) -> !cir.bool {
+    %c97 = cir.const #cir.int<97> : !s32i
+    %c122 = cir.const #cir.int<122> : !s32i
+    %ge = cir.cmp(ge, %x, %c97) : !s32i, !cir.bool
+    %res = cir.ternary(%ge, true {
+      %le = cir.cmp(le, %x, %c122) : !s32i, !cir.bool
+      cir.yield %le : !cir.bool
+    }, false {
+      %f = cir.const #false
+      cir.yield %f : !cir.bool
+    }) : (!cir.bool) -> !cir.bool
+    cir.return %res : !cir.bool
+  }
+
+  // 2. Out-of-digit range check `x < 48 || x > 57` -> `(u32)(x - 48) >= 10`!
+  // ON-LABEL: cir.func dso_local @not_digit_range_merge
+  // ON-NOT: cir.ternary
+  // ON: %[[C48:.*]] = cir.const #cir.int<48> : !u32i
+  // ON: %[[SUB:.*]] = cir.binop(sub, {{.*}}, %[[C48]]) : !u32i
+  // ON: %[[C10:.*]] = cir.const #cir.int<10> : !u32i
+  // ON: %[[RES:.*]] = cir.cmp(ge, %[[SUB]], %[[C10]]) : !u32i, !cir.bool
+  // ON: cir.return %[[RES]] : !cir.bool
+  // OFF-LABEL: cir.func dso_local @not_digit_range_merge
+  // OFF: cir.cmp(lt, %arg0,
+  // OFF: cir.cmp(gt, %arg0,
+  // OFF-NOT: cir.binop(sub,
+  cir.func dso_local @not_digit_range_merge(%x: !s32i) -> !cir.bool {
+    %c48 = cir.const #cir.int<48> : !s32i
+    %c57 = cir.const #cir.int<57> : !s32i
+    %lt = cir.cmp(lt, %x, %c48) : !s32i, !cir.bool
+    %res = cir.ternary(%lt, true {
+      %t = cir.const #true
+      cir.yield %t : !cir.bool
+    }, false {
+      %gt = cir.cmp(gt, %x, %c57) : !s32i, !cir.bool
+      cir.yield %gt : !cir.bool
+    }) : (!cir.bool) -> !cir.bool
+    cir.return %res : !cir.bool
+  }
+
+  // 3. Contradiction `x < 5 && x >= 10` -> #false; tautology `x < 10 || x >= 5`
+  //    -> #true; singleton `x >= 7 && x <= 7` -> `x == 7`!
+  // ON-LABEL: cir.func dso_local @contradiction_tautology_singleton
+  // ON: cir.const #false
+  // ON: cir.const #true
+  // ON: cir.cmp(eq, %arg0, %{{.*}}) : !s32i, !cir.bool
+  // OFF-LABEL: cir.func dso_local @contradiction_tautology_singleton
+  // OFF: cir.binop(and,
+  // OFF: cir.binop(or,
+  // OFF: cir.binop(and,
+  cir.func dso_local @contradiction_tautology_singleton(%x: !s32i) -> !cir.bool {
+    %c5 = cir.const #cir.int<5> : !s32i
+    %c7 = cir.const #cir.int<7> : !s32i
+    %c10 = cir.const #cir.int<10> : !s32i
+    %a1 = cir.cmp(lt, %x, %c5) : !s32i, !cir.bool
+    %a2 = cir.cmp(ge, %x, %c10) : !s32i, !cir.bool
+    %contra = cir.binop(and, %a1, %a2) : !cir.bool
+    %b1 = cir.cmp(lt, %x, %c10) : !s32i, !cir.bool
+    %b2 = cir.cmp(ge, %x, %c5) : !s32i, !cir.bool
+    %taut = cir.binop(or, %b1, %b2) : !cir.bool
+    %s1 = cir.cmp(ge, %x, %c7) : !s32i, !cir.bool
+    %s2 = cir.cmp(le, %x, %c7) : !s32i, !cir.bool
+    %sing = cir.binop(and, %s1, %s2) : !cir.bool
+    %m0 = cir.binop(xor, %contra, %taut) : !cir.bool
+    %m1 = cir.binop(xor, %m0, %sing) : !cir.bool
+    cir.return %m1 : !cir.bool
+  }
+
+  // 4. Negated int cmp `!(x < y)` -> `x >= y`, unsigned `u < 0` -> `#false`.
+  // ON-LABEL: cir.func dso_local @negated_and_unsigned_zero
+  // ON-NOT: cir.unary(not
+  // ON: cir.cmp(ge, %arg0, %arg1) : !s32i, !cir.bool
+  // ON: cir.const #false
+  // OFF-LABEL: cir.func dso_local @negated_and_unsigned_zero
+  // OFF: cir.unary(not,
+  // OFF: cir.cmp(lt, %arg2,
+  cir.func dso_local @negated_and_unsigned_zero(%x: !s32i, %y: !s32i, %u: !u32i) -> !cir.bool {
+    %lt = cir.cmp(lt, %x, %y) : !s32i, !cir.bool
+    %nlt = cir.unary(not, %lt) : !cir.bool, !cir.bool
+    %u0 = cir.const #cir.int<0> : !u32i
+    %ult0 = cir.cmp(lt, %u, %u0) : !u32i, !cir.bool
+    %r = cir.binop(xor, %nlt, %ult0) : !cir.bool
+    cir.return %r : !cir.bool
+  }
+
+  // 5. Negative: FP `!(x < y)` and `x == x` MUST NOT fold (NaN!), impure
+  //    ternary MUST stay, `optnone` MUST stay!
+  // ON-LABEL: cir.func dso_local @fp_and_impure_kept
+  // ON: cir.cmp(eq, %arg0, %arg0) : !cir.float, !cir.bool
+  // ON: cir.unary(not,
+  // ON: cir.ternary
+  cir.func dso_local @fp_and_impure_kept(%f: !f32, %x: !s32i) -> !cir.bool {
+    %feq = cir.cmp(eq, %f, %f) : !f32, !cir.bool
+    %nfeq = cir.unary(not, %feq) : !cir.bool, !cir.bool
+    %c1 = cir.const #cir.int<1> : !s32i
+    %c5 = cir.const #cir.int<5> : !s32i
+    %ge = cir.cmp(ge, %x, %c1) : !s32i, !cir.bool
+    %imp = cir.ternary(%ge, true {
+      cir.call @side_effect() : () -> ()
+      %le = cir.cmp(le, %x, %c5) : !s32i, !cir.bool
+      cir.yield %le : !cir.bool
+    }, false {
+      %fl = cir.const #false
+      cir.yield %fl : !cir.bool
+    }) : (!cir.bool) -> !cir.bool
+    %r = cir.binop(xor, %nfeq, %imp) : !cir.bool
+    cir.return %r : !cir.bool
+  }
+
+  // ON-LABEL: cir.func no_inline optnone dso_local @optnone_kept
+  // ON: cir.cmp(eq, %arg0, %arg0) : !s32i, !cir.bool
+  cir.func no_inline optnone dso_local @optnone_kept(%x: !s32i) -> !cir.bool {
+    %eq = cir.cmp(eq, %x, %x) : !s32i, !cir.bool
+    cir.return %eq : !cir.bool
+  }
+
+  // 6. Ternary subset/superset AND & OR (both directions — must NEVER reuse
+  //    a `cir.cmp` defined inside either ternary arm outside the ternary!):
+  //    `x >= 0 && x >= 5` (`inter == c2`, inside true arm) -> fresh outer cmp.
+  // ON-LABEL: cir.func dso_local @ternary_and_inner_subset
+  // ON-NOT: cir.ternary
+  // ON: cir.cmp(
+  // ON: cir.return
+  cir.func dso_local @ternary_and_inner_subset(%x: !s32i) -> !cir.bool {
+    %c0 = cir.const #cir.int<0> : !s32i
+    %c5 = cir.const #cir.int<5> : !s32i
+    %ge0 = cir.cmp(ge, %x, %c0) : !s32i, !cir.bool
+    %res = cir.ternary(%ge0, true {
+      %ge5 = cir.cmp(ge, %x, %c5) : !s32i, !cir.bool
+      cir.yield %ge5 : !cir.bool
+    }, false {
+      %f = cir.const #false
+      cir.yield %f : !cir.bool
+    }) : (!cir.bool) -> !cir.bool
+    cir.return %res : !cir.bool
+  }
+
+  //    `x <= 5 && x <= 9` (`inter == c1`, outside arm) -> reuses outer `x <= 5`.
+  // ON-LABEL: cir.func dso_local @ternary_and_outer_subset
+  // ON-NOT: cir.ternary
+  // ON: %[[LE5:.*]] = cir.cmp(le, %arg0, %{{.*}}) : !s32i, !cir.bool
+  // ON: cir.return %[[LE5]] : !cir.bool
+  cir.func dso_local @ternary_and_outer_subset(%x: !s32i) -> !cir.bool {
+    %c5 = cir.const #cir.int<5> : !s32i
+    %c9 = cir.const #cir.int<9> : !s32i
+    %le5 = cir.cmp(le, %x, %c5) : !s32i, !cir.bool
+    %res = cir.ternary(%le5, true {
+      %le9 = cir.cmp(le, %x, %c9) : !s32i, !cir.bool
+      cir.yield %le9 : !cir.bool
+    }, false {
+      %f = cir.const #false
+      cir.yield %f : !cir.bool
+    }) : (!cir.bool) -> !cir.bool
+    cir.return %res : !cir.bool
+  }
+
+  //    `x >= 5 || x >= 0` (`uni == c2`, inside false arm) -> fresh outer cmp.
+  // ON-LABEL: cir.func dso_local @ternary_or_inner_superset
+  // ON-NOT: cir.ternary
+  // ON: cir.cmp(
+  // ON: cir.return
+  cir.func dso_local @ternary_or_inner_superset(%x: !s32i) -> !cir.bool {
+    %c5 = cir.const #cir.int<5> : !s32i
+    %c0 = cir.const #cir.int<0> : !s32i
+    %ge5 = cir.cmp(ge, %x, %c5) : !s32i, !cir.bool
+    %res = cir.ternary(%ge5, true {
+      %t = cir.const #true
+      cir.yield %t : !cir.bool
+    }, false {
+      %ge0 = cir.cmp(ge, %x, %c0) : !s32i, !cir.bool
+      cir.yield %ge0 : !cir.bool
+    }) : (!cir.bool) -> !cir.bool
+    cir.return %res : !cir.bool
+  }
+
+  //    `x <= 9 || x <= 5` (`uni == c1`, outside arm) -> reuses outer `x <= 9`.
+  // ON-LABEL: cir.func dso_local @ternary_or_outer_superset
+  // ON-NOT: cir.ternary
+  // ON: %[[LE9:.*]] = cir.cmp(le, %arg0, %{{.*}}) : !s32i, !cir.bool
+  // ON: cir.return %[[LE9]] : !cir.bool
+  cir.func dso_local @ternary_or_outer_superset(%x: !s32i) -> !cir.bool {
+    %c9 = cir.const #cir.int<9> : !s32i
+    %c5 = cir.const #cir.int<5> : !s32i
+    %le9 = cir.cmp(le, %x, %c9) : !s32i, !cir.bool
+    %res = cir.ternary(%le9, true {
+      %t = cir.const #true
+      cir.yield %t : !cir.bool
+    }, false {
+      %le5 = cir.cmp(le, %x, %c5) : !s32i, !cir.bool
+      cir.yield %le5 : !cir.bool
+    }) : (!cir.bool) -> !cir.bool
+    cir.return %res : !cir.bool
+  }
+
+  // 7. Regression V4 (ASAN fail-first): `binop(and, x >= 5, x <= 5)` nested
+  //    inside `ternary(x > 2, true { ... }, false { false })` MUST NOT UAF
+  //    when both the inner binop and outer ternary combine across rounds, and
+  //    must leave no dead `cir.cmp` or `cir.binop` behind!
+  // ON-LABEL: cir.func dso_local @nested_binop_in_ternary_no_uaf
+  // ON-NOT: cir.ternary
+  // ON-NOT: cir.binop(and,
+  // ON-NOT: cir.cmp(gt,
+  // ON: %[[C5:.*]] = cir.const #cir.int<5> : !s32i
+  // ON: %[[EQ:.*]] = cir.cmp(eq, %arg0, %[[C5]]) : !s32i, !cir.bool
+  // ON: cir.return %[[EQ]] : !cir.bool
+  cir.func dso_local @nested_binop_in_ternary_no_uaf(%x: !s32i) -> !cir.bool {
+    %c2 = cir.const #cir.int<2> : !s32i
+    %c5 = cir.const #cir.int<5> : !s32i
+    %gt2 = cir.cmp(gt, %x, %c2) : !s32i, !cir.bool
+    %res = cir.ternary(%gt2, true {
+      %ge5 = cir.cmp(ge, %x, %c5) : !s32i, !cir.bool
+      %le5 = cir.cmp(le, %x, %c5) : !s32i, !cir.bool
+      %both = cir.binop(and, %ge5, %le5) : !cir.bool
+      cir.yield %both : !cir.bool
+    }, false {
+      %f = cir.const #false
+      cir.yield %f : !cir.bool
+    }) : (!cir.bool) -> !cir.bool
+    cir.return %res : !cir.bool
+  }
+}

@@ -12,6 +12,10 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Location.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SetOperations.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/IR/Constants.h"
@@ -22,18 +26,53 @@ using namespace mlir;
 using namespace mlir::LLVM;
 using namespace mlir::LLVM::detail;
 
-DebugImporter::DebugImporter(ModuleOp mlirModule,
-                             bool dropDICompositeTypeElements)
+namespace {
+constexpr StringLiteral kDILocationAtomGroupKey = "llvm.di_atom_group";
+constexpr StringLiteral kDILocationAtomRankKey = "llvm.di_atom_rank";
+
+static DictionaryAttr getSourceAtomMetadataAttr(MLIRContext *context,
+                                                uint64_t atomGroup,
+                                                uint8_t atomRank) {
+  if (!atomGroup && !atomRank)
+    return {};
+
+  Builder builder(context);
+  NamedAttrList attrs;
+  if (atomGroup) {
+    attrs.append(kDILocationAtomGroupKey,
+                 builder.getI64IntegerAttr(static_cast<int64_t>(atomGroup)));
+  }
+  if (atomRank) {
+    attrs.append(kDILocationAtomRankKey,
+                 builder.getIntegerAttr(builder.getIntegerType(8), atomRank));
+  }
+  return builder.getDictionaryAttr(attrs);
+}
+} // namespace
+
+DebugImporter::DebugImporter(
+    ModuleOp mlirModule,
+    std::function<StringRef(llvm::GlobalValue *)> getSymbolName,
+    bool dropDICompositeTypeElements, bool flatCompositeTypes,
+    bool compactLocations, bool passImport)
     : cache([&](llvm::DINode *node) { return createRecSelf(node); }),
       context(mlirModule.getContext()), mlirModule(mlirModule),
-      dropDICompositeTypeElements(dropDICompositeTypeElements) {}
+      getSymbolName(std::move(getSymbolName)),
+      dropDICompositeTypeElements(dropDICompositeTypeElements),
+      flatCompositeTypes(flatCompositeTypes),
+      compactLocations(compactLocations), passImport(passImport) {}
 
 Location DebugImporter::translateFuncLocation(llvm::Function *func) {
   llvm::DISubprogram *subprogram = func->getSubprogram();
   if (!subprogram)
     return UnknownLoc::get(context);
 
-  // Add a fused location to link the subprogram information.
+  // Add a fused location to link the subprogram information. The compact
+  // location holds only the subprogram, so that, like the full location, it
+  // exports as no location when a transform copies it onto an operation.
+  if (compactLocations)
+    return FusedLocWith<DISubprogramAttr>::get({UnknownLoc::get(context)},
+                                               translate(subprogram), context);
   StringAttr fileName = StringAttr::get(context, subprogram->getFilename());
   return FusedLocWith<DISubprogramAttr>::get(
       {FileLineColLoc::get(fileName, subprogram->getLine(), /*column=*/0)},
@@ -43,6 +82,18 @@ Location DebugImporter::translateFuncLocation(llvm::Function *func) {
 //===----------------------------------------------------------------------===//
 // Attributes
 //===----------------------------------------------------------------------===//
+
+DIAssignIDAttr DebugImporter::translate(llvm::DIAssignID *node) {
+  if (!node)
+    return nullptr;
+  // The node holds nothing, so the cache is the whole job: a store and the
+  // `#dbg_assign` that describes it must come back naming one identity.
+  DIAssignIDAttr &attr = assignIDToAttr[node];
+  if (!attr)
+    attr = DIAssignIDAttr::get(context,
+                               DistinctAttr::create(UnitAttr::get(context)));
+  return attr;
+}
 
 DIBasicTypeAttr DebugImporter::translateImpl(llvm::DIBasicType *node) {
   return DIBasicTypeAttr::get(context, node->getTag(), node->getName(),
@@ -61,7 +112,49 @@ DICompileUnitAttr DebugImporter::translateImpl(llvm::DICompileUnit *node) {
       node->getSourceLanguage().getUnversionedName(),
       translate(node->getFile()), getStringAttrOrNull(node->getRawProducer()),
       node->isOptimized(), emissionKind.value(), nameTableKind.value(),
-      getStringAttrOrNull(node->getRawSplitDebugFilename()));
+      getStringAttrOrNull(node->getRawSplitDebugFilename()),
+      getStringAttrOrNull(node->getRawFlags()), node->getRuntimeVersion(),
+      node->getDWOId(), node->getSplitDebugInlining(),
+      node->getDebugInfoForProfiling(), node->getRangesBaseAddress(),
+      getStringAttrOrNull(node->getRawSysRoot()),
+      getStringAttrOrNull(node->getRawSDK()));
+}
+
+SmallVector<DINodeAttr>
+DebugImporter::translateAnnotations(llvm::DINodeArray rawAnnotations) {
+  SmallVector<DINodeAttr> annotations;
+  if (!rawAnnotations)
+    return annotations;
+
+  for (size_t i = 0, e = rawAnnotations->getNumOperands(); i < e; ++i) {
+    auto *tuple = dyn_cast<llvm::MDTuple>(rawAnnotations->getOperand(i));
+    if (!tuple || tuple->getNumOperands() != 2)
+      continue;
+    auto *name = dyn_cast<llvm::MDString>(tuple->getOperand(0));
+    if (!name)
+      continue;
+
+    // The two value kinds DwarfUnit::addAnnotation can emit. Integers matter
+    // as much as strings here: IRPGO debug info profile correlation stores a
+    // CFG hash and a counter count alongside the function name, and losing
+    // either of them makes the emitted DWARF useless to llvm-profdata.
+    Attribute value;
+    if (auto *str = dyn_cast<llvm::MDString>(tuple->getOperand(1))) {
+      value = StringAttr::get(context, str->getString());
+    } else if (auto *constant =
+                   dyn_cast<llvm::ConstantAsMetadata>(tuple->getOperand(1))) {
+      if (auto *integer = dyn_cast<llvm::ConstantInt>(constant->getValue()))
+        value =
+            IntegerAttr::get(IntegerType::get(context, integer->getBitWidth()),
+                             integer->getValue());
+    }
+    if (!value)
+      continue;
+
+    annotations.push_back(DIAnnotationAttr::get(
+        context, StringAttr::get(context, name->getString()), value));
+  }
+  return annotations;
 }
 
 DICompositeTypeAttr DebugImporter::translateImpl(llvm::DICompositeType *node) {
@@ -84,27 +177,163 @@ DICompositeTypeAttr DebugImporter::translateImpl(llvm::DICompositeType *node) {
   // be malformed.
   if (node->getTag() == llvm::dwarf::DW_TAG_array_type && !baseType)
     return nullptr;
+  SmallVector<DINodeAttr> annotations =
+      translateAnnotations(node->getAnnotations());
   return DICompositeTypeAttr::get(
-      context, node->getTag(), getStringAttrOrNull(node->getRawName()),
-      translate(node->getFile()), node->getLine(), translate(node->getScope()),
-      baseType, flags.value_or(DIFlags::Zero), node->getSizeInBits(),
+      context,
+      /*recId=*/{}, /*isRecSelf=*/false, node->getTag(),
+      getStringAttrOrNull(node->getRawName()), translate(node->getFile()),
+      node->getLine(), translate(node->getScope()), baseType,
+      flags.value_or(DIFlags::Zero), node->getSizeInBits(),
       node->getAlignInBits(), translateExpression(node->getDataLocationExp()),
       translateExpression(node->getRankExp()),
       translateExpression(node->getAllocatedExp()),
-      translateExpression(node->getAssociatedExp()), elements);
+      translateExpression(node->getAssociatedExp()), annotations, elements,
+      getStringAttrOrNull(node->getRawIdentifier()),
+      translateNodes(node->getTemplateParams().get()),
+      translate(node->getVTableHolder()),
+      // A type named by its identifier has no id of this import, so that each
+      // import's copy of it is the same attribute.
+      isNamedByIdentifier(node) ? DistinctAttr() : getOrCreateDistinctID(node),
+      /*uniqued=*/!node->isDistinct(),
+      translate(static_cast<llvm::DIType *>(node->getDiscriminator())),
+      passImport ? node->getEnumKind() : std::nullopt);
+}
+
+/// The integer or float attribute for a constant LLVM keeps in a debug info
+/// node, or null for any other value.
+static Attribute translateConstantMetadata(MLIRContext *context,
+                                           llvm::Metadata *metadata,
+                                           bool passImport = false) {
+  auto *constant = dyn_cast_or_null<llvm::ConstantAsMetadata>(metadata);
+  if (!constant)
+    return nullptr;
+  // The address of a deleted global whose debug uses LLVM salvaged (poison
+  // since LLVM 22, undef before), with `passImport` only.
+  if (passImport && isa<llvm::UndefValue>(constant->getValue()) &&
+      constant->getType()->isPointerTy() &&
+      constant->getType()->getPointerAddressSpace() == 0) {
+    if (isa<llvm::PoisonValue>(constant->getValue()))
+      return PoisonAttr::get(context);
+    return UndefAttr::get(context);
+  }
+  if (auto *integer = dyn_cast<llvm::ConstantInt>(constant->getValue()))
+    return IntegerAttr::get(IntegerType::get(context, integer->getBitWidth()),
+                            integer->getValue());
+  if (auto *fp = dyn_cast<llvm::ConstantFP>(constant->getValue())) {
+    const llvm::fltSemantics &semantics = fp->getValueAPF().getSemantics();
+    Type type;
+    if (&semantics == &llvm::APFloat::IEEEhalf())
+      type = Float16Type::get(context);
+    else if (&semantics == &llvm::APFloat::BFloat())
+      type = BFloat16Type::get(context);
+    else if (&semantics == &llvm::APFloat::IEEEsingle())
+      type = Float32Type::get(context);
+    else if (&semantics == &llvm::APFloat::IEEEdouble())
+      type = Float64Type::get(context);
+    else if (&semantics == &llvm::APFloat::x87DoubleExtended())
+      type = Float80Type::get(context);
+    else if (&semantics == &llvm::APFloat::IEEEquad())
+      type = Float128Type::get(context);
+    else
+      return nullptr;
+    return FloatAttr::get(type, fp->getValueAPF());
+  }
+  return nullptr;
+}
+
+/// Whether `node` is on a cycle of base types made only of derived types, such
+/// as a pointer to itself. No `rec_self` attribute can break such a cycle,
+/// because only composite types and subprograms have one.
+static bool isOnDerivedTypeCycle(llvm::DIDerivedType *node) {
+  llvm::SmallPtrSet<llvm::DIDerivedType *, 4> visited;
+  for (auto *type = dyn_cast_or_null<llvm::DIDerivedType>(node->getBaseType());
+       type && visited.insert(type).second;
+       type = dyn_cast_or_null<llvm::DIDerivedType>(type->getBaseType()))
+    if (type == node)
+      return true;
+  return false;
 }
 
 DIDerivedTypeAttr DebugImporter::translateImpl(llvm::DIDerivedType *node) {
+  // A type on a cycle of derived types imports without its base type.
+  llvm::DIType *rawBaseType =
+      isOnDerivedTypeCycle(node) ? nullptr : node->getBaseType();
   // Return nullptr if the base type is invalid.
-  DITypeAttr baseType = translate(node->getBaseType());
-  if (node->getBaseType() && !baseType)
+  DITypeAttr baseType = translate(rawBaseType);
+  if (rawBaseType && !baseType)
     return nullptr;
   DINodeAttr extraData =
       translate(dyn_cast_or_null<llvm::DINode>(node->getExtraData()));
   return DIDerivedTypeAttr::get(
       context, node->getTag(), getStringAttrOrNull(node->getRawName()),
       baseType, node->getSizeInBits(), node->getAlignInBits(),
-      node->getOffsetInBits(), node->getDWARFAddressSpace(), extraData);
+      node->getOffsetInBits(), node->getDWARFAddressSpace(), extraData,
+      translate(node->getFile()), node->getLine(),
+      // Any DIType is an LLVM scope, but only some are scopes in MLIR.
+      dyn_cast_or_null<DIScopeAttr>(
+          translate(static_cast<llvm::DINode *>(node->getScope()))),
+      symbolizeDIFlags(node->getFlags()).value_or(DIFlags::Zero),
+      translateConstantMetadata(context, node->getExtraData()),
+      translateAnnotations(node->getAnnotations()));
+}
+
+SmallVector<DINodeAttr> DebugImporter::translateNodes(llvm::MDTuple *nodes) {
+  SmallVector<DINodeAttr> result;
+  if (!nodes)
+    return result;
+  for (const llvm::MDOperand &operand : nodes->operands())
+    if (auto *node = dyn_cast_or_null<llvm::DINode>(operand.get()))
+      if (DINodeAttr attr = translate(node))
+        result.push_back(attr);
+  return result;
+}
+
+DITemplateTypeParameterAttr
+DebugImporter::translateImpl(llvm::DITemplateTypeParameter *node) {
+  return DITemplateTypeParameterAttr::get(
+      context, getStringAttrOrNull(node->getRawName()),
+      translate(node->getType()), node->isDefault());
+}
+
+DITemplateValueParameterAttr
+DebugImporter::translateImpl(llvm::DITemplateValueParameter *node) {
+  Attribute value;
+  StringAttr global;
+  SmallVector<DINodeAttr> elements;
+  llvm::Metadata *raw = node->getValue();
+  if (auto *pack = dyn_cast_or_null<llvm::MDTuple>(raw))
+    elements = translateNodes(pack);
+  // A DW_TAG_template_value_parameter whose value is a string names the
+  // global whose address it is: clang's debug-information builder writes it
+  // so when it describes code without making LLVM IR for it (ClangIR).
+  else if (auto *name = dyn_cast_or_null<llvm::MDString>(raw);
+           name &&
+           node->getTag() == llvm::dwarf::DW_TAG_template_value_parameter)
+    global = StringAttr::get(context, name->getString());
+  else if (auto *name = dyn_cast_or_null<llvm::MDString>(raw))
+    value = StringAttr::get(context, name->getString());
+  else if (auto *object =
+               llvm::mdconst::dyn_extract_or_null<llvm::GlobalValue>(raw)) {
+    global = StringAttr::get(context, getSymbolName(object));
+    if (passImport)
+      templateValueGlobals.insert(global);
+  } else
+    value = translateConstantMetadata(context, raw, passImport);
+  return DITemplateValueParameterAttr::get(
+      context, node->getTag(), getStringAttrOrNull(node->getRawName()),
+      translate(node->getType()), node->isDefault(), value, global, elements,
+      passImport && node->isDistinct() ? getOrCreateDistinctID(node)
+                                       : DistinctAttr());
+}
+
+DIEnumeratorAttr DebugImporter::translateImpl(llvm::DIEnumerator *node) {
+  const llvm::APInt &value = node->getValue();
+  // The name is required; LLVM stores an empty one as null.
+  return DIEnumeratorAttr::get(
+      context, StringAttr::get(context, node->getName()),
+      IntegerAttr::get(IntegerType::get(context, value.getBitWidth()), value),
+      node->isUnsigned());
 }
 
 DIStringTypeAttr DebugImporter::translateImpl(llvm::DIStringType *node) {
@@ -125,9 +354,11 @@ DILabelAttr DebugImporter::translateImpl(llvm::DILabel *node) {
   DIScopeAttr scope = translate(node->getScope());
   if (node->getScope() && !scope)
     return nullptr;
-  return DILabelAttr::get(context, scope,
-                          getStringAttrOrNull(node->getRawName()),
-                          translate(node->getFile()), node->getLine());
+  return DILabelAttr::get(
+      context, scope, getStringAttrOrNull(node->getRawName()),
+      translate(node->getFile()), node->getLine(),
+      passImport ? node->getColumn() : 0, passImport && node->isArtificial(),
+      passImport ? node->getCoroSuspendIdx() : std::nullopt);
 }
 
 DILexicalBlockAttr DebugImporter::translateImpl(llvm::DILexicalBlock *node) {
@@ -135,8 +366,11 @@ DILexicalBlockAttr DebugImporter::translateImpl(llvm::DILexicalBlock *node) {
   DIScopeAttr scope = translate(node->getScope());
   if (node->getScope() && !scope)
     return nullptr;
+  mlir::DistinctAttr id;
+  if (node->isDistinct())
+    id = getOrCreateDistinctID(node);
   return DILexicalBlockAttr::get(context, scope, translate(node->getFile()),
-                                 node->getLine(), node->getColumn());
+                                 node->getLine(), node->getColumn(), id);
 }
 
 DILexicalBlockFileAttr
@@ -145,8 +379,11 @@ DebugImporter::translateImpl(llvm::DILexicalBlockFile *node) {
   DIScopeAttr scope = translate(node->getScope());
   if (node->getScope() && !scope)
     return nullptr;
+  mlir::DistinctAttr id;
+  if (passImport && node->isDistinct())
+    id = getOrCreateDistinctID(node);
   return DILexicalBlockFileAttr::get(context, scope, translate(node->getFile()),
-                                     node->getDiscriminator());
+                                     node->getDiscriminator(), id);
 }
 
 DIGlobalVariableAttr
@@ -156,14 +393,21 @@ DebugImporter::translateImpl(llvm::DIGlobalVariable *node) {
   auto convertToStringAttr = [&](StringRef name) -> StringAttr {
     if (name.empty())
       return {};
-    return StringAttr::get(context, node->getName());
+    return StringAttr::get(context, name);
   };
+  SmallVector<DINodeAttr> annotations =
+      translateAnnotations(node->getAnnotations());
   return DIGlobalVariableAttr::get(
       context, translate(node->getScope()),
       convertToStringAttr(node->getName()),
       convertToStringAttr(node->getLinkageName()), translate(node->getFile()),
       node->getLine(), translate(node->getType()), node->isLocalToUnit(),
-      node->isDefinition(), node->getAlignInBits());
+      node->isDefinition(), node->getAlignInBits(), annotations,
+      translateNodes(node->getTemplateParams()),
+      translate(node->getStaticDataMemberDeclaration()),
+      passImport && node->isDistinct() ? getOrCreateDistinctID(node)
+                                       : DistinctAttr(),
+      /*uniqued=*/passImport && !node->isDistinct());
 }
 
 DILocalVariableAttr DebugImporter::translateImpl(llvm::DILocalVariable *node) {
@@ -210,10 +454,33 @@ DebugImporter::translateImpl(llvm::DIImportedEntity *node) {
     elements.push_back(translate(element));
   }
 
+  // The attribute needs a scope and an entity. Swift writes the module a
+  // compile unit imports implicitly without a scope; such an entity gets the
+  // compile unit's file, which DWARF places under the unit as it does an
+  // entity without a scope. One without an entity is dropped, as a node that
+  // does not translate is.
+  DIScopeAttr scope = translate(node->getScope());
+  if (!scope && importScope)
+    scope = translate(importScope);
+  DINodeAttr entity = translate(node->getEntity());
+  if (!scope || !entity)
+    return nullptr;
   return DIImportedEntityAttr::get(
-      context, node->getTag(), translate(node->getScope()),
-      translate(node->getEntity()), translate(node->getFile()), node->getLine(),
-      getStringAttrOrNull(node->getRawName()), elements);
+      context, node->getTag(), scope, entity, translate(node->getFile()),
+      node->getLine(), getStringAttrOrNull(node->getRawName()), elements);
+}
+
+/// Returns the bits of `flags` that have a `DIFlags` case. A bit without one
+/// is dropped on its own instead of clearing every other bit with it.
+static DIFlags translateKnownDIFlags(llvm::DINode::DIFlags flags) {
+  uint32_t rawFlags = static_cast<uint32_t>(flags);
+  uint32_t knownFlags = 0;
+  for (unsigned bit = 0; bit < 32; ++bit) {
+    uint32_t mask = uint32_t(1) << bit;
+    if ((rawFlags & mask) && symbolizeDIFlags(mask))
+      knownFlags |= mask;
+  }
+  return *symbolizeDIFlags(knownFlags);
 }
 
 DISubprogramAttr DebugImporter::translateImpl(llvm::DISubprogram *node) {
@@ -240,32 +507,26 @@ DISubprogramAttr DebugImporter::translateImpl(llvm::DISubprogram *node) {
   if (llvm::is_contained(retainedNodes, nullptr))
     retainedNodes.clear();
 
-  SmallVector<DINodeAttr> annotations;
-  // We currently only support `string` values for annotations on the MLIR side.
-  // Theoretically we could support other primitives, but LLVM is not using
-  // other types in practice.
-  if (llvm::DINodeArray rawAnns = node->getAnnotations(); rawAnns) {
-    for (size_t i = 0, e = rawAnns->getNumOperands(); i < e; ++i) {
-      const llvm::MDTuple *tuple = cast<llvm::MDTuple>(rawAnns->getOperand(i));
-      if (tuple->getNumOperands() != 2)
-        continue;
-      const llvm::MDString *name = cast<llvm::MDString>(tuple->getOperand(0));
-      const llvm::MDString *value =
-          dyn_cast<llvm::MDString>(tuple->getOperand(1));
-      if (name && value) {
-        annotations.push_back(DIAnnotationAttr::get(
-            context, StringAttr::get(context, name->getString()),
-            StringAttr::get(context, value->getString())));
-      }
-    }
-  }
+  SmallVector<DINodeAttr> annotations =
+      translateAnnotations(node->getAnnotations());
 
-  return DISubprogramAttr::get(context, id, translate(node->getUnit()), scope,
-                               getStringAttrOrNull(node->getRawName()),
-                               getStringAttrOrNull(node->getRawLinkageName()),
-                               translate(node->getFile()), node->getLine(),
-                               node->getScopeLine(), *subprogramFlags, type,
-                               retainedNodes, annotations);
+  // A member function's definition points at its declaration in the class.
+  // Without it, DWARF emission places the definition inside the class, which
+  // can be in another compile unit than the function's code.
+  DISubprogramAttr declaration = translate(node->getDeclaration());
+  if (node->getDeclaration() && !declaration)
+    return nullptr;
+
+  return DISubprogramAttr::get(
+      context, id, translate(node->getUnit()), scope,
+      getStringAttrOrNull(node->getRawName()),
+      getStringAttrOrNull(node->getRawLinkageName()),
+      translate(node->getFile()), node->getLine(), node->getScopeLine(),
+      translateKnownDIFlags(node->getFlags()), *subprogramFlags, type,
+      retainedNodes, annotations, node->getKeyInstructionsEnabled(),
+      declaration, translateNodes(node->getTemplateParams().get()),
+      translate(node->getContainingType()), node->getVirtualIndex(),
+      node->getThisAdjustment(), translateNodes(node->getThrownTypes().get()));
 }
 
 DISubrangeAttr DebugImporter::translateImpl(llvm::DISubrange *node) {
@@ -350,7 +611,9 @@ DebugImporter::translateImpl(llvm::DISubroutineType *node) {
   // Return nullptr if any of the types is invalid.
   if (llvm::is_contained(types, nullptr))
     return nullptr;
-  return DISubroutineTypeAttr::get(context, node->getCC(), types);
+  return DISubroutineTypeAttr::get(
+      context, node->getCC(),
+      symbolizeDIFlags(node->getFlags()).value_or(DIFlags::Zero), types);
 }
 
 DITypeAttr DebugImporter::translateImpl(llvm::DIType *node) {
@@ -360,6 +623,28 @@ DITypeAttr DebugImporter::translateImpl(llvm::DIType *node) {
 DINodeAttr DebugImporter::translate(llvm::DINode *node) {
   if (!node)
     return nullptr;
+
+  if (flatCompositeTypes)
+    if (auto *composite = dyn_cast<llvm::DICompositeType>(node)) {
+      if (composite != definingComposite) {
+        // An array whose base type has no translation has none either, so no
+        // `rec_self` attribute may name it. An array reached again from its
+        // own base type is named without a second check.
+        if (composite->getTag() == llvm::dwarf::DW_TAG_array_type &&
+            arraysBeingChecked.insert(composite).second) {
+          bool hasBaseType = translate(composite->getBaseType()) != nullptr;
+          arraysBeingChecked.erase(composite);
+          if (!hasBaseType)
+            return nullptr;
+        }
+        namedComposites.insert(composite);
+        return cast<DINodeAttr>(
+            DICompositeTypeAttr::getRecSelf(getOrCreateRecId(composite)));
+      }
+      // Translate the definition in full; references to the type from inside
+      // it become `rec_self` attributes.
+      definingComposite = nullptr;
+    }
 
   // Check for a cached instance.
   auto cacheEntry = cache.lookupOrInit(node);
@@ -377,6 +662,12 @@ DINodeAttr DebugImporter::translate(llvm::DINode *node) {
     if (auto *casted = dyn_cast<llvm::DICompositeType>(node))
       return translateImpl(casted);
     if (auto *casted = dyn_cast<llvm::DIDerivedType>(node))
+      return translateImpl(casted);
+    if (auto *casted = dyn_cast<llvm::DIEnumerator>(node))
+      return translateImpl(casted);
+    if (auto *casted = dyn_cast<llvm::DITemplateTypeParameter>(node))
+      return translateImpl(casted);
+    if (auto *casted = dyn_cast<llvm::DITemplateValueParameter>(node))
       return translateImpl(casted);
     if (auto *casted = dyn_cast<llvm::DIStringType>(node))
       return translateImpl(casted);
@@ -412,7 +703,7 @@ DINodeAttr DebugImporter::translate(llvm::DINode *node) {
     // If this node was repeated, lookup its recursive ID and assign it to the
     // base result.
     if (cacheEntry.wasRepeated()) {
-      DistinctAttr recId = nodeToRecId.lookup(node);
+      Attribute recId = nodeToRecId.lookup(node);
       auto recType = cast<DIRecursiveTypeAttrInterface>(attr);
       attr = cast<DINodeAttr>(recType.withRecId(recId));
     }
@@ -425,9 +716,9 @@ DINodeAttr DebugImporter::translate(llvm::DINode *node) {
 
 /// Get the `getRecSelf` constructor for the translated type of `node` if its
 /// translated DITypeAttr supports recursion. Otherwise, returns nullptr.
-static function_ref<DIRecursiveTypeAttrInterface(DistinctAttr)>
+static function_ref<DIRecursiveTypeAttrInterface(Attribute)>
 getRecSelfConstructor(llvm::DINode *node) {
-  using CtorType = function_ref<DIRecursiveTypeAttrInterface(DistinctAttr)>;
+  using CtorType = function_ref<DIRecursiveTypeAttrInterface(Attribute)>;
   return TypeSwitch<llvm::DINode *, CtorType>(node)
       .Case([&](llvm::DICompositeType *) {
         return CtorType(DICompositeTypeAttr::getRecSelf);
@@ -445,13 +736,49 @@ std::optional<DINodeAttr> DebugImporter::createRecSelf(llvm::DINode *node) {
 
   // The original node may have already been assigned a recursive ID from
   // a different self-reference. Use that if possible.
-  DistinctAttr recId = nodeToRecId.lookup(node);
-  if (!recId) {
-    recId = DistinctAttr::create(UnitAttr::get(context));
-    nodeToRecId[node] = recId;
-  }
-  DIRecursiveTypeAttrInterface recSelf = recSelfCtor(recId);
+  DIRecursiveTypeAttrInterface recSelf = recSelfCtor(getOrCreateRecId(node));
   return cast<DINodeAttr>(recSelf);
+}
+
+bool DebugImporter::isNamedByIdentifier(llvm::DINode *node) const {
+  auto *composite = dyn_cast<llvm::DICompositeType>(node);
+  return flatCompositeTypes && composite && composite->getRawIdentifier();
+}
+
+Attribute DebugImporter::getOrCreateRecId(llvm::DINode *node) {
+  Attribute &recId = nodeToRecId[node];
+  if (recId)
+    return recId;
+  if (isNamedByIdentifier(node)) {
+    // A declaration is named apart from the definition, which it must not
+    // stand in for. So is a copy with a tag other than struct (a class that
+    // another unit declares as a struct, say), which LTO's ODR type uniquing
+    // keeps as a type of its own.
+    auto *composite = cast<llvm::DICompositeType>(node);
+    SmallString<64> name(composite->getIdentifier());
+    if (composite->getTag() != llvm::dwarf::DW_TAG_structure_type)
+      name.append({" ", llvm::dwarf::TagString(composite->getTag())});
+    if (composite->isForwardDecl())
+      name.append(" (declaration)");
+    recId = StringAttr::get(context, name);
+  } else {
+    recId = DistinctAttr::create(UnitAttr::get(context));
+  }
+  return recId;
+}
+
+SmallVector<Attribute> DebugImporter::translateCompositeTypes() {
+  SmallVector<Attribute> types;
+  // Translating a type names more of them, which are translated in turn.
+  for (size_t i = 0; i < namedComposites.size(); ++i) {
+    llvm::DICompositeType *node = namedComposites[i];
+    definingComposite = node;
+    auto type = dyn_cast_or_null<DICompositeTypeAttr>(translate(node));
+    definingComposite = nullptr;
+    if (type)
+      types.push_back(type.withRecId(getOrCreateRecId(node)));
+  }
+  return types;
 }
 
 //===----------------------------------------------------------------------===//
@@ -463,8 +790,9 @@ Location DebugImporter::translateLoc(llvm::DILocation *loc) {
     return UnknownLoc::get(context);
 
   // Get the file location of the instruction.
-  Location result = FileLineColLoc::get(context, loc->getFilename(),
-                                        loc->getLine(), loc->getColumn());
+  Location result = FileLineColLoc::get(
+      context, compactLocations ? StringRef() : loc->getFilename(),
+      loc->getLine(), loc->getColumn());
 
   // Add scope information.
   assert(loc->getScope() && "expected non-null scope");
@@ -472,8 +800,24 @@ Location DebugImporter::translateLoc(llvm::DILocation *loc) {
                                           context);
 
   // Add call site information, if available.
-  if (llvm::DILocation *inlinedAt = loc->getInlinedAt())
-    result = CallSiteLoc::get(result, translateLoc(inlinedAt));
+  if (llvm::DILocation *inlinedAt = loc->getInlinedAt()) {
+    Location caller = translateLoc(inlinedAt);
+    // Each inlined copy has its own distinct call site, even when two copies
+    // are inlined at one position. Fusing the caller with one distinct id per
+    // call site keeps the copies apart; the exporter turns the id back into a
+    // distinct call site.
+    if (inlinedAt->isDistinct()) {
+      DistinctAttr &id = inlinedAtIds[inlinedAt];
+      if (!id)
+        id = DistinctAttr::create(UnitAttr::get(context));
+      caller = FusedLoc::get({caller}, id, context);
+    }
+    result = CallSiteLoc::get(result, caller);
+  }
+
+  if (DictionaryAttr sourceAtomMetadata = getSourceAtomMetadataAttr(
+          context, loc->getAtomGroup(), loc->getAtomRank()))
+    result = FusedLoc::get({result}, sourceAtomMetadata, context);
 
   return result;
 }

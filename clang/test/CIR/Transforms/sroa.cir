@@ -1,0 +1,250 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-sroa{refuse-unsplit-copies=false whole-copy-slices=false}))' -o - | FileCheck %s
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-sroa{refuse-unsplit-copies=false whole-copy-slices=false},cir-structured-mem2reg))' -o - | FileCheck %s --check-prefix=MEM2REG
+//
+// The rules of cir-sroa are off here: this file tests how locals split;
+// sroa-rules.cir tests the rules.
+//
+// cir-sroa splits record and array slots into one slot per member that the
+// function reaches, when each use of the slot names a member at a constant
+// index.
+
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!u64i = !cir.int<u, 64>
+!void = !cir.void
+!rec_P = !cir.record<struct "P" {!s32i, !s32i}>
+!rec_Q = !cir.record<struct "Q" {!rec_P, !s64i}>
+!rec_K = !cir.record<struct "K" packed {!s8i, !s32i}>
+!rec_U = !cir.record<union "U" {!s32i, !cir.float}>
+module {
+  cir.func private @use(!s32i)
+  cir.func private @usePtr(!cir.ptr<!s32i>)
+  cir.func private @useP(!cir.ptr<!rec_P>)
+
+  // Each member gets its own slot and lifetime markers.
+  // CHECK-LABEL: cir.func @members(
+  // CHECK-NEXT:    %[[X:.*]] = cir.alloca !s32i, !cir.ptr<!s32i>, ["p.x"] {alignment = 4 : i64}
+  // CHECK-NEXT:    %[[Y:.*]] = cir.alloca !s32i, !cir.ptr<!s32i>, ["p.y"] {alignment = 4 : i64}
+  // CHECK-NEXT:    cir.lifetime.start %[[X]]
+  // CHECK-NEXT:    cir.lifetime.start %[[Y]]
+  // CHECK-NEXT:    cir.store %arg0, %[[X]]
+  // CHECK-NEXT:    cir.store %arg0, %[[Y]]
+  // CHECK-NEXT:    %[[V:.*]] = cir.load %[[X]]
+  // CHECK-NEXT:    cir.lifetime.end %[[X]]
+  // CHECK-NEXT:    cir.lifetime.end %[[Y]]
+  // CHECK-NEXT:    cir.return %[[V]]
+  // MEM2REG-LABEL: cir.func @members(
+  // MEM2REG-NOT:     cir.alloca
+  // MEM2REG:         cir.return %arg0
+  cir.func @members(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 4 : i64}
+    cir.lifetime.start %0 : !cir.ptr<!rec_P>
+    %1 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %arg0, %1 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.get_member %0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %arg0, %2 : !s32i, !cir.ptr<!s32i>
+    %3 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %4 = cir.load %3 : !cir.ptr<!s32i>, !s32i
+    cir.lifetime.end %0 : !cir.ptr<!rec_P>
+    cir.return %4 : !s32i
+  }
+
+  // A copy of the whole slot becomes a copy of each member, at the
+  // alignment the member has in the other record.
+  // CHECK-LABEL: cir.func @copies(
+  // CHECK-NEXT:    %[[X:.*]] = cir.alloca !s32i, !cir.ptr<!s32i>, ["p.0"] {alignment = 8 : i64}
+  // CHECK-NEXT:    %[[Y:.*]] = cir.alloca !s32i, !cir.ptr<!s32i>, ["p.y"] {alignment = 4 : i64}
+  // CHECK-NEXT:    %[[SX:.*]] = cir.get_member %arg0[0] {name = "0"}
+  // CHECK-NEXT:    cir.copy %[[SX]] to %[[X]] {dst_alignment = 8 : i64, src_alignment = 8 : i64} : !cir.ptr<!s32i>
+  // CHECK-NEXT:    %[[SY:.*]] = cir.get_member %arg0[1] {name = "y"}
+  // CHECK-NEXT:    cir.copy %[[SY]] to %[[Y]] {dst_alignment = 4 : i64, src_alignment = 4 : i64} : !cir.ptr<!s32i>
+  // CHECK-NEXT:    %[[V:.*]] = cir.load %[[Y]]
+  // CHECK-NEXT:    %[[DX:.*]] = cir.get_member %arg1[0] {name = "0"}
+  // CHECK-NEXT:    cir.copy %[[X]] to %[[DX]] {dst_alignment = 4 : i64, src_alignment = 8 : i64} : !cir.ptr<!s32i>
+  // CHECK-NEXT:    %[[DY:.*]] = cir.get_member %arg1[1] {name = "y"}
+  // CHECK-NEXT:    cir.copy %[[Y]] to %[[DY]] {dst_alignment = 4 : i64, src_alignment = 4 : i64} : !cir.ptr<!s32i>
+  // CHECK-NEXT:    cir.return %[[V]]
+  // MEM2REG-LABEL: cir.func @copies(
+  // MEM2REG-NOT:     cir.alloca
+  // MEM2REG:         %[[SX:.*]] = cir.get_member %arg0[0]
+  // MEM2REG-NEXT:    %[[X:.*]] = cir.load align(8) %[[SX]]
+  // MEM2REG:         %[[Y:.*]] = cir.load align(4)
+  // MEM2REG:         cir.store align(4) %[[X]]
+  // MEM2REG:         cir.store align(4) %[[Y]]
+  // MEM2REG:         cir.return %[[Y]]
+  cir.func @copies(%arg0: !cir.ptr<!rec_P>, %arg1: !cir.ptr<!rec_P>) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 8 : i64}
+    cir.copy %arg0 to %0 {dst_alignment = 8 : i64, src_alignment = 8 : i64} : !cir.ptr<!rec_P>
+    %1 = cir.get_member %0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %2 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    cir.copy %0 to %arg1 : !cir.ptr<!rec_P>
+    cir.return %2 : !s32i
+  }
+
+  // A memset of the whole slot to zero stores zero in each member.
+  // CHECK-LABEL: cir.func @zeroed(
+  // CHECK-NEXT:    %[[X:.*]] = cir.alloca !s32i, !cir.ptr<!s32i>, ["p.x", init]
+  // CHECK-NEXT:    %[[Y:.*]] = cir.alloca !s32i, !cir.ptr<!s32i>, ["p.1", init]
+  // CHECK-NOT:     cir.libc.memset
+  // CHECK:         cir.const #cir.int<8> : !u64i
+  // CHECK-NEXT:    cir.const #cir.int<0> : !s32i
+  // CHECK-NEXT:    %[[Z:.*]] = cir.const #cir.int<0> : !s32i
+  // CHECK-NEXT:    cir.store %[[Z]], %[[X]]
+  // CHECK-NEXT:    %[[Z2:.*]] = cir.const #cir.int<0> : !s32i
+  // CHECK-NEXT:    cir.store %[[Z2]], %[[Y]]
+  cir.func @zeroed(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init] {alignment = 4 : i64}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_P> -> !cir.ptr<!void>
+    %2 = cir.const #cir.int<8> : !u64i
+    %3 = cir.const #cir.int<0> : !s32i
+    cir.libc.memset %2 bytes from %1 set to %3 : !cir.ptr<!void>, !s32i, !u64i
+    %4 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %5 = cir.load %4 : !cir.ptr<!s32i>, !s32i
+    cir.return %5 : !s32i
+  }
+
+  // A memset to another byte keeps the slot whole.
+  // CHECK-LABEL: cir.func @memset_nonzero(
+  // CHECK-NEXT:    cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init]
+  // CHECK:         cir.libc.memset
+  cir.func @memset_nonzero(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init] {alignment = 4 : i64}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_P> -> !cir.ptr<!void>
+    %2 = cir.const #cir.int<8> : !u64i
+    %3 = cir.const #cir.int<1> : !s32i
+    cir.libc.memset %2 bytes from %1 set to %3 : !cir.ptr<!void>, !s32i, !u64i
+    %4 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %5 = cir.load %4 : !cir.ptr<!s32i>, !s32i
+    cir.return %5 : !s32i
+  }
+
+  // A member record splits again; members no one reaches get no slot.
+  // CHECK-LABEL: cir.func @nested(
+  // CHECK-NEXT:    %[[Y:.*]] = cir.alloca !s32i, !cir.ptr<!s32i>, ["q.a.y"] {alignment = 4 : i64}
+  // CHECK-NEXT:    cir.store %arg0, %[[Y]]
+  cir.func @nested(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_Q, !cir.ptr<!rec_Q>, ["q"] {alignment = 8 : i64}
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_Q> -> !cir.ptr<!rec_P>
+    %2 = cir.get_member %1[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %arg0, %2 : !s32i, !cir.ptr<!s32i>
+    %3 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    cir.return %3 : !s32i
+  }
+
+  // An element at a constant index gets its own slot.
+  // CHECK-LABEL: cir.func @array(
+  // CHECK-NEXT:    %[[E:.*]] = cir.alloca !s32i, !cir.ptr<!s32i>, ["a.3"] {alignment = 4 : i64}
+  // CHECK-NOT:     cir.get_element
+  // CHECK:         cir.store %arg0, %[[E]]
+  cir.func @array(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !cir.array<!s32i x 4>, !cir.ptr<!cir.array<!s32i x 4>>, ["a"] {alignment = 16 : i64}
+    %1 = cir.const #cir.int<3> : !s32i
+    %2 = cir.get_element %0[%1 : !s32i] : !cir.ptr<!cir.array<!s32i x 4>> -> !cir.ptr<!s32i>
+    cir.store %arg0, %2 : !s32i, !cir.ptr<!s32i>
+    %3 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    cir.return %3 : !s32i
+  }
+
+  // An element at a variable index keeps the array whole.
+  // CHECK-LABEL: cir.func @array_dynamic(
+  // CHECK-NEXT:    cir.alloca !cir.array<!s32i x 4>
+  cir.func @array_dynamic(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !cir.array<!s32i x 4>, !cir.ptr<!cir.array<!s32i x 4>>, ["a"] {alignment = 4 : i64}
+    %1 = cir.get_element %0[%arg0 : !s32i] : !cir.ptr<!cir.array<!s32i x 4>> -> !cir.ptr<!s32i>
+    cir.store %arg0, %1 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    cir.return %2 : !s32i
+  }
+
+  // A load of the whole record keeps the slot whole: before
+  // CallConvLowering the value may be coerced through the slot.
+  // CHECK-LABEL: cir.func @whole_load(
+  // CHECK-NEXT:    cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"]
+  cir.func @whole_load(%arg0: !s32i) -> !rec_P {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %arg0, %1 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.load %0 : !cir.ptr<!rec_P>, !rec_P
+    cir.return %2 : !rec_P
+  }
+
+  // A member address that escapes keeps the slot whole.
+  // CHECK-LABEL: cir.func @escapes(
+  // CHECK-NEXT:    cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"]
+  cir.func @escapes(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %arg0, %1 : !s32i, !cir.ptr<!s32i>
+    cir.call @usePtr(%1) : (!cir.ptr<!s32i>) -> ()
+    %2 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    cir.return %2 : !s32i
+  }
+
+  // A union stays whole.
+  // CHECK-LABEL: cir.func @union_slot(
+  // CHECK-NEXT:    cir.alloca !rec_U, !cir.ptr<!rec_U>, ["u"]
+  cir.func @union_slot(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_U, !cir.ptr<!rec_U>, ["u"] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "i"} : !cir.ptr<!rec_U> -> !cir.ptr<!s32i>
+    cir.store %arg0, %1 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    cir.return %2 : !s32i
+  }
+
+  // A member of a packed record gets at least its own alignment.
+  // CHECK-LABEL: cir.func @packed(
+  // CHECK-NEXT:    cir.alloca !s32i, !cir.ptr<!s32i>, ["k.v"] {alignment = 4 : i64}
+  cir.func @packed(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_K, !cir.ptr<!rec_K>, ["k"] {alignment = 1 : i64}
+    %1 = cir.get_member %0[1] {name = "v"} : !cir.ptr<!rec_K> -> !cir.ptr<!s32i>
+    cir.store align(1) %arg0, %1 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.load align(1) %1 : !cir.ptr<!s32i>, !s32i
+    cir.return %2 : !s32i
+  }
+
+  // A variable that the alloca records or that cir.debug.declare declares
+  // describes each member's slot with a fragment. A pointer variable that
+  // held the slot's address is optimized out.
+  // CHECK-LABEL: cir.func @debug(
+  // CHECK-NEXT:    %[[P:.*]] = cir.alloca !s32i, !cir.ptr<!s32i>, ["p.y"] {alignment = 4 : i64, cir.debug_local = "p", cir.debug_local_expr = #llvm.di_expression<[DW_OP_LLVM_fragment(32, 32)]>, cir.debug_local_loc = #loc}
+  // CHECK-NEXT:    %[[D:.*]] = cir.alloca !s32i, !cir.ptr<!s32i>, ["d.x"] {alignment = 4 : i64}
+  // CHECK-NEXT:    cir.debug.declare %[[D]] {locationExpr = #llvm.di_expression<[DW_OP_LLVM_fragment(0, 32)]>, varInfo = "d"} : !cir.ptr<!s32i>
+  // CHECK-NEXT:    %[[POISON:.*]] = cir.const #cir.poison : !cir.ptr<!rec_P>
+  // CHECK-NEXT:    cir.debug.value %[[POISON]] {varInfo = "ptr"} : !cir.ptr<!rec_P>
+  cir.func @debug(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 4 : i64, cir.debug_local = "p", cir.debug_local_loc = loc("t.cpp":3:7)}
+    %1 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["d"] {alignment = 4 : i64}
+    cir.debug.declare %1 {varInfo = "d"} : !cir.ptr<!rec_P>
+    cir.debug.value %1 {varInfo = "ptr"} : !cir.ptr<!rec_P>
+    %2 = cir.get_member %0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %arg0, %2 : !s32i, !cir.ptr<!s32i>
+    %3 = cir.get_member %1[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %arg0, %3 : !s32i, !cir.ptr<!s32i>
+    %4 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    %5 = cir.load %3 : !cir.ptr<!s32i>, !s32i
+    %6 = cir.binop(add, %4, %5) : !s32i
+    cir.return %6 : !s32i
+  }
+
+  // A bitcast of the slot that only markers use goes with the slot; the
+  // markers mark each member's slot.
+  // CHECK-LABEL: cir.func @bitcast_marker(
+  // CHECK-NEXT:    %[[X:.*]] = cir.alloca !s32i, !cir.ptr<!s32i>, ["p.x"]
+  // CHECK-NOT:     cir.cast
+  // CHECK:         cir.lifetime.start %[[X]] : !cir.ptr<!s32i>
+  // CHECK:         cir.lifetime.end %[[X]] : !cir.ptr<!s32i>
+  // MEM2REG-LABEL: cir.func @bitcast_marker(
+  // MEM2REG-NOT:     cir.alloca
+  // MEM2REG:         cir.return %arg0
+  cir.func @bitcast_marker(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 4 : i64}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_P> -> !cir.ptr<!void>
+    cir.lifetime.start %1 : !cir.ptr<!void>
+    %2 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %arg0, %2 : !s32i, !cir.ptr<!s32i>
+    %3 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    cir.lifetime.end %1 : !cir.ptr<!void>
+    cir.return %3 : !s32i
+  }
+}

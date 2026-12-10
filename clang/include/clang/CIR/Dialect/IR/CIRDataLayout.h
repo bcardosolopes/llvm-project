@@ -15,6 +15,7 @@
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "clang/CIR/Dialect/IR/CIRTypes.h"
+#include "llvm/IR/DataLayout.h"
 
 namespace cir {
 
@@ -24,6 +25,9 @@ class CIRDataLayout {
   // This is starting with the minimum functionality needed for code that is
   // being upstreamed. Additional methods and members will be added as needed.
   bool bigEndian = false;
+
+  /// Aggregate alignment data.
+  llvm::DataLayout::PrimitiveSpec RecordAlignment;
 
 public:
   mlir::DataLayout layout;
@@ -41,6 +45,10 @@ public:
 
   llvm::Align getABITypeAlign(mlir::Type ty) const {
     return getAlignment(ty, true);
+  }
+
+  llvm::Align getPrefTypeAlign(mlir::Type ty) const {
+    return getAlignment(ty, false);
   }
 
   /// Returns the maximum number of bytes that may be overwritten by
@@ -95,6 +103,16 @@ public:
                              false);
   }
 };
+
+/// Adds the vector alignments of an LLVM data layout string
+/// (`v<size>:<abi>:<pref>`; armv7 aligns 128-bit vectors to 8) to a dl_spec,
+/// which the import of the layout into MLIR drops. Each goes in as an entry
+/// keyed by a vector of bytes of that size, which cir::VectorType's layout
+/// reads, so that record layout and lowering agree on where a vector member
+/// goes.
+mlir::DataLayoutSpecInterface
+addVectorAlignments(mlir::DataLayoutSpecInterface spec,
+                    llvm::StringRef llvmLayout);
 
 } // namespace cir
 

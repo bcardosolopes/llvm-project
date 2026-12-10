@@ -1,0 +1,189 @@
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir-loop-opt{transforms=parallel})' \
+// RUN:   | FileCheck %s
+//
+// Verifies LoopAnalysis recognizes:
+// 1. A loop-invariant pointer loaded once outside all loops/unstructured CF
+//    (e.g. a hoisted `std::span`/`cuda::std::span`/`folly::Range` data pointer
+//    or struct-member pointer) as `BaseKind::Pointer` keyed on its SSA result:
+//    - Positive: in-place `p[i] = p[i] * alpha` marks `parallel = true`.
+//    - Negative 1: two distinct `cir.load` ops of the same holder (e.g. across
+//      a span reassignment) have distinct SSA roots -> NOT marked parallel.
+//    - Negative 2: a pointer loaded inside an outer loop (`rows[r][r]`) stays
+//      `BaseKind::Unknown` -> NOT marked parallel.
+//    - Negative 3: loop-carried dependence (`p[i] = p[i - 1]`) -> NOT parallel.
+// 2. `cir.assume_aligned`, `cir.assume_separate_storage`, and
+//    `cir.assume_dereferenceable`:
+//    - Positive: `cir.assume_aligned` forwards pointer base and stays memory-
+//      free, so an aligned in-place loop marks `parallel = true`.
+
+!s64i = !cir.int<s, 64>
+!f32 = !cir.float
+!span = !cir.record<struct "Span" {!cir.ptr<!f32>, !s64i}>
+
+module {
+  // 1. Positive: single hoisted span/struct data pointer load -> parallel!
+  // CHECK-LABEL: cir.func dso_local @pos_hoisted_span_ptr
+  // CHECK: cir.for : cond
+  // CHECK: loopHint = {parallel = true}
+  cir.func dso_local @pos_hoisted_span_ptr(%sp: !cir.ptr<!span>, %n: !s64i, %alpha: !f32) {
+    %i = cir.alloca !s64i, !cir.ptr<!s64i>, ["i", init] {alignment = 8 : i64}
+    %zero = cir.const #cir.int<0> : !s64i
+    cir.store %zero, %i : !s64i, !cir.ptr<!s64i>
+    %fld = cir.get_member %sp[0] {name = "__data_"} : !cir.ptr<!span> -> !cir.ptr<!cir.ptr<!f32>>
+    %data = cir.load %fld : !cir.ptr<!cir.ptr<!f32>>, !cir.ptr<!f32>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %cmp = cir.cmp(lt, %iv, %n) : !s64i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %p = cir.ptr_stride %data, %iv : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+      %v = cir.load %p : !cir.ptr<!f32>, !f32
+      %prod = cir.binop(mul, %v, %alpha) : !f32
+      cir.store %prod, %p : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %one = cir.const #cir.int<1> : !s64i
+      %next = cir.binop(add, %iv, %one) nsw : !s64i
+      cir.store %next, %i : !s64i, !cir.ptr<!s64i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 2. Positive: `cir.assume_aligned` + `cir.assume_separate_storage` -> parallel!
+  // CHECK-LABEL: cir.func dso_local @pos_assume_aligned_loop
+  // CHECK: cir.for : cond
+  // CHECK: loopHint = {parallel = true}
+  cir.func dso_local @pos_assume_aligned_loop(%raw: !cir.ptr<!f32>, %n: !s64i, %alpha: !f32) {
+    %i = cir.alloca !s64i, !cir.ptr<!s64i>, ["i", init] {alignment = 8 : i64}
+    %loc = cir.alloca !f32, !cir.ptr<!f32>, ["loc", init] {alignment = 4 : i64}
+    %zero = cir.const #cir.int<0> : !s64i
+    cir.store %zero, %i : !s64i, !cir.ptr<!s64i>
+    cir.store %alpha, %loc : !f32, !cir.ptr<!f32>
+    %p_void = cir.cast bitcast %raw : !cir.ptr<!f32> -> !cir.ptr<!cir.void>
+    %a_void = cir.cast bitcast %loc : !cir.ptr<!f32> -> !cir.ptr<!cir.void>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %cmp = cir.cmp(lt, %iv, %n) : !s64i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      cir.assume_separate_storage %p_void, %a_void : !cir.ptr<!cir.void>
+      %aligned = cir.assume_aligned %raw alignment 32 : !cir.ptr<!f32>
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %el = cir.ptr_stride %aligned, %iv : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+      %v = cir.load %el : !cir.ptr<!f32>, !f32
+      %s = cir.load %loc : !cir.ptr<!f32>, !f32
+      %prod = cir.binop(mul, %v, %s) : !f32
+      cir.store %prod, %el : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %one = cir.const #cir.int<1> : !s64i
+      %next = cir.binop(add, %iv, %one) nsw : !s64i
+      cir.store %next, %i : !s64i, !cir.ptr<!s64i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 3. Negative: two distinct loads of the same span holder across a write
+  //    produce distinct SSA values -> conservatively aliased -> NOT parallel!
+  // CHECK-LABEL: cir.func dso_local @neg_two_distinct_loads
+  // CHECK: cir.for : cond
+  // CHECK-NOT: parallel = true
+  // CHECK: cir.return
+  cir.func dso_local @neg_two_distinct_loads(%sp: !cir.ptr<!span>, %other: !cir.ptr<!f32>, %n: !s64i) {
+    %i = cir.alloca !s64i, !cir.ptr<!s64i>, ["i", init] {alignment = 8 : i64}
+    %zero = cir.const #cir.int<0> : !s64i
+    cir.store %zero, %i : !s64i, !cir.ptr<!s64i>
+    %fld = cir.get_member %sp[0] {name = "__data_"} : !cir.ptr<!span> -> !cir.ptr<!cir.ptr<!f32>>
+    %p1 = cir.load %fld : !cir.ptr<!cir.ptr<!f32>>, !cir.ptr<!f32>
+    cir.store %other, %fld : !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>
+    %p2 = cir.load %fld : !cir.ptr<!cir.ptr<!f32>>, !cir.ptr<!f32>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %cmp = cir.cmp(lt, %iv, %n) : !s64i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %src = cir.ptr_stride %p2, %iv : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+      %dst = cir.ptr_stride %p1, %iv : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+      %v = cir.load %src : !cir.ptr<!f32>, !f32
+      cir.store %v, %dst : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %one = cir.const #cir.int<1> : !s64i
+      %next = cir.binop(add, %iv, %one) nsw : !s64i
+      cir.store %next, %i : !s64i, !cir.ptr<!s64i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 4. Negative: pointer loaded inside a loop (`rows[r][r]`) stays Unknown!
+  // CHECK-LABEL: cir.func dso_local @neg_load_inside_loop
+  // CHECK: cir.for : cond
+  // CHECK-NOT: parallel = true
+  // CHECK: cir.return
+  cir.func dso_local @neg_load_inside_loop(%rows: !cir.ptr<!cir.ptr<!f32>>, %n: !s64i, %alpha: !f32) {
+    %r = cir.alloca !s64i, !cir.ptr<!s64i>, ["r", init] {alignment = 8 : i64}
+    %zero = cir.const #cir.int<0> : !s64i
+    cir.store %zero, %r : !s64i, !cir.ptr<!s64i>
+    cir.for : cond {
+      %iv = cir.load %r : !cir.ptr<!s64i>, !s64i
+      %cmp = cir.cmp(lt, %iv, %n) : !s64i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %r : !cir.ptr<!s64i>, !s64i
+      %rp = cir.ptr_stride %rows, %iv : (!cir.ptr<!cir.ptr<!f32>>, !s64i) -> !cir.ptr<!cir.ptr<!f32>>
+      %row = cir.load %rp : !cir.ptr<!cir.ptr<!f32>>, !cir.ptr<!f32>
+      %el = cir.ptr_stride %row, %iv : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+      %v = cir.load %el : !cir.ptr<!f32>, !f32
+      %prod = cir.binop(mul, %v, %alpha) : !f32
+      cir.store %prod, %el : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %r : !cir.ptr<!s64i>, !s64i
+      %one = cir.const #cir.int<1> : !s64i
+      %next = cir.binop(add, %iv, %one) nsw : !s64i
+      cir.store %next, %r : !s64i, !cir.ptr<!s64i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 5. Negative: loop-carried dependence `p[i] = p[i - 1]` -> NOT parallel!
+  // CHECK-LABEL: cir.func dso_local @neg_carried_dep
+  // CHECK: cir.for : cond
+  // CHECK-NOT: parallel = true
+  // CHECK: cir.return
+  cir.func dso_local @neg_carried_dep(%sp: !cir.ptr<!span>, %n: !s64i) {
+    %i = cir.alloca !s64i, !cir.ptr<!s64i>, ["i", init] {alignment = 8 : i64}
+    %one = cir.const #cir.int<1> : !s64i
+    cir.store %one, %i : !s64i, !cir.ptr<!s64i>
+    %fld = cir.get_member %sp[0] {name = "__data_"} : !cir.ptr<!span> -> !cir.ptr<!cir.ptr<!f32>>
+    %data = cir.load %fld : !cir.ptr<!cir.ptr<!f32>>, !cir.ptr<!f32>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %cmp = cir.cmp(lt, %iv, %n) : !s64i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %im1 = cir.binop(sub, %iv, %one) nsw : !s64i
+      %src = cir.ptr_stride %data, %im1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+      %dst = cir.ptr_stride %data, %iv : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+      %v = cir.load %src : !cir.ptr<!f32>, !f32
+      cir.store %v, %dst : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %next = cir.binop(add, %iv, %one) nsw : !s64i
+      cir.store %next, %i : !s64i, !cir.ptr<!s64i>
+      cir.yield
+    }
+    cir.return
+  }
+}

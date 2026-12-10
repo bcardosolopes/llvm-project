@@ -1,0 +1,75 @@
+// RUN: cir-opt %s -cir-canonicalize -o - | FileCheck %s
+// RUN: cir-opt %s -cir-to-llvm -o - | FileCheck %s --check-prefix=LLVM
+//
+// `cir.complex.create` folds to a `#cir.const_complex` only when both parts
+// are integer or floating-point constants. Other constants, such as the
+// `#cir.undef` that mem2reg makes for a part read before it is written,
+// cannot be a part of one: the fold asserted on them, and without
+// assertions it made an invalid attribute that lowered to a wrong value.
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+module {
+  cir.global external @x = #cir.int<0> : !s32i
+
+  // CHECK-LABEL: cir.func @both_int(
+  // CHECK-NEXT:    %[[C:.*]] = cir.const #cir.const_complex<#cir.int<1> : !s32i, #cir.int<2> : !s32i> : !cir.complex<!s32i>
+  // CHECK-NEXT:    cir.return %[[C]]
+  // LLVM-LABEL:  llvm.func @both_int(
+  // LLVM:          %[[C:.*]] = llvm.mlir.constant([1 : i32, 2 : i32]) : !llvm.struct<(i32, i32)>
+  // LLVM-NEXT:     llvm.return %[[C]]
+  cir.func @both_int() -> !cir.complex<!s32i> {
+    %r = cir.const #cir.int<1> : !s32i
+    %i = cir.const #cir.int<2> : !s32i
+    %c = cir.complex.create %r, %i : !s32i -> !cir.complex<!s32i>
+    cir.return %c : !cir.complex<!s32i>
+  }
+
+  // CHECK-LABEL: cir.func @undef_imag(
+  // CHECK-DAG:     %[[R:.*]] = cir.const #cir.int<1> : !s32i
+  // CHECK-DAG:     %[[I:.*]] = cir.const #cir.undef : !s32i
+  // CHECK:         cir.complex.create %[[R]], %[[I]] : !s32i -> !cir.complex<!s32i>
+  // LLVM-LABEL:  llvm.func @undef_imag(
+  // LLVM-DAG:      %[[R:.*]] = llvm.mlir.constant(1 : i32) : i32
+  // LLVM-DAG:      %[[I:.*]] = llvm.mlir.undef : i32
+  // LLVM:          %[[A:.*]] = llvm.insertvalue %[[R]], %{{.*}}[0]
+  // LLVM-NEXT:     llvm.insertvalue %[[I]], %[[A]][1]
+  cir.func @undef_imag() -> !cir.complex<!s32i> {
+    %r = cir.const #cir.int<1> : !s32i
+    %i = cir.const #cir.undef : !s32i
+    %c = cir.complex.create %r, %i : !s32i -> !cir.complex<!s32i>
+    cir.return %c : !cir.complex<!s32i>
+  }
+
+  // CHECK-LABEL: cir.func @poison_real_fp(
+  // CHECK-DAG:     %[[R:.*]] = cir.const #cir.poison : !cir.double
+  // CHECK-DAG:     %[[I:.*]] = cir.const #cir.fp<2.000000e+00> : !cir.double
+  // CHECK:         cir.complex.create %[[R]], %[[I]] : !cir.double -> !cir.complex<!cir.double>
+  // LLVM-LABEL:  llvm.func @poison_real_fp(
+  // LLVM-DAG:      %[[R:.*]] = llvm.mlir.poison : f64
+  // LLVM-DAG:      %[[I:.*]] = llvm.mlir.constant(2.000000e+00 : f64) : f64
+  // LLVM:          %[[A:.*]] = llvm.insertvalue %[[R]], %{{.*}}[0]
+  // LLVM-NEXT:     llvm.insertvalue %[[I]], %[[A]][1]
+  cir.func @poison_real_fp() -> !cir.complex<!cir.double> {
+    %r = cir.const #cir.poison : !cir.double
+    %i = cir.const #cir.fp<2.0> : !cir.double
+    %c = cir.complex.create %r, %i : !cir.double -> !cir.complex<!cir.double>
+    cir.return %c : !cir.complex<!cir.double>
+  }
+
+  // An address as an integer part: before, it lowered to 0.
+  // CHECK-LABEL: cir.func @global_view_real(
+  // CHECK-DAG:     %[[R:.*]] = cir.const #cir.global_view<@x> : !s64i
+  // CHECK-DAG:     %[[I:.*]] = cir.const #cir.int<3> : !s64i
+  // CHECK:         cir.complex.create %[[R]], %[[I]] : !s64i -> !cir.complex<!s64i>
+  // LLVM-LABEL:  llvm.func @global_view_real(
+  // LLVM:          %[[P:.*]] = llvm.mlir.addressof @x : !llvm.ptr
+  // LLVM:          %[[R:.*]] = llvm.ptrtoint %[[P]] : !llvm.ptr to i64
+  // LLVM:          llvm.insertvalue %[[R]], %{{.*}}[0]
+  cir.func @global_view_real() -> !cir.complex<!s64i> {
+    %r = cir.const #cir.global_view<@x> : !s64i
+    %i = cir.const #cir.int<3> : !s64i
+    %c = cir.complex.create %r, %i : !s64i -> !cir.complex<!s64i>
+    cir.return %c : !cir.complex<!s64i>
+  }
+}

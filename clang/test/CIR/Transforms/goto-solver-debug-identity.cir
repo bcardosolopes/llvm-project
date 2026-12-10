@@ -1,0 +1,61 @@
+// RUN: cir-opt %s -cir-goto-solver -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: sed -e '/cir.debug/d' -e '/#cir.poison/d' %t.g.cir | cir-opt -o %t.g.stripped
+// RUN: sed -e '/cir.debug/d' %s | cir-opt -cir-goto-solver -o %t.n.cir
+// RUN: diff %t.g.stripped %t.n.cir
+//
+// cir-goto-solver makes the same code with and without debug ops (-g). A
+// block that begins with debug ops and then a label is not split before the
+// label: the debug ops move out of the block.
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func private @g(!s32i)
+
+  // The label's block has one predecessor, which only branches to it: the
+  // debug value moves in front of that branch.
+  // CHECK-LABEL: cir.func @one_predecessor(
+  // CHECK:       ^bb2:
+  // CHECK-NEXT:    cir.call @g(%arg0)
+  // CHECK-NEXT:    cir.debug.value %arg0 {varInfo = "x"} : !s32i
+  // CHECK-NEXT:    cir.br ^[[L:bb[0-9]+]]
+  // CHECK-NEXT:  ^[[L]]:
+  // CHECK-NEXT:    cir.call @g(%arg0)
+  cir.func @one_predecessor(%arg0: !s32i, %c: !cir.bool) {
+    cir.brcond %c ^bb1, ^bb2
+  ^bb1:
+    cir.goto "L"
+  ^bb2:
+    cir.call @g(%arg0) : (!s32i) -> ()
+    cir.br ^bb3
+  ^bb3:
+    cir.debug.value %arg0 {varInfo = "x"} : !s32i
+    cir.label "L"
+    cir.call @g(%arg0) : (!s32i) -> ()
+    cir.return
+  }
+
+  // With two predecessors there is no single place before the label for a
+  // debug value, and it goes. A declaration moves behind the label.
+  // CHECK-LABEL: cir.func @two_predecessors(
+  // CHECK:       ^bb4:
+  // CHECK-NEXT:    cir.debug.declare %0 {varInfo = "s"} : !cir.ptr<!s32i>
+  // CHECK-NEXT:    cir.call @g(%arg0)
+  // CHECK-NOT:     cir.debug.value
+  cir.func @two_predecessors(%arg0: !s32i, %c: !cir.bool, %d: !cir.bool) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["s"] {alignment = 4 : i64}
+    cir.brcond %c ^bb1, ^bb2
+  ^bb1:
+    cir.brcond %d ^bb3, ^bb4
+  ^bb2:
+    cir.br ^bb4
+  ^bb3:
+    cir.goto "L"
+  ^bb4:
+    cir.debug.value %arg0 {varInfo = "x"} : !s32i
+    cir.debug.declare %0 {varInfo = "s"} : !cir.ptr<!s32i>
+    cir.label "L"
+    cir.call @g(%arg0) : (!s32i) -> ()
+    cir.return
+  }
+}

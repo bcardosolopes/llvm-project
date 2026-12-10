@@ -1,0 +1,278 @@
+// RUN: cir-opt %s -cir-peephole -o %t.cir
+// RUN: FileCheck %s --input-file=%t.cir
+// RUN: cir-opt %s -cir-peephole -mlir-pass-statistics -o /dev/null 2>&1 | FileCheck %s --check-prefix=STATS
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-peephole),cir-hoist-allocas,cir-flatten-cfg)' --verify-each -o /dev/null
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-peephole{remarks=true}))' -o /dev/null 2>&1 | FileCheck %s --check-prefix=REMARK
+
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!u8i = !cir.int<u, 8>
+!u32i = !cir.int<u, 32>
+!rec_S = !cir.record<struct "S" {!s32i, !s32i}>
+#false = #cir.bool<false> : !cir.bool
+#true = #cir.bool<true> : !cir.bool
+
+module {
+  cir.func private @use(!s32i)
+  cir.func private @usep(!cir.ptr<!s32i>)
+  cir.func private @useb(!cir.bool)
+  cir.func private @use8(!s8i)
+  cir.func private @useu8(!u8i)
+
+  // The member address of an argument leaves both branches, where a value
+  // numbering pass then finds the two equal.
+  // CHECK-LABEL: cir.func @members(
+  // CHECK-NEXT:    %[[A:.*]] = cir.get_member %arg0[1]
+  // CHECK-NEXT:    %[[B:.*]] = cir.get_member %arg0[1]
+  // CHECK-NEXT:    cir.if %arg1 {
+  cir.func @members(%p: !cir.ptr<!rec_S>, %c: !cir.bool) {
+    cir.if %c {
+      %a = cir.get_member %p[1] {name = "b"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+      %v = cir.load %a : !cir.ptr<!s32i>, !s32i
+      cir.call @use(%v) : (!s32i) -> ()
+    } else {
+      %b = cir.get_member %p[1] {name = "b"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+      cir.call @usep(%b) : (!cir.ptr<!s32i>) -> ()
+    }
+    cir.return
+  }
+
+  // A load and a division stay in their branch; so does a member of a
+  // value defined in the branch.
+  // CHECK-LABEL: cir.func @stays(
+  // CHECK-NEXT:    cir.if %arg2 {
+  // CHECK-NEXT:      %[[L:.*]] = cir.load %arg0
+  // CHECK-NEXT:      cir.binop(div, %arg1, %[[L]])
+  cir.func @stays(%p: !cir.ptr<!s32i>, %x: !s32i, %c: !cir.bool) {
+    cir.if %c {
+      %v = cir.load %p : !cir.ptr<!s32i>, !s32i
+      %d = cir.binop(div, %x, %v) : !s32i
+      cir.call @use(%d) : (!s32i) -> ()
+    }
+    cir.return
+  }
+
+  // Values in a cleanup region stay there.
+  // CHECK-LABEL: cir.func @cleanup(
+  // CHECK:         cir.scope {
+  // CHECK:         } cleanup {
+  // CHECK-NEXT:      cir.get_member %arg0[0]
+  cir.func @cleanup(%p: !cir.ptr<!rec_S>) {
+    cir.scope {
+      cir.yield
+    } cleanup {
+      %a = cir.get_member %p[0] {name = "a"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+      cir.call @usep(%a) : (!cir.ptr<!s32i>) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // Casts: an extension and back is the value; an extension and a
+  // narrower truncation is one truncation; two truncations are one; a
+  // bitcast and back is the value.
+  // CHECK-LABEL: cir.func @casts(
+  // CHECK-NEXT:    %[[T:.*]] = cir.cast integral %arg1 : !s32i -> !s8i
+  // CHECK-NEXT:    %[[U:.*]] = cir.cast integral %arg1 : !s32i -> !u8i
+  // CHECK-NEXT:    cir.call @use(%arg1)
+  // CHECK-NEXT:    cir.call @usep(%arg0)
+  // CHECK-NEXT:    cir.call @use8(%[[T]])
+  // CHECK-NEXT:    cir.call @useu8(%[[U]])
+  cir.func @casts(%p: !cir.ptr<!s32i>, %x: !s32i) {
+    %e = cir.cast integral %x : !s32i -> !s64i
+    %b = cir.cast integral %e : !s64i -> !s32i
+    %t = cir.cast integral %e : !s64i -> !s8i
+    %m = cir.cast integral %x : !s32i -> !u32i
+    %u = cir.cast integral %m : !u32i -> !u8i
+    %q = cir.cast bitcast %p : !cir.ptr<!s32i> -> !cir.ptr<!u32i>
+    %r = cir.cast bitcast %q : !cir.ptr<!u32i> -> !cir.ptr<!s32i>
+    cir.call @use(%b) : (!s32i) -> ()
+    cir.call @usep(%r) : (!cir.ptr<!s32i>) -> ()
+    cir.call @use8(%t) : (!s8i) -> ()
+    cir.call @useu8(%u) : (!u8i) -> ()
+    cir.return
+  }
+
+  // An extension of a truncation is not the value.
+  // CHECK-LABEL: cir.func @trunc_ext(
+  // CHECK-NEXT:    %[[T:.*]] = cir.cast integral %arg0 : !s32i -> !s8i
+  // CHECK-NEXT:    %[[E:.*]] = cir.cast integral %[[T]] : !s8i -> !s32i
+  // CHECK-NEXT:    cir.return %[[E]]
+  cir.func @trunc_ext(%x: !s32i) -> !s32i {
+    %t = cir.cast integral %x : !s32i -> !s8i
+    %e = cir.cast integral %t : !s8i -> !s32i
+    cir.return %e : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @stride_zero(
+  // CHECK-NEXT:    cir.return %arg0
+  cir.func @stride_zero(%p: !cir.ptr<!s32i>) -> !cir.ptr<!s32i> {
+    %z = cir.const #cir.int<0> : !s32i
+    %q = cir.ptr_stride %p, %z : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+    cir.return %q : !cir.ptr<!s32i>
+  }
+
+  // CHECK-LABEL: cir.func @compares(
+  // CHECK-DAG:     %[[T:.*]] = cir.const #true
+  // CHECK-DAG:     %[[F:.*]] = cir.const #false
+  // CHECK-DAG:     %[[NOT:.*]] = cir.unary(not, %arg2) : !cir.bool, !cir.bool
+  // CHECK-DAG:     %[[C:.*]] = cir.cmp(gt, %arg0, %{{.*}}) : !s32i, !cir.bool
+  // CHECK-DAG:     %[[FC:.*]] = cir.cmp(eq, %arg1, %arg1) : !cir.float, !cir.bool
+  // CHECK:         cir.call @useb(%[[T]])
+  // CHECK-NEXT:    cir.call @useb(%[[F]])
+  // CHECK-NEXT:    cir.call @useb(%arg2)
+  // CHECK-NEXT:    cir.call @useb(%[[NOT]])
+  // CHECK-NEXT:    cir.call @useb(%[[C]])
+  // CHECK-NEXT:    cir.call @useb(%[[FC]])
+  cir.func @compares(%x: !s32i, %f: !cir.float, %b: !cir.bool) {
+    %zero = cir.const #cir.int<0> : !s32i
+    %e = cir.cmp(le, %x, %x) : !s32i, !cir.bool
+    %n = cir.cmp(ne, %x, %x) : !s32i, !cir.bool
+    %bi = cir.cast bool_to_int %b : !cir.bool -> !s32i
+    %ne0 = cir.cmp(ne, %bi, %zero) : !s32i, !cir.bool
+    %eq0 = cir.cmp(eq, %bi, %zero) : !s32i, !cir.bool
+    %lt = cir.cmp(lt, %zero, %x) : !s32i, !cir.bool
+    %fe = cir.cmp(eq, %f, %f) : !cir.float, !cir.bool
+    cir.call @useb(%e) : (!cir.bool) -> ()
+    cir.call @useb(%n) : (!cir.bool) -> ()
+    cir.call @useb(%ne0) : (!cir.bool) -> ()
+    cir.call @useb(%eq0) : (!cir.bool) -> ()
+    cir.call @useb(%lt) : (!cir.bool) -> ()
+    cir.call @useb(%fe) : (!cir.bool) -> ()
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @commute(
+  // CHECK:         %[[A:.*]] = cir.binop(add, %arg0, %{{.*}}) : !s32i
+  // CHECK:         cir.binop(sub, %{{.*}}, %[[A]]) : !s32i
+  cir.func @commute(%x: !s32i) -> !s32i {
+    %k = cir.const #cir.int<3> : !s32i
+    %a = cir.binop(add, %k, %x) : !s32i
+    %s = cir.binop(sub, %k, %a) : !s32i
+    cir.return %s : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @selects(
+  // CHECK-NEXT:    %[[N:.*]] = cir.unary(not, %arg0) : !cir.bool, !cir.bool
+  // CHECK-NEXT:    cir.call @useb(%arg0)
+  // CHECK-NEXT:    cir.call @useb(%[[N]])
+  // CHECK-NEXT:    cir.call @use(%arg1)
+  cir.func @selects(%c: !cir.bool, %x: !s32i) {
+    %t = cir.const #true
+    %f = cir.const #false
+    %s1 = cir.select if %c then %t else %f : (!cir.bool, !cir.bool, !cir.bool) -> !cir.bool
+    %s2 = cir.select if %c then %f else %t : (!cir.bool, !cir.bool, !cir.bool) -> !cir.bool
+    %s3 = cir.select if %c then %x else %x : (!cir.bool, !s32i, !s32i) -> !s32i
+    cir.call @useb(%s1) : (!cir.bool) -> ()
+    cir.call @useb(%s2) : (!cir.bool) -> ()
+    cir.call @use(%s3) : (!s32i) -> ()
+    cir.return
+  }
+
+  // Both branches give x: the result is x, and the if stays for its call.
+  // CHECK-LABEL: cir.func @same_result(
+  // CHECK:         cir.call @use(%arg1)
+  // CHECK:         cir.return %arg1
+  cir.func @same_result(%c: !cir.bool, %x: !s32i) -> !s32i {
+    %r = cir.ternary(%c, true {
+      cir.call @use(%x) : (!s32i) -> ()
+      cir.yield %x : !s32i
+    }, false {
+      cir.yield %x : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.return %r : !s32i
+  }
+
+  // Regions of addresses and compares: a select. A region with a load
+  // stays a ternary.
+  // CHECK-LABEL: cir.func @to_select(
+  // CHECK-NOT:     cir.ternary
+  // CHECK:         %[[S:.*]] = cir.select if %arg2 then %arg0 else %arg1
+  // CHECK:         %[[L:.*]] = cir.ternary(%arg2, true {
+  // CHECK:           cir.load
+  // CHECK:         cir.call @usep(%[[S]])
+  cir.func @to_select(%p: !cir.ptr<!s32i>, %q: !cir.ptr<!s32i>, %c: !cir.bool) {
+    %r = cir.ternary(%c, true {
+      cir.yield %p : !cir.ptr<!s32i>
+    }, false {
+      %one = cir.const #cir.int<1> : !s32i
+      %s = cir.ptr_stride %q, %one : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      %z = cir.const #cir.int<0> : !s32i
+      %t = cir.ptr_stride %s, %z : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      cir.yield %q : !cir.ptr<!s32i>
+    }) : (!cir.bool) -> !cir.ptr<!s32i>
+    %l = cir.ternary(%c, true {
+      %v = cir.load %p : !cir.ptr<!s32i>, !s32i
+      cir.yield %v : !s32i
+    }, false {
+      %z = cir.const #cir.int<0> : !s32i
+      cir.yield %z : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.call @usep(%r) : (!cir.ptr<!s32i>) -> ()
+    cir.call @use(%l) : (!s32i) -> ()
+    cir.return
+  }
+
+  // A sign extension and then a zero extension are two casts: the result
+  // keeps the zero-extended bits.
+  // CHECK-LABEL: cir.func @ext_then_zext(
+  // CHECK-NEXT:    %[[U:.*]] = cir.cast integral %arg0 : !s8i -> !u32i
+  // CHECK-NEXT:    %[[L:.*]] = cir.cast integral %[[U]] : !u32i -> !s64i
+  // CHECK-NEXT:    cir.return %[[L]]
+  cir.func @ext_then_zext(%x: !s8i) -> !s64i {
+    %u = cir.cast integral %x : !s8i -> !u32i
+    %l = cir.cast integral %u : !u32i -> !s64i
+    cir.return %l : !s64i
+  }
+
+  // A division may trap: a ternary that divides stays a ternary.
+  // CHECK-LABEL: cir.func @divides(
+  // CHECK:         cir.ternary
+  // CHECK:           cir.binop(div
+  // CHECK-NOT:     cir.select
+  cir.func @divides(%c: !cir.bool, %a: !s32i, %b: !s32i) -> !s32i {
+    %r = cir.ternary(%c, true {
+      %d = cir.binop(div, %a, %b) : !s32i
+      cir.yield %d : !s32i
+    }, false {
+      %z = cir.const #cir.int<0> : !s32i
+      cir.yield %z : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.return %r : !s32i
+  }
+
+  // bool_to_int(b) == 2 is never true: not b.
+  // CHECK-LABEL: cir.func @bool_eq_two(
+  // CHECK:         cir.cmp(eq
+  cir.func @bool_eq_two(%b: !cir.bool) -> !cir.bool {
+    %two = cir.const #cir.int<2> : !s32i
+    %i = cir.cast bool_to_int %b : !cir.bool -> !s32i
+    %e = cir.cmp(eq, %i, %two) : !s32i, !cir.bool
+    cir.return %e : !cir.bool
+  }
+
+  // A goto: left alone.
+  // CHECK-LABEL: cir.func @has_goto(
+  // CHECK:         cir.cmp(eq, %arg0, %arg0)
+  // REMARK: remark: not simplified: control flow at cir.goto
+  cir.func @has_goto(%x: !s32i) {
+    %e = cir.cmp(eq, %x, %x) : !s32i, !cir.bool
+    cir.call @useb(%e) : (!cir.bool) -> ()
+    cir.goto "end"
+  ^bb1:
+    cir.label "end"
+    cir.return
+  }
+}
+
+// STATS: CIRPeephole
+// STATS-DAG: (S) 4 casts-folded
+// STATS-DAG: (S) 4 compares-folded
+// STATS-DAG: (S) 2 operands-swapped
+// STATS-DAG: (S) 1 region-results-replaced
+// STATS-DAG: (S) 3 selects-folded
+// STATS-DAG: (S) 1 skipped-functions
+// STATS-DAG: (S) 2 strides-folded
+// STATS-DAG: (S) 1 ternaries-to-selects
+// STATS-DAG: (S) 8 values-moved-out

@@ -1,0 +1,65 @@
+// RUN: cir-opt %s --cir-function-attrs -o - | FileCheck %s
+//
+// Verifies `--cir-function-attrs` normalizes short module triples
+// (`x86_64-linux-gnu`) and annotates POSIX `pthread_equal`, constant-time
+// `timingsafe_{bcmp,memcmp}`, and C99 `<inttypes.h>`/`<wchar.h>` numeric
+// parsers (`strtoimax`, `strtoumax`, `wcstol`, `wcstoul_l`, `wcstod`,
+// `wcstod_l`), while keeping arg 0 (`nptr`) free of `cir.noescape` (it is
+// stored into `*endptr`) and skipping `pthread_equal` on mismatched arity.
+
+// CHECK: #[[PURE:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 0, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+// CHECK: #[[ARGRD:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 1, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+// CHECK: #[[PARSE:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 1, 3, 3, 3>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!u64i = !cir.int<u, 64>
+!s8i = !cir.int<s, 8>
+!void = !cir.void
+
+module attributes {cir.triple = "x86_64-linux-gnu"} {
+  // CHECK: cir.func private @pthread_equal(!u64i, !u64i) -> !s32i extra(#[[PURE]])
+  cir.func private @pthread_equal(!u64i, !u64i) -> !s32i
+
+  // CHECK: cir.func private @timingsafe_bcmp(!cir.ptr<!void> {cir.noescape, cir.readonly}, !cir.ptr<!void> {cir.noescape, cir.readonly}, !u64i) -> !s32i extra(#[[ARGRD]])
+  cir.func private @timingsafe_bcmp(!cir.ptr<!void>, !cir.ptr<!void>, !u64i) -> !s32i
+
+  // CHECK: cir.func private @timingsafe_memcmp(!cir.ptr<!void> {cir.noescape, cir.readonly}, !cir.ptr<!void> {cir.noescape, cir.readonly}, !u64i) -> !s32i extra(#[[ARGRD]])
+  cir.func private @timingsafe_memcmp(!cir.ptr<!void>, !cir.ptr<!void>, !u64i) -> !s32i
+
+  // CHECK: cir.func private @strtoimax(!cir.ptr<!s8i> {cir.readonly}, !cir.ptr<!cir.ptr<!s8i>> {cir.noescape, cir.writeonly}, !s32i) -> !s64i extra(#[[PARSE]])
+  cir.func private @strtoimax(!cir.ptr<!s8i>, !cir.ptr<!cir.ptr<!s8i>>, !s32i) -> !s64i
+
+  // CHECK: cir.func private @wcstol(!cir.ptr<!s32i> {cir.readonly}, !cir.ptr<!cir.ptr<!s32i>> {cir.noescape, cir.writeonly}, !s32i) -> !s64i extra(#[[PARSE]])
+  cir.func private @wcstol(!cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, !s32i) -> !s64i
+
+  // CHECK: cir.func private @wcstoul_l(!cir.ptr<!s32i> {cir.readonly}, !cir.ptr<!cir.ptr<!s32i>> {cir.noescape, cir.writeonly}, !s32i, !cir.ptr<!void> {cir.noescape, cir.readonly}) -> !u64i extra(#[[PARSE]])
+  cir.func private @wcstoul_l(!cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, !s32i, !cir.ptr<!void>) -> !u64i
+
+  // CHECK: cir.func private @wcstod(!cir.ptr<!s32i> {cir.readonly}, !cir.ptr<!cir.ptr<!s32i>> {cir.noescape, cir.writeonly}) -> !cir.double extra(#[[PARSE]])
+  cir.func private @wcstod(!cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>) -> !cir.double
+
+  // CHECK: cir.func private @wcstod_l(!cir.ptr<!s32i> {cir.readonly}, !cir.ptr<!cir.ptr<!s32i>> {cir.noescape, cir.writeonly}, !cir.ptr<!void> {cir.noescape, cir.readonly}) -> !cir.double extra(#[[PARSE]])
+  cir.func private @wcstod_l(!cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!void>) -> !cir.double
+
+  // CHECK: cir.func private @pthread_equal_wrong(!u64i) -> !s32i{{$}}
+  cir.func private @pthread_equal_wrong(!u64i) -> !s32i
+
+  cir.func dso_local @caller(%t1: !u64i, %t2: !u64i, %p1: !cir.ptr<!void>,
+                             %p2: !cir.ptr<!void>, %n: !u64i,
+                             %s: !cir.ptr<!s8i>, %ep: !cir.ptr<!cir.ptr<!s8i>>,
+                             %ws: !cir.ptr<!s32i>, %wep: !cir.ptr<!cir.ptr<!s32i>>,
+                             %loc: !cir.ptr<!void>) -> !s32i {
+    %a = cir.call @pthread_equal(%t1, %t2) : (!u64i, !u64i) -> !s32i
+    %b = cir.call @timingsafe_bcmp(%p1, %p2, %n) : (!cir.ptr<!void>, !cir.ptr<!void>, !u64i) -> !s32i
+    %c = cir.call @timingsafe_memcmp(%p1, %p2, %n) : (!cir.ptr<!void>, !cir.ptr<!void>, !u64i) -> !s32i
+    %ten = cir.const #cir.int<10> : !s32i
+    %d = cir.call @strtoimax(%s, %ep, %ten) : (!cir.ptr<!s8i>, !cir.ptr<!cir.ptr<!s8i>>, !s32i) -> !s64i
+    %e = cir.call @wcstol(%ws, %wep, %ten) : (!cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, !s32i) -> !s64i
+    %f = cir.call @wcstoul_l(%ws, %wep, %ten, %loc) : (!cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, !s32i, !cir.ptr<!void>) -> !u64i
+    %g = cir.call @wcstod(%ws, %wep) : (!cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>) -> !cir.double
+    %h = cir.call @wcstod_l(%ws, %wep, %loc) : (!cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!void>) -> !cir.double
+    %z = cir.call @pthread_equal_wrong(%t1) : (!u64i) -> !s32i
+    cir.return %a : !s32i
+  }
+}

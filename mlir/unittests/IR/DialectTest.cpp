@@ -7,9 +7,14 @@
 //===----------------------------------------------------------------------===//
 
 #include "mlir/IR/Dialect.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/DialectInterface.h"
+#include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/TypeID.h"
 #include "gtest/gtest.h"
+
+#include <thread>
+#include <vector>
 
 using namespace mlir;
 using namespace mlir::detail;
@@ -38,6 +43,29 @@ TEST(DialectDeathTest, MultipleDialectsWithSameNamespace) {
   // failure.
   context.loadDialect<TestDialect>();
   ASSERT_DEATH(context.loadDialect<AnotherTestDialect>(), "");
+}
+
+TEST(DialectTest, DisallowDialectLoading) {
+  MLIRContext context;
+  StringAttr before = StringAttr::get(&context, "test.before");
+  context.loadDialect<TestDialect>();
+  context.disallowDialectLoading();
+  // A string made before its dialect was loaded refers to it, and so does
+  // one made after loading was disallowed.
+  Dialect *test = context.getLoadedDialect("test");
+  EXPECT_EQ(before.getReferencedDialect(), test);
+  EXPECT_EQ(StringAttr::get(&context, "test.after").getReferencedDialect(),
+            test);
+  // No dialect can load for any other prefix.
+  EXPECT_EQ(
+      StringAttr::get(&context, "_Z3fooi.libfoo.so").getReferencedDialect(),
+      nullptr);
+}
+
+TEST(DialectDeathTest, LoadAfterDisallowDialectLoading) {
+  MLIRContext context;
+  context.disallowDialectLoading();
+  ASSERT_DEATH(context.loadDialect<TestDialect>(), "disallowDialectLoading");
 }
 
 struct SecondTestDialect : public Dialect {
@@ -224,6 +252,39 @@ TEST(Dialect, SubsetWithExtensions) {
   context.appendDialectRegistry(registry2);
   // Expect that the extension as only invoked once.
   ASSERT_EQ(counter, 1);
+}
+
+// Strings made before their dialect loads, on several threads at once, are
+// recorded in shards by namespace; loading the dialect gives each of its own
+// strings the dialect, and no other string.
+TEST(Dialect, StringAttrsMadeBeforeTheirDialectLoads) {
+  MLIRContext context;
+  constexpr int numThreads = 8, perThread = 1000;
+  std::vector<std::vector<StringAttr>> named(numThreads), others(numThreads);
+  std::vector<std::thread> threads;
+  for (int t = 0; t < numThreads; ++t)
+    threads.emplace_back([&, t] {
+      for (int i = 0; i < perThread; ++i) {
+        named[t].push_back(
+            StringAttr::get(&context, "test2.s" + Twine(t) + "_" + Twine(i)));
+        others[t].push_back(StringAttr::get(&context, "other" + Twine(t) + "_" +
+                                                          Twine(i) + ".test2"));
+      }
+    });
+  for (std::thread &thread : threads)
+    thread.join();
+  for (const std::vector<StringAttr> &strings : named)
+    for (StringAttr string : strings)
+      ASSERT_EQ(string.getReferencedDialect(), nullptr);
+  Dialect *dialect = context.getOrLoadDialect<SecondTestDialect>();
+  for (const std::vector<StringAttr> &strings : named)
+    for (StringAttr string : strings)
+      ASSERT_EQ(string.getReferencedDialect(), dialect);
+  for (const std::vector<StringAttr> &strings : others)
+    for (StringAttr string : strings)
+      ASSERT_EQ(string.getReferencedDialect(), nullptr);
+  EXPECT_EQ(StringAttr::get(&context, "test2.after").getReferencedDialect(),
+            dialect);
 }
 
 } // namespace

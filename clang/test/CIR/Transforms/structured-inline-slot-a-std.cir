@@ -1,0 +1,38 @@
+// RUN: cir-opt %s -cir-structured-inline='policy=slot-a' -o - \
+// RUN:   | FileCheck %s --check-prefix=KEEP
+// RUN: cir-opt %s -cir-structured-inline='policy=slot-a keep-std-calls=false' \
+// RUN:   -o - | FileCheck %s --check-prefix=INLINE
+// RUN: cir-opt %s \
+// RUN:   -cir-structured-inline='policy=slot-a keep-std-calls-by-name=true' \
+// RUN:   -o - | FileCheck %s --check-prefix=NAME
+
+// By default the calls to a function the std-library layer stamped
+// (`cir.std`) stay calls, for the whole-app std-library passes; other std
+// functions inline. `keep-std-calls=false` inlines both, and
+// `keep-std-calls-by-name` keeps every call into namespace std.
+
+!s32i = !cir.int<s, 32>
+
+module attributes {cir.triple = "aarch64-unknown-linux-android26"} {
+  cir.func linkonce_odr @_ZNKSt6__ndk16vectorIiE4sizeEv(%arg0: !s32i) -> !s32i attributes {cir.std = "vector.size"} {
+    cir.return %arg0 : !s32i
+  }
+  cir.func linkonce_odr @_ZNSt6__ndk13maxIiEERKT_S3_S3_(%arg0: !s32i) -> !s32i {
+    cir.return %arg0 : !s32i
+  }
+
+  // KEEP-LABEL: cir.func @use
+  // KEEP: cir.call @_ZNKSt6__ndk16vectorIiE4sizeEv
+  // KEEP-NOT: cir.call @_ZNSt6__ndk13maxIiEERKT_S3_S3_
+  // INLINE-LABEL: cir.func @use
+  // INLINE-NOT: cir.call
+  // INLINE: cir.return
+  // NAME-LABEL: cir.func @use
+  // NAME: cir.call @_ZNKSt6__ndk16vectorIiE4sizeEv
+  // NAME: cir.call @_ZNSt6__ndk13maxIiEERKT_S3_S3_
+  cir.func @use(%a: !s32i) -> !s32i {
+    %0 = cir.call @_ZNKSt6__ndk16vectorIiE4sizeEv(%a) : (!s32i) -> !s32i
+    %1 = cir.call @_ZNSt6__ndk13maxIiEERKT_S3_S3_(%0) : (!s32i) -> !s32i
+    cir.return %1 : !s32i
+  }
+}

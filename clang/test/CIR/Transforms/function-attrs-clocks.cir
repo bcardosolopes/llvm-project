@@ -1,0 +1,83 @@
+// RUN: cir-opt %s --cir-function-attrs | FileCheck %s
+// RUN: cir-opt %s --cir-function-attrs | cir-translate --cir-to-llvmir - \
+// RUN:   | FileCheck %s --check-prefix=LLVM
+
+// Verifies `FunctionAttrs.cpp` annotates `std::chrono` and POSIX/C11 clock
+// declarations with `memory(inaccessiblemem: readwrite, errnomem: readwrite)`
+// (plus `argmem: write` + `writeonly` + `noescape` on out-struct pointers, and
+// `other: read` without `willreturn`/`nocallback` on `libc++` clocks), while
+// keeping mutating, timezone, and sleeping functions untouched.
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!void = !cir.void
+!rec_tp = !cir.record<struct "time_point" {!s64i}>
+!rec_ts = !cir.record<struct "timespec" {!s64i, !s64i}>
+
+module attributes {
+  cir.triple = "x86_64-unknown-linux-gnu",
+  cir.lang = #cir.lang<cxx>
+} {
+  // 1. GNU libstdc++ clocks: `memory([0, 0, 3, 3])`, willreturn, nocallback.
+  // CHECK-DAG: #[[STD_CLK:.*]] = #cir<extra({memory = array<i32: 0, 0, 3, 3>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+  // CHECK-DAG: #[[CXX_CLK:.*]] = #cir<extra({memory = array<i32: 1, 0, 3, 3>, nofree, nosync, nothrow})>
+  // CHECK-DAG: #[[POSIX_CLK:.*]] = #cir<extra({memory = array<i32: 0, 2, 3, 3>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+
+  // CHECK: cir.func private @_ZNSt6chrono3_V212steady_clock3nowEv() -> !rec_time_point extra(#[[STD_CLK]])
+  // LLVM: declare {{.*}}%struct.time_point @_ZNSt6chrono3_V212steady_clock3nowEv() #[[L_STD:[0-9]+]]
+  cir.func private @_ZNSt6chrono3_V212steady_clock3nowEv() -> !rec_tp
+
+  // CHECK: cir.func private @_ZNSt6chrono3_V212system_clock3nowEv() -> !rec_time_point extra(#[[STD_CLK]])
+  cir.func private @_ZNSt6chrono3_V212system_clock3nowEv() -> !rec_tp
+
+  // CHECK: cir.func private @_ZNSt6chrono12system_clock3nowEv() -> !rec_time_point extra(#[[STD_CLK]])
+  cir.func private @_ZNSt6chrono12system_clock3nowEv() -> !rec_tp
+
+  // 2. libc++ clocks: `memory([1, 0, 3, 3])`, no willreturn / nocallback.
+  // CHECK: cir.func private @_ZNSt3__16chrono12steady_clock3nowEv() -> !rec_time_point extra(#[[CXX_CLK]])
+  // LLVM: declare {{.*}}%struct.time_point @_ZNSt3__16chrono12steady_clock3nowEv() #[[L_CXX:[0-9]+]]
+  cir.func private @_ZNSt3__16chrono12steady_clock3nowEv() -> !rec_tp
+
+  // CHECK: cir.func private @_ZNSt6__ndk16chrono12system_clock3nowEv() -> !rec_time_point extra(#[[CXX_CLK]])
+  cir.func private @_ZNSt6__ndk16chrono12system_clock3nowEv() -> !rec_tp
+
+  // 3. POSIX/C11 clocks: `argmem: write`, `writeonly` + `noescape` on out ptrs.
+  // CHECK: cir.func private @clock() -> !s64i extra(#[[STD_CLK]])
+  cir.func private @clock() -> !s64i
+
+  // CHECK: cir.func private @time(!cir.ptr<!s64i> {cir.noescape, cir.writeonly}) -> !s64i extra(#[[POSIX_CLK]])
+  cir.func private @time(!cir.ptr<!s64i>) -> !s64i
+
+  // CHECK: cir.func private @times(!cir.ptr<!void> {cir.noescape, cir.writeonly}) -> !s64i extra(#[[POSIX_CLK]])
+  cir.func private @times(!cir.ptr<!void>) -> !s64i
+
+  // CHECK: cir.func private @timespec_get(!cir.ptr<!rec_timespec> {cir.noescape, cir.writeonly}, !s32i) -> !s32i extra(#[[POSIX_CLK]])
+  cir.func private @timespec_get(!cir.ptr<!rec_ts>, !s32i) -> !s32i
+
+  // CHECK: cir.func private @clock_gettime(!s32i, !cir.ptr<!rec_timespec> {cir.noescape, cir.writeonly}) -> !s32i extra(#[[POSIX_CLK]])
+  // LLVM: declare {{.*}}i32 @clock_gettime(i32, ptr writeonly captures(none)) #[[L_POSIX:[0-9]+]]
+  cir.func private @clock_gettime(!s32i, !cir.ptr<!rec_ts>) -> !s32i
+
+  // CHECK: cir.func private @clock_getres(!s32i, !cir.ptr<!rec_timespec> {cir.noescape, cir.writeonly}) -> !s32i extra(#[[POSIX_CLK]])
+  cir.func private @clock_getres(!s32i, !cir.ptr<!rec_ts>) -> !s32i
+
+  // CHECK: cir.func private @gettimeofday(!cir.ptr<!rec_timespec> {cir.noescape, cir.writeonly}, !cir.ptr<!void> {cir.noescape, cir.writeonly}) -> !s32i extra(#[[POSIX_CLK]])
+  cir.func private @gettimeofday(!cir.ptr<!rec_ts>, !cir.ptr<!void>) -> !s32i
+
+  // 4. Negative controls: untouched.
+  // CHECK: cir.func private @clock_settime(!s32i, !cir.ptr<!rec_timespec>) -> !s32i{{$}}
+  cir.func private @clock_settime(!s32i, !cir.ptr<!rec_ts>) -> !s32i
+
+  // CHECK: cir.func private @tzset(){{$}}
+  cir.func private @tzset()
+
+  // CHECK: cir.func private @nanosleep(!cir.ptr<!rec_timespec>, !cir.ptr<!rec_timespec>) -> !s32i{{$}}
+  cir.func private @nanosleep(!cir.ptr<!rec_ts>, !cir.ptr<!rec_ts>) -> !s32i
+
+  // CHECK: cir.func private @localtime_r(!cir.ptr<!s64i>, !cir.ptr<!void>) -> !cir.ptr<!void>{{$}}
+  cir.func private @localtime_r(!cir.ptr<!s64i>, !cir.ptr<!void>) -> !cir.ptr<!void>
+}
+
+// LLVM-DAG: attributes #[[L_STD]] = { nocallback nofree norecurse nosync nounwind willreturn memory(inaccessiblemem: readwrite, errnomem: readwrite) }
+// LLVM-DAG: attributes #[[L_CXX]] = { nofree nosync nounwind memory(read, argmem: none, inaccessiblemem: readwrite, errnomem: readwrite, target_mem0: none, target_mem1: none) }
+// LLVM-DAG: attributes #[[L_POSIX]] = { nocallback nofree norecurse nosync nounwind willreturn memory(argmem: write, inaccessiblemem: readwrite, errnomem: readwrite) }

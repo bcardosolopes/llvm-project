@@ -1,0 +1,133 @@
+// RUN: cir-translate -cir-to-llvmir --disable-cc-lowering -o - %s | FileCheck %s
+
+// A bool `cir.select %a, %b, false` lowers to `and %a, %b`, and
+// `cir.select %a, true, %b` to `or %a, %b`, only if `%b` is poison just when
+// `%a` is. When `%a` decides the result, the select does not read `%b`, but
+// the `and` or the `or` is poison whenever `%b` is. InstCombine uses the
+// same rule (`impliesPoison(%b, %a)`).
+
+!s32i = !cir.int<s, 32>
+
+module {
+  // `%x + %y` can overflow, and `add nsw` is then poison. With `%a` false,
+  // the select is false and an `and` would be poison.
+  cir.func @and_add_nsw(%a: !cir.bool {cir.noundef}, %x: !s32i {cir.noundef},
+                        %y: !s32i {cir.noundef}) -> !cir.bool {
+    %zero = cir.const #cir.int<0> : !s32i
+    %false = cir.const #cir.bool<false> : !cir.bool
+    %sum = cir.binop(add, %x, %y) nsw : !s32i
+    %b = cir.cmp(gt, %sum, %zero) : !s32i, !cir.bool
+    %r = cir.select if %a then %b else %false : (!cir.bool, !cir.bool, !cir.bool) -> !cir.bool
+    cir.return %r : !cir.bool
+  }
+  // CHECK-LABEL: define i1 @and_add_nsw(
+  // CHECK-SAME:      i1 noundef %[[#A:]], i32 noundef %[[#X:]], i32 noundef %[[#Y:]])
+  // CHECK-NEXT:    %[[#SUM:]] = add nsw i32 %[[#X]], %[[#Y]]
+  // CHECK-NEXT:    %[[#B:]] = icmp sgt i32 %[[#SUM]], 0
+  // CHECK-NEXT:    %[[#R:]] = select i1 %[[#A]], i1 %[[#B]], i1 false
+  // CHECK-NEXT:    ret i1 %[[#R]]
+
+  cir.func @or_add_nsw(%a: !cir.bool {cir.noundef}, %x: !s32i {cir.noundef},
+                       %y: !s32i {cir.noundef}) -> !cir.bool {
+    %zero = cir.const #cir.int<0> : !s32i
+    %true = cir.const #cir.bool<true> : !cir.bool
+    %sum = cir.binop(add, %x, %y) nsw : !s32i
+    %b = cir.cmp(gt, %sum, %zero) : !s32i, !cir.bool
+    %r = cir.select if %a then %true else %b : (!cir.bool, !cir.bool, !cir.bool) -> !cir.bool
+    cir.return %r : !cir.bool
+  }
+  // CHECK-LABEL: define i1 @or_add_nsw(
+  // CHECK-SAME:      i1 noundef %[[#A:]], i32 noundef %[[#X:]], i32 noundef %[[#Y:]])
+  // CHECK-NEXT:    %[[#SUM:]] = add nsw i32 %[[#X]], %[[#Y]]
+  // CHECK-NEXT:    %[[#B:]] = icmp sgt i32 %[[#SUM]], 0
+  // CHECK-NEXT:    %[[#R:]] = select i1 %[[#A]], i1 true, i1 %[[#B]]
+  // CHECK-NEXT:    ret i1 %[[#R]]
+
+  // The load reads memory that nothing wrote, so `%b` can be undef or poison.
+  cir.func @and_uninitialized_load(%a: !cir.bool {cir.noundef}) -> !cir.bool {
+    %p = cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["b"] {alignment = 1 : i64}
+    %false = cir.const #cir.bool<false> : !cir.bool
+    %b = cir.load %p : !cir.ptr<!cir.bool>, !cir.bool
+    %r = cir.select if %a then %b else %false : (!cir.bool, !cir.bool, !cir.bool) -> !cir.bool
+    cir.return %r : !cir.bool
+  }
+  // CHECK-LABEL: define i1 @and_uninitialized_load(
+  // CHECK-SAME:      i1 noundef %[[#A:]])
+  // CHECK-NEXT:    %[[#P:]] = alloca i8, i64 1, align 1
+  // CHECK-NEXT:    %[[#LOAD:]] = load i8, ptr %[[#P]], align 1, !dbg ![[#]]{{$}}
+  // CHECK-NEXT:    %[[#B:]] = trunc i8 %[[#LOAD]] to i1
+  // CHECK-NEXT:    %[[#R:]] = select i1 %[[#A]], i1 %[[#B]], i1 false
+  // CHECK-NEXT:    ret i1 %[[#R]]
+
+  // `%b` is an argument without `noundef`, so it can be poison.
+  cir.func @and_maybe_poison_arg(%a: !cir.bool {cir.noundef},
+                                 %b: !cir.bool) -> !cir.bool {
+    %false = cir.const #cir.bool<false> : !cir.bool
+    %r = cir.select if %a then %b else %false : (!cir.bool, !cir.bool, !cir.bool) -> !cir.bool
+    cir.return %r : !cir.bool
+  }
+  // CHECK-LABEL: define i1 @and_maybe_poison_arg(
+  // CHECK-SAME:      i1 noundef %[[#A:]], i1 %[[#B:]])
+  // CHECK-NEXT:    %[[#R:]] = select i1 %[[#A]], i1 %[[#B]], i1 false
+  // CHECK-NEXT:    ret i1 %[[#R]]
+
+  // A comparison of a `noundef` argument and a constant is not poison.
+  cir.func @and_noundef_cmp(%a: !cir.bool, %x: !s32i {cir.noundef}) -> !cir.bool {
+    %ten = cir.const #cir.int<10> : !s32i
+    %false = cir.const #cir.bool<false> : !cir.bool
+    %b = cir.cmp(lt, %x, %ten) : !s32i, !cir.bool
+    %r = cir.select if %a then %b else %false : (!cir.bool, !cir.bool, !cir.bool) -> !cir.bool
+    cir.return %r : !cir.bool
+  }
+  // CHECK-LABEL: define i1 @and_noundef_cmp(
+  // CHECK-SAME:      i1 %[[#A:]], i32 noundef %[[#X:]])
+  // CHECK-NEXT:    %[[#B:]] = icmp slt i32 %[[#X]], 10
+  // CHECK-NEXT:    %[[#R:]] = and i1 %[[#A]], %[[#B]]
+  // CHECK-NEXT:    ret i1 %[[#R]]
+
+  cir.func @or_noundef_cmp(%a: !cir.bool, %x: !s32i {cir.noundef}) -> !cir.bool {
+    %ten = cir.const #cir.int<10> : !s32i
+    %true = cir.const #cir.bool<true> : !cir.bool
+    %b = cir.cmp(lt, %x, %ten) : !s32i, !cir.bool
+    %r = cir.select if %a then %true else %b : (!cir.bool, !cir.bool, !cir.bool) -> !cir.bool
+    cir.return %r : !cir.bool
+  }
+  // CHECK-LABEL: define i1 @or_noundef_cmp(
+  // CHECK-SAME:      i1 %[[#A:]], i32 noundef %[[#X:]])
+  // CHECK-NEXT:    %[[#B:]] = icmp slt i32 %[[#X]], 10
+  // CHECK-NEXT:    %[[#R:]] = or i1 %[[#A]], %[[#B]]
+  // CHECK-NEXT:    ret i1 %[[#R]]
+
+  // A bool load marked `cir.noundef_load` gets `!noundef`, and the `trunc` of
+  // it to `i1` makes no poison.
+  cir.func @and_noundef_load(%a: !cir.bool, %p: !cir.ptr<!cir.bool>) -> !cir.bool {
+    %false = cir.const #cir.bool<false> : !cir.bool
+    %b = cir.load %p : !cir.ptr<!cir.bool>, !cir.bool {cir.noundef_load}
+    %r = cir.select if %a then %b else %false : (!cir.bool, !cir.bool, !cir.bool) -> !cir.bool
+    cir.return %r : !cir.bool
+  }
+  // CHECK-LABEL: define i1 @and_noundef_load(
+  // CHECK-SAME:      i1 %[[#A:]], ptr %[[#P:]])
+  // CHECK-NEXT:    %[[#LOAD:]] = load i8, ptr %[[#P]], align 1, {{.*}}!noundef
+  // CHECK-NEXT:    %[[#B:]] = trunc i8 %[[#LOAD]] to i1
+  // CHECK-NEXT:    %[[#R:]] = and i1 %[[#A]], %[[#B]]
+  // CHECK-NEXT:    ret i1 %[[#R]]
+
+  // `%x` has no `noundef`, but `%b` is poison only if `%x` is, and then `%a`
+  // is poison too.
+  cir.func @and_poison_implies_cond(%x: !s32i) -> !cir.bool {
+    %zero = cir.const #cir.int<0> : !s32i
+    %ten = cir.const #cir.int<10> : !s32i
+    %false = cir.const #cir.bool<false> : !cir.bool
+    %a = cir.cmp(gt, %x, %zero) : !s32i, !cir.bool
+    %b = cir.cmp(lt, %x, %ten) : !s32i, !cir.bool
+    %r = cir.select if %a then %b else %false : (!cir.bool, !cir.bool, !cir.bool) -> !cir.bool
+    cir.return %r : !cir.bool
+  }
+  // CHECK-LABEL: define i1 @and_poison_implies_cond(
+  // CHECK-SAME:      i32 %[[#X:]])
+  // CHECK-NEXT:    %[[#A:]] = icmp sgt i32 %[[#X]], 0
+  // CHECK-NEXT:    %[[#B:]] = icmp slt i32 %[[#X]], 10
+  // CHECK-NEXT:    %[[#R:]] = and i1 %[[#A]], %[[#B]]
+  // CHECK-NEXT:    ret i1 %[[#R]]
+}

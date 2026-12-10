@@ -1,0 +1,83 @@
+// RUN: split-file %s %t
+// RUN: cir-opt %t/pos.cir --cir-function-attrs -o %t/pos.out.cir
+// RUN: FileCheck %s --input-file=%t/pos.out.cir --check-prefix=CIR
+// RUN: cir-translate --cir-to-llvmir %t/pos.out.cir -o %t/pos.out.ll
+// RUN: FileCheck %s --input-file=%t/pos.out.ll --check-prefix=LLVM
+// RUN: cir-opt %t/neg.cir --cir-function-attrs -o %t/neg.out.cir
+// RUN: FileCheck %s --input-file=%t/neg.out.cir --check-prefix=NEG
+//
+// Verifies `FunctionAttrsPass` stamps precise memory/noescape/readonly/
+// writeonly/nothrow/willreturn/nofree/nosync/norecurse/nocallback attributes on
+// glibc 2.38+ `__isoc23_strto*`, `strto*_l`, and POSIX `inet_{addr,aton,pton,
+// ntop}`, while keeping arg 0 of `strto*` and arg 2 of `inet_ntop` WITHOUT
+// `noescape` (`captures(none)`) and leaving `-fno-builtin-*` and NVPTX untouched.
+
+//--- pos.cir
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!s64i = !cir.int<s, 64>
+!u64i = !cir.int<u, 64>
+!void = !cir.void
+!cstr = !cir.ptr<!s8i>
+!endp = !cir.ptr<!cstr>
+
+// CIR-DAG: #[[RW:.*]] = #cir<extra({memory = array<i32: 1, 3, 3, 3>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+// CIR-DAG: #[[RO:.*]] = #cir<extra({memory = array<i32: 1, 1, 3, 3>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  // CIR: cir.func private @__isoc23_strtol(!cir.ptr<!s8i> {cir.readonly}, !cir.ptr<!cir.ptr<!s8i>> {cir.noescape, cir.writeonly}, !s32i) -> !s64i extra(#[[RW]])
+  cir.func private @__isoc23_strtol(!cstr, !endp, !s32i) -> !s64i
+
+  // CIR: cir.func private @strtoull_l(!cir.ptr<!s8i> {cir.readonly}, !cir.ptr<!cir.ptr<!s8i>> {cir.noescape, cir.writeonly}, !s32i, !cir.ptr<!void> {cir.noescape, cir.readonly}) -> !u64i extra(#[[RW]])
+  cir.func private @strtoull_l(!cstr, !endp, !s32i, !cir.ptr<!void>) -> !u64i
+
+  // CIR: cir.func private @inet_addr(!cir.ptr<!s8i> {cir.noescape, cir.readonly}) -> !u32i extra(#[[RO]])
+  cir.func private @inet_addr(!cstr) -> !u32i
+
+  // CIR: cir.func private @inet_aton(!cir.ptr<!s8i> {cir.noescape, cir.readonly}, !cir.ptr<!void> {cir.noescape, cir.writeonly}) -> !s32i extra(#[[RW]])
+  cir.func private @inet_aton(!cstr, !cir.ptr<!void>) -> !s32i
+
+  // CIR: cir.func private @inet_pton(!s32i, !cir.ptr<!s8i> {cir.noescape, cir.readonly}, !cir.ptr<!void> {cir.noescape}) -> !s32i extra(#[[RW]])
+  cir.func private @inet_pton(!s32i, !cstr, !cir.ptr<!void>) -> !s32i
+
+  // CIR: cir.func private @inet_ntop(!s32i, !cir.ptr<!void> {cir.noescape, cir.readonly}, !cir.ptr<!s8i>, !u32i) -> !cir.ptr<!s8i> extra(#[[RW]])
+  cir.func private @inet_ntop(!s32i, !cir.ptr<!void>, !cstr, !u32i) -> !cstr
+
+  // CIR: cir.func private @strtold(!cir.ptr<!s8i> {cir.readonly}, !cir.ptr<!cir.ptr<!s8i>> {cir.noescape, cir.writeonly}) -> !cir.long_double<!cir.f80> extra(#[[RW]])
+  cir.func private @strtold(!cstr, !endp) -> !cir.long_double<!cir.f80>
+
+  // CIR: cir.func private @strtod_l(!cir.ptr<!s8i> {cir.readonly}, !cir.ptr<!cir.ptr<!s8i>> {cir.noescape, cir.writeonly}, !cir.ptr<!void> {cir.noescape, cir.readonly}) -> !cir.double extra(#[[RW]])
+  cir.func private @strtod_l(!cstr, !endp, !cir.ptr<!void>) -> !cir.double
+}
+
+// LLVM: declare {{.*}}i64 @__isoc23_strtol(ptr readonly, ptr writeonly captures(none), i32) #[[ARW:[0-9]+]]
+// LLVM: declare {{.*}}i64 @strtoull_l(ptr readonly, ptr writeonly captures(none), i32, ptr readonly captures(none)) #[[ARW]]
+// LLVM: declare {{.*}}i32 @inet_addr(ptr readonly captures(none)) #[[ARO:[0-9]+]]
+// LLVM: declare {{.*}}i32 @inet_aton(ptr readonly captures(none), ptr writeonly captures(none)) #[[ARW]]
+// LLVM: declare {{.*}}i32 @inet_pton(i32, ptr readonly captures(none), ptr captures(none)) #[[ARW]]
+// LLVM: declare {{.*}}ptr @inet_ntop(i32, ptr readonly captures(none), ptr, i32) #[[ARW]]
+// LLVM: declare {{.*}}x86_fp80 @strtold(ptr readonly, ptr writeonly captures(none)) #[[ARW]]
+// LLVM: declare {{.*}}double @strtod_l(ptr readonly, ptr writeonly captures(none), ptr readonly captures(none)) #[[ARW]]
+
+//--- neg.cir
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!void = !cir.void
+!cstr = !cir.ptr<!s8i>
+!endp = !cir.ptr<!cstr>
+#no_ip = #cir<extra({"no-builtin-inet_pton", "no-builtin-strtold"})>
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  // `-fno-builtin-inet_pton` & `-fno-builtin-strtold` -> untouched.
+  // NEG: cir.func private @inet_pton(!s32i, !cir.ptr<!s8i>, !cir.ptr<!void>) -> !s32i{{$}}
+  cir.func private @inet_pton(!s32i, !cir.ptr<!s8i>, !cir.ptr<!void>) -> !s32i
+  // NEG: cir.func private @strtold(!cir.ptr<!s8i>, !cir.ptr<!cir.ptr<!s8i>>) -> !cir.long_double<!cir.f80>{{$}}
+  cir.func private @strtold(!cstr, !endp) -> !cir.long_double<!cir.f80>
+
+  cir.func dso_local @disable_ip(%af: !s32i, %s: !cir.ptr<!s8i>, %d: !cir.ptr<!void>, %e: !endp) -> !s32i extra(#no_ip) {
+    %r = cir.call @inet_pton(%af, %s, %d) : (!s32i, !cir.ptr<!s8i>, !cir.ptr<!void>) -> !s32i
+    %ld = cir.call @strtold(%s, %e) : (!cstr, !endp) -> !cir.long_double<!cir.f80>
+    cir.return %r : !s32i
+  }
+}

@@ -1,0 +1,67 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg{remarks=true}))' -mlir-print-op-on-diagnostic=false -o %t.cir 2>&1 | FileCheck %s --check-prefix=REMARK
+// RUN: FileCheck %s --input-file=%t.cir
+//
+// A debug op (-g) between two cases of a flat switch changes no control
+// flow. The switch stays flat, and the case after the debug op still has
+// the case before it as a predecessor: the value falls through from there.
+
+!s32i = !cir.int<s, 32>
+
+module {
+  // Both ways into `case 1` see the same value, so the slot is promoted.
+  // CHECK-LABEL: cir.func @same_value(
+  // CHECK-NOT: cir.alloca
+  // CHECK: cir.debug.value %arg0
+  // CHECK: %[[S:.*]] = cir.binop(add, %arg1, %{{.*}}) : !s32i
+  // CHECK: cir.return %[[S]] : !s32i
+  // CHECK: cir.return %arg1 : !s32i
+  cir.func @same_value(%k: !s32i, %x: !s32i) -> !s32i {
+    %r = cir.alloca !s32i, !cir.ptr<!s32i>, ["r", init] {alignment = 4 : i64}
+    cir.store %x, %r : !s32i, !cir.ptr<!s32i>
+    cir.switch(%k : !s32i) {
+      cir.case(equal, [#cir.int<0> : !s32i]) {
+        cir.yield
+      }
+      cir.debug.value %k {varInfo = "k"} : !s32i
+      cir.case(equal, [#cir.int<1> : !s32i]) {
+        %v = cir.load %r : !cir.ptr<!s32i>, !s32i
+        %c2 = cir.const #cir.int<2> : !s32i
+        %s = cir.binop(add, %v, %c2) : !s32i
+        cir.return %s : !s32i
+      }
+      cir.yield
+    }
+    %res = cir.load %r : !cir.ptr<!s32i>, !s32i
+    cir.return %res : !s32i
+  }
+
+  // `case 0` stores 1 and falls through into `case 1`, past the debug op,
+  // so `case 1` starts from 0 or 1. The slot is refused at that case entry;
+  // it must not read only the value from before the switch.
+  // REMARK: remark: 'r' not promoted: case-entry at cir.case
+  // CHECK-LABEL: cir.func @fallthrough(
+  // CHECK: cir.alloca !s32i, !cir.ptr<!s32i>, ["r", init]
+  cir.func @fallthrough(%k: !s32i) -> !s32i {
+    %r = cir.alloca !s32i, !cir.ptr<!s32i>, ["r", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    cir.store %c0, %r : !s32i, !cir.ptr<!s32i>
+    cir.switch(%k : !s32i) {
+      cir.case(equal, [#cir.int<0> : !s32i]) {
+        %c1 = cir.const #cir.int<1> : !s32i
+        cir.store %c1, %r : !s32i, !cir.ptr<!s32i>
+        cir.yield
+      }
+      cir.debug.value %k {varInfo = "k"} : !s32i
+      cir.case(equal, [#cir.int<1> : !s32i]) {
+        %v = cir.load %r : !cir.ptr<!s32i>, !s32i
+        %c2 = cir.const #cir.int<2> : !s32i
+        %s = cir.binop(add, %v, %c2) : !s32i
+        cir.store %s, %r : !s32i, !cir.ptr<!s32i>
+        cir.yield
+      }
+      cir.yield
+    }
+    %res = cir.load %r : !cir.ptr<!s32i>, !s32i
+    cir.return %res : !s32i
+  }
+}

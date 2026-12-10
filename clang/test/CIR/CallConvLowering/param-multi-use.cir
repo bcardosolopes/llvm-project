@@ -1,0 +1,96 @@
+// RUN: cir-opt %s --split-input-file -cir-call-conv-lowering -o - \
+// RUN:   | cir-translate --split-input-file --cir-to-llvmir -o - | FileCheck %s
+// RUN: cir-opt %s --split-input-file -cir-call-conv-lowering \
+// RUN:   -cir-call-conv-report-moved-loads -o /dev/null 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=REPORT
+
+// A record parameter whose block argument has uses besides its init store.
+// No pass makes one today (forward-records refuses to forward a parameter's
+// store); the report flag lists each one. The parameter's own local moves
+// onto the new slot, and every other use, the spill of the argument a call
+// makes included, takes the value the slot held at entry, through a local of
+// its own that nothing writes: `sink` gets the caller's value, not the local
+// after `t.a = 5`. param-multi-use-return.cir has the returns.
+
+// REPORT-DAG: CIRPARAMUSE{{.*}}direct{{.*}}1
+// REPORT-DAG: CIRPARAMUSE{{.*}}indirect{{.*}}1
+// REPORT-DAG: CIRPARAMUSE{{.*}}byval{{.*}}1
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!rec_T = !cir.record<struct "T" {!s32i, !s32i}>
+!rec_Big = !cir.record<struct "Big" {!s64i, !s64i, !s64i}>
+module attributes {cir.triple = "aarch64-unknown-linux-android26",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @sink(!rec_T)
+  cir.func private @sinkBig(!rec_Big)
+
+  // Direct, coerced to an i64.
+  // CHECK-LABEL: define void @direct(i64 %0)
+  // CHECK: store i64 %0, ptr %[[P:.*]], align 4
+  // CHECK-NEXT: %[[F:.*]] = load %struct.T, ptr %[[P]]
+  // CHECK-NEXT: %[[E:.*]] = alloca %struct.T
+  // CHECK-NEXT: store %struct.T %[[F]], ptr %[[E]]
+  // CHECK-NEXT: %[[V:.*]] = load %struct.T, ptr %[[E]]
+  // CHECK: store i32 5, ptr
+  // CHECK: store %struct.T %[[V]], ptr %[[TMP:.*]], align 4
+  // CHECK-NEXT: %[[C:.*]] = load i64, ptr %[[TMP]]
+  // CHECK-NEXT: call void @sink(i64 %[[C]])
+  cir.func @direct(%arg0: !rec_T) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["t", init] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_T> -> !cir.ptr<!s32i>
+    %2 = cir.const #cir.int<5> : !s32i
+    cir.store %2, %1 : !s32i, !cir.ptr<!s32i>
+    cir.call @sink(%arg0) : (!rec_T) -> ()
+    cir.return
+  }
+
+  // Indirect: passed in memory the callee owns.
+  // CHECK-LABEL: define void @indirect(ptr
+  // CHECK: %[[F:.*]] = load %struct.Big, ptr
+  // CHECK-NEXT: %[[E:.*]] = alloca %struct.Big
+  // CHECK-NEXT: store %struct.Big %[[F]], ptr %[[E]]
+  // CHECK-NEXT: %[[V:.*]] = load %struct.Big, ptr %[[E]]
+  // CHECK: store i64 5, ptr
+  // CHECK: store %struct.Big %[[V]], ptr %[[TMP:.*]], align 8
+  // CHECK-NEXT: call void @sinkBig(ptr {{.*}}%[[TMP]])
+  cir.func @indirect(%arg0: !rec_Big) {
+    %0 = cir.alloca !rec_Big, !cir.ptr<!rec_Big>, ["b", init] {alignment = 8 : i64}
+    cir.store %arg0, %0 : !rec_Big, !cir.ptr<!rec_Big>
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_Big> -> !cir.ptr<!s64i>
+    %2 = cir.const #cir.int<5> : !s64i
+    cir.store %2, %1 : !s64i, !cir.ptr<!s64i>
+    cir.call @sinkBig(%arg0) : (!rec_Big) -> ()
+    cir.return
+  }
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+!rec_Huge = !cir.record<struct "Huge" {!cir.array<!s32i x 18>}>
+module attributes {cir.triple = "armv7-none-linux-androideabi29",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @sinkHuge(!rec_Huge)
+
+  // Passed `byval`.
+  // CHECK-LABEL: define void @byval(ptr noundef byval(%struct.Huge) align 4 %0)
+  // CHECK-NEXT: %[[F:.*]] = load %struct.Huge, ptr %0
+  // CHECK-NEXT: %[[E:.*]] = alloca %struct.Huge
+  // CHECK-NEXT: store %struct.Huge %[[F]], ptr %[[E]]
+  // CHECK-NEXT: %[[V:.*]] = load %struct.Huge, ptr %[[E]]
+  // CHECK: store i32 5, ptr
+  // CHECK: store %struct.Huge %[[V]], ptr %[[TMP:.*]], align 4
+  // CHECK-NEXT: call void @sinkHuge(ptr {{.*}}%[[TMP]])
+  cir.func @byval(%arg0: !rec_Huge) {
+    %0 = cir.alloca !rec_Huge, !cir.ptr<!rec_Huge>, ["h", init] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !rec_Huge, !cir.ptr<!rec_Huge>
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_Huge> -> !cir.ptr<!cir.array<!s32i x 18>>
+    %2 = cir.cast array_to_ptrdecay %1 : !cir.ptr<!cir.array<!s32i x 18>> -> !cir.ptr<!s32i>
+    %3 = cir.const #cir.int<5> : !s32i
+    cir.store %3, %2 : !s32i, !cir.ptr<!s32i>
+    cir.call @sinkHuge(%arg0) : (!rec_Huge) -> ()
+    cir.return
+  }
+}

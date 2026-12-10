@@ -1,0 +1,275 @@
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg{forward-records=true forward-records-auto-var-init=true}))' -o - | FileCheck %s
+// RUN: cir-opt %s -cir-structured-mem2reg-forward-records-auto-var-init --pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg{forward-records=true}))' -o - | FileCheck %s
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg{forward-records=true}))' -o - | FileCheck %s --check-prefix=OFF
+//
+// With forward-records-auto-var-init, the auto-init fill of a record local
+// (CIRGen's memset or store, which cir::getAutoVarInit finds) is the
+// local's initial value, not another write. A read after the store reads
+// the stored value; a read after the fill and before the store, in the
+// fill's block, reads zero; any other read keeps the local, so no read sees
+// one value on one path and another on the next. The command-line option
+// -cir-structured-mem2reg-forward-records-auto-var-init does the same
+// wherever forward-records runs. Without either, the fill keeps the local,
+// as before.
+
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+!void = !cir.void
+!rec_P = !cir.record<struct "P" {!s32i, !s32i}>
+
+module {
+  // The fill, one store, then member reads: the reads take the stored value.
+  // CHECK-LABEL: cir.func @after_store(
+  // CHECK-NOT: cir.alloca
+  // CHECK-NOT: cir.libc.memset
+  // CHECK-NOT: cir.auto_var_init
+  // CHECK: %[[V:.*]] = cir.load %arg0 : !cir.ptr<!rec_P>, !rec_P
+  // CHECK: cir.extract_member %[[V]][1]
+  // OFF-LABEL: cir.func @after_store(
+  // OFF: cir.alloca !rec_P
+  cir.func @after_store(%arg0: !cir.ptr<!rec_P>) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init] {alignment = 4 : i64}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_P> -> !cir.ptr<!void>
+    %2 = cir.const #cir.int<8> : !u64i
+    %3 = cir.const #cir.int<0> : !s32i
+    cir.libc.memset %2 bytes from %1 set to %3 {cir.auto_init, cir.dst_align = 4 : i64} : !cir.ptr<!void>, !s32i, !u64i
+    %4 = cir.load %arg0 : !cir.ptr<!rec_P>, !rec_P
+    cir.store align(4) %4, %0 : !rec_P, !cir.ptr<!rec_P>
+    %5 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %6 = cir.load align(4) %5 : !cir.ptr<!s32i>, !s32i
+    cir.return %6 : !s32i
+  }
+
+  // A read between the fill and the store reads zero.
+  // CHECK-LABEL: cir.func @read_before_store(
+  // CHECK-NOT: cir.alloca
+  // CHECK: %[[Z:.*]] = cir.const #cir.int<0> : !s32i
+  // CHECK: %[[V:.*]] = cir.load %arg0 : !cir.ptr<!rec_P>, !rec_P
+  // CHECK: %[[A:.*]] = cir.extract_member %[[V]][0]
+  // CHECK: cir.binop(add, %[[Z]], %[[A]])
+  cir.func @read_before_store(%arg0: !cir.ptr<!rec_P>) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init] {alignment = 4 : i64}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_P> -> !cir.ptr<!void>
+    %2 = cir.const #cir.int<8> : !u64i
+    %3 = cir.const #cir.int<0> : !s32i
+    cir.libc.memset %2 bytes from %1 set to %3 {cir.auto_init, cir.dst_align = 4 : i64} : !cir.ptr<!void>, !s32i, !u64i
+    %4 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %5 = cir.load align(4) %4 : !cir.ptr<!s32i>, !s32i
+    %6 = cir.load %arg0 : !cir.ptr<!rec_P>, !rec_P
+    cir.store align(4) %6, %0 : !rec_P, !cir.ptr<!rec_P>
+    %7 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %8 = cir.load align(4) %7 : !cir.ptr<!s32i>, !s32i
+    %9 = cir.binop(add, %5, %8) nsw : !s32i
+    cir.return %9 : !s32i
+  }
+
+  // No store: a copy out and a whole read read zero. The copy becomes a
+  // memset of the destination, which zeroes its padding as the fill and the
+  // copy did; a store of #cir.zero would write only the members.
+  // CHECK-LABEL: cir.func @only_fill(
+  // CHECK-NOT: cir.alloca
+  // CHECK: %[[D:.*]] = cir.cast bitcast %arg0 : !cir.ptr<!rec_P> -> !cir.ptr<!void>
+  // CHECK: cir.libc.memset %{{.*}} bytes from %[[D]] set to %{{.*}} {cir.dst_align = 4 : i64}
+  // CHECK-NOT: cir.copy
+  // CHECK: cir.const #cir.zero : !rec_P
+  cir.func @only_fill(%arg0: !cir.ptr<!rec_P>) -> !rec_P {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init] {alignment = 4 : i64}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_P> -> !cir.ptr<!void>
+    %2 = cir.const #cir.int<8> : !u64i
+    %3 = cir.const #cir.int<0> : !s32i
+    cir.libc.memset %2 bytes from %1 set to %3 {cir.auto_init, cir.dst_align = 4 : i64} : !cir.ptr<!void>, !s32i, !u64i
+    cir.copy %0 to %arg0 {dst_alignment = 4 : i64, src_alignment = 4 : i64} : !cir.ptr<!rec_P>
+    %4 = cir.load align(4) %0 : !cir.ptr<!rec_P>, !rec_P
+    cir.return %4 : !rec_P
+  }
+
+  // The store in a branch and a read after the branch: either value, so the
+  // local stays.
+  // CHECK-LABEL: cir.func @store_in_if(
+  // CHECK: cir.alloca !rec_P
+  cir.func @store_in_if(%arg0: !cir.ptr<!rec_P>, %arg1: !cir.bool) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init] {alignment = 4 : i64}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_P> -> !cir.ptr<!void>
+    %2 = cir.const #cir.int<8> : !u64i
+    %3 = cir.const #cir.int<0> : !s32i
+    cir.libc.memset %2 bytes from %1 set to %3 {cir.auto_init, cir.dst_align = 4 : i64} : !cir.ptr<!void>, !s32i, !u64i
+    cir.if %arg1 {
+      %6 = cir.load %arg0 : !cir.ptr<!rec_P>, !rec_P
+      cir.store align(4) %6, %0 : !rec_P, !cir.ptr<!rec_P>
+    }
+    %4 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %5 = cir.load align(4) %4 : !cir.ptr<!s32i>, !s32i
+    cir.return %5 : !s32i
+  }
+
+  // A read in the store's branch, before the store: the branch may run in a
+  // loop around it, so the local stays.
+  // CHECK-LABEL: cir.func @read_in_store_branch(
+  // CHECK: cir.alloca !rec_P
+  cir.func @read_in_store_branch(%arg0: !cir.ptr<!rec_P>, %arg1: !cir.bool) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init] {alignment = 4 : i64}
+    %r = cir.alloca !s32i, !cir.ptr<!s32i>, ["r"] {alignment = 4 : i64}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_P> -> !cir.ptr<!void>
+    %2 = cir.const #cir.int<8> : !u64i
+    %3 = cir.const #cir.int<0> : !s32i
+    cir.libc.memset %2 bytes from %1 set to %3 {cir.auto_init, cir.dst_align = 4 : i64} : !cir.ptr<!void>, !s32i, !u64i
+    cir.store %3, %r : !s32i, !cir.ptr<!s32i>
+    cir.if %arg1 {
+      %4 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+      %5 = cir.load align(4) %4 : !cir.ptr<!s32i>, !s32i
+      cir.store %5, %r : !s32i, !cir.ptr<!s32i>
+      %6 = cir.load %arg0 : !cir.ptr<!rec_P>, !rec_P
+      cir.store align(4) %6, %0 : !rec_P, !cir.ptr<!rec_P>
+    }
+    %7 = cir.load %r : !cir.ptr<!s32i>, !s32i
+    cir.return %7 : !s32i
+  }
+
+  // Declared in a loop body: the fill runs each iteration, the read before
+  // the store reads zero and the read after it the stored value.
+  // CHECK-LABEL: cir.func @in_loop(
+  // CHECK-NOT: cir.alloca !rec_P
+  // CHECK: cir.for
+  // CHECK: cir.const #cir.int<0> : !s32i
+  // CHECK: cir.extract_member
+  cir.func @in_loop(%arg0: !cir.ptr<!rec_P>, %arg1: !cir.bool) -> !s32i {
+    %s = cir.alloca !s32i, !cir.ptr<!s32i>, ["s"] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    cir.store %c0, %s : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      cir.condition(%arg1)
+    } body {
+      %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init] {alignment = 4 : i64}
+      %1 = cir.cast bitcast %0 : !cir.ptr<!rec_P> -> !cir.ptr<!void>
+      %2 = cir.const #cir.int<8> : !u64i
+      %3 = cir.const #cir.int<0> : !s32i
+      cir.libc.memset %2 bytes from %1 set to %3 {cir.auto_init, cir.dst_align = 4 : i64} : !cir.ptr<!void>, !s32i, !u64i
+      %4 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+      %5 = cir.load align(4) %4 : !cir.ptr<!s32i>, !s32i
+      %6 = cir.load %arg0 : !cir.ptr<!rec_P>, !rec_P
+      cir.store align(4) %6, %0 : !rec_P, !cir.ptr<!rec_P>
+      %7 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+      %8 = cir.load align(4) %7 : !cir.ptr<!s32i>, !s32i
+      %9 = cir.binop(add, %5, %8) nsw : !s32i
+      cir.store %9, %s : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      cir.yield
+    }
+    %10 = cir.load %s : !cir.ptr<!s32i>, !s32i
+    cir.return %10 : !s32i
+  }
+
+  // Declared before a loop whose body reads and then stores: a later
+  // iteration reads the stored value, so the local stays.
+  // CHECK-LABEL: cir.func @across_loop(
+  // CHECK: cir.alloca !rec_P
+  cir.func @across_loop(%arg0: !cir.ptr<!rec_P>, %arg1: !cir.bool) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init] {alignment = 4 : i64}
+    %s = cir.alloca !s32i, !cir.ptr<!s32i>, ["s"] {alignment = 4 : i64}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_P> -> !cir.ptr<!void>
+    %2 = cir.const #cir.int<8> : !u64i
+    %3 = cir.const #cir.int<0> : !s32i
+    cir.libc.memset %2 bytes from %1 set to %3 {cir.auto_init, cir.dst_align = 4 : i64} : !cir.ptr<!void>, !s32i, !u64i
+    cir.store %3, %s : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      cir.condition(%arg1)
+    } body {
+      %4 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+      %5 = cir.load align(4) %4 : !cir.ptr<!s32i>, !s32i
+      cir.store %5, %s : !s32i, !cir.ptr<!s32i>
+      %6 = cir.load %arg0 : !cir.ptr<!rec_P>, !rec_P
+      cir.store align(4) %6, %0 : !rec_P, !cir.ptr<!rec_P>
+      cir.yield
+    } step {
+      cir.yield
+    }
+    %7 = cir.load %s : !cir.ptr<!s32i>, !s32i
+    cir.return %7 : !s32i
+  }
+
+  // A pattern fill read before the store: the read would need the pattern
+  // value, so the local stays. A pattern fill that no read reaches goes.
+  // CHECK-LABEL: cir.func @pattern_read(
+  // CHECK: cir.alloca !rec_P
+  // CHECK-LABEL: cir.func @pattern_unread(
+  // CHECK-NOT: cir.alloca
+  // CHECK-NOT: cir.libc.memset
+  cir.func @pattern_read(%arg0: !cir.ptr<!rec_P>) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init] {alignment = 4 : i64}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_P> -> !cir.ptr<!void>
+    %2 = cir.const #cir.int<8> : !u64i
+    %3 = cir.const #cir.int<170> : !s32i
+    cir.libc.memset %2 bytes from %1 set to %3 {cir.auto_init, cir.dst_align = 4 : i64} : !cir.ptr<!void>, !s32i, !u64i
+    %4 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %5 = cir.load align(4) %4 : !cir.ptr<!s32i>, !s32i
+    %6 = cir.load %arg0 : !cir.ptr<!rec_P>, !rec_P
+    cir.store align(4) %6, %0 : !rec_P, !cir.ptr<!rec_P>
+    cir.return %5 : !s32i
+  }
+  cir.func @pattern_unread(%arg0: !cir.ptr<!rec_P>) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init] {alignment = 4 : i64}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_P> -> !cir.ptr<!void>
+    %2 = cir.const #cir.int<8> : !u64i
+    %3 = cir.const #cir.int<170> : !s32i
+    cir.libc.memset %2 bytes from %1 set to %3 {cir.auto_init, cir.dst_align = 4 : i64} : !cir.ptr<!void>, !s32i, !u64i
+    %6 = cir.load %arg0 : !cir.ptr<!rec_P>, !rec_P
+    cir.store align(4) %6, %0 : !rec_P, !cir.ptr<!rec_P>
+    %4 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %5 = cir.load align(4) %4 : !cir.ptr<!s32i>, !s32i
+    cir.return %5 : !s32i
+  }
+
+  // P p; int r = -1; switch (k) { case 0: { p = *q; case 1: r = p.a; } }
+  // A case nested after the store, as in Duff's device: for k == 1 the
+  // switch enters it past the store, so the read there reads the fill. The
+  // order checks read block order only, so a function with such a switch
+  // keeps its locals.
+  // CHECK-LABEL: cir.func @nested_case(
+  // CHECK-NEXT: cir.alloca !rec_P
+  // CHECK-NOT: cir.extract_member
+  // CHECK: cir.return
+  cir.func @nested_case(%k: !s32i, %q: !cir.ptr<!rec_P>) -> !s32i {
+    %p = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init] {alignment = 4 : i64}
+    %r = cir.alloca !s32i, !cir.ptr<!s32i>, ["r", init] {alignment = 4 : i64}
+    %0 = cir.cast bitcast %p : !cir.ptr<!rec_P> -> !cir.ptr<!void>
+    %1 = cir.const #cir.int<8> : !u64i
+    %2 = cir.const #cir.int<0> : !s32i
+    cir.libc.memset %1 bytes from %0 set to %2 {cir.auto_init, cir.dst_align = 4 : i64} : !cir.ptr<!void>, !s32i, !u64i
+    %v = cir.load align(4) %q : !cir.ptr<!rec_P>, !rec_P
+    %m1 = cir.const #cir.int<-1> : !s32i
+    cir.store %m1, %r : !s32i, !cir.ptr<!s32i>
+    cir.switch(%k : !s32i) {
+      cir.case(equal, [#cir.int<0> : !s32i]) {
+        cir.scope {
+          cir.store align(4) %v, %p : !rec_P, !cir.ptr<!rec_P>
+          cir.case(equal, [#cir.int<1> : !s32i]) {
+            %a = cir.get_member %p[0] {name = "a"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+            %x = cir.load align(4) %a : !cir.ptr<!s32i>, !s32i
+            cir.store %x, %r : !s32i, !cir.ptr<!s32i>
+            cir.yield
+          }
+        }
+        cir.yield
+      }
+      cir.yield
+    }
+    %res = cir.load %r : !cir.ptr<!s32i>, !s32i
+    cir.return %res : !s32i
+  }
+
+  // A copy out to another address space keeps that address space in the
+  // memset's pointer.
+  // CHECK-LABEL: cir.func @addr_space_copy(
+  // CHECK: %[[D:.*]] = cir.cast bitcast %arg0 : !cir.ptr<!rec_P, target_address_space(5)> -> !cir.ptr<!void, target_address_space(5)>
+  // CHECK: cir.libc.memset %{{.*}} bytes from %[[D]] set to %{{.*}} {cir.dst_align = 4 : i64} : !cir.ptr<!void, target_address_space(5)>
+  cir.func @addr_space_copy(%arg0: !cir.ptr<!rec_P, target_address_space(5)>) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P, target_address_space(5)>, ["p"] {alignment = 4 : i64}
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_P, target_address_space(5)> -> !cir.ptr<!void, target_address_space(5)>
+    %2 = cir.const #cir.int<8> : !u64i
+    %3 = cir.const #cir.int<0> : !s32i
+    cir.libc.memset %2 bytes from %1 set to %3 {cir.auto_init, cir.dst_align = 4 : i64} : !cir.ptr<!void, target_address_space(5)>, !s32i, !u64i
+    cir.copy %0 to %arg0 : !cir.ptr<!rec_P, target_address_space(5)>
+    cir.return
+  }
+}

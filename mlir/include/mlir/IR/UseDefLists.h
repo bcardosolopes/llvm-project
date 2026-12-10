@@ -57,6 +57,45 @@ public:
       nextUse->back = &nextUse;
   }
 
+  // Constant-time edits of a use list, for passes that keep the
+  // order LLVM's use lists have: a use is put back in its place without a
+  // walk of the list.
+
+  /// The use before this one in its list, or null when it heads the list
+  /// (`head` is the list's first-use link, see
+  /// IRObjectWithUseList::getFirstUseLink).
+  IROperandBase *getPrevUse(IROperandBase *const *head) const {
+    if (!back || back == head)
+      return nullptr;
+    return reinterpret_cast<IROperandBase *>(
+        reinterpret_cast<char *>(back) -
+        (reinterpret_cast<const char *>(&nextUse) -
+         reinterpret_cast<const char *>(this)));
+  }
+  /// Moves this use, in its list, to just before `next` (a use of the same
+  /// value).
+  void moveUseBefore(IROperandBase *next) {
+    if (next == this)
+      return;
+    removeFromCurrent();
+    back = next->back;
+    *back = this;
+    nextUse = next;
+    next->back = &nextUse;
+  }
+  /// Moves this use, in its list, to just after `prev` (a use of the same
+  /// value).
+  void moveUseAfter(IROperandBase *prev) {
+    if (prev == this || prev->nextUse == this)
+      return;
+    removeFromCurrent();
+    nextUse = prev->nextUse;
+    if (nextUse)
+      nextUse->back = &nextUse;
+    prev->nextUse = this;
+    back = &prev->nextUse;
+  }
+
 protected:
   IROperandBase(Operation *owner) : owner(owner) {}
   IROperandBase(IROperandBase &&other) : owner(other.owner) {
@@ -272,6 +311,9 @@ public:
 
   /// Returns a range of all users.
   user_range getUsers() const { return {user_begin(), user_end()}; }
+
+  /// The list's first-use link, for IROperandBase::getPrevUse.
+  detail::IROperandBase *const *getFirstUseLink() const { return &firstUse; }
 
 protected:
   IRObjectWithUseList() = default;

@@ -1,0 +1,498 @@
+// RUN: sed -e '/cir.debug.value/d' -e '/#cir.poison/d' \
+// RUN:   -e 's/, llvm.di_composite_types = \[[^]]*\]//' %s > %t.plain.cir
+//
+// RUN: cir-opt %s -cir-structured-inline='policy=slot-a drop-unused=true dead-callee=true single-use=hidden' \
+// RUN:   -o %t.slota.g.cir
+// RUN: cir-opt %t.plain.cir \
+// RUN:   -cir-structured-inline='policy=slot-a drop-unused=true dead-callee=true single-use=hidden' \
+// RUN:   -o %t.slota.p.cir
+// RUN: sed -e '/cir.debug.value/d' -e '/#cir.poison/d' \
+// RUN:   -e 's/, llvm.di_composite_types = \[[^]]*\]//' %t.slota.g.cir \
+// RUN:   | cir-opt -o %t.slota.g.stripped.cir
+// RUN: cir-opt %t.slota.p.cir -o %t.slota.p.again.cir
+// RUN: diff %t.slota.g.stripped.cir %t.slota.p.again.cir
+// RUN: FileCheck --input-file=%t.slota.g.cir %s --check-prefix=SLOTA
+// RUN: FileCheck --input-file=%t.slota.g.cir %s --check-prefix=DEBUG
+// RUN: FileCheck --input-file=%t.slota.p.cir %s --check-prefix=SLOTA
+//
+// The compile's pipeline runs mem2reg before the inliner, and mem2reg reads
+// the variables recorded on the allocas.
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg),cir-structured-inline{policy=slot-a})' -o /dev/null
+//
+// RUN: cir-opt %s -cir-structured-inline -o %t.loops.g.cir
+// RUN: cir-opt %t.plain.cir -cir-structured-inline -o %t.loops.p.cir
+// RUN: sed -e '/cir.debug.value/d' -e '/#cir.poison/d' \
+// RUN:   -e 's/, llvm.di_composite_types = \[[^]]*\]//' %t.loops.g.cir \
+// RUN:   | cir-opt -o %t.loops.g.stripped.cir
+// RUN: cir-opt %t.loops.p.cir -o %t.loops.p.again.cir
+// RUN: diff %t.loops.g.stripped.cir %t.loops.p.again.cir
+// RUN: FileCheck --input-file=%t.loops.g.cir %s --check-prefix=LOOPS
+// RUN: FileCheck --input-file=%t.loops.g.cir %s --check-prefix=LOOPSDEBUG
+// RUN: FileCheck --input-file=%t.loops.p.cir %s --check-prefix=LOOPS
+//
+// RUN: cir-opt %s -cir-structured-inline='policy=slot-a max-caller-size=5 dead-callee=true single-use=hidden' \
+// RUN:   -o %t.small.g.cir
+// RUN: cir-opt %t.plain.cir \
+// RUN:   -cir-structured-inline='policy=slot-a max-caller-size=5 dead-callee=true single-use=hidden' \
+// RUN:   -o %t.small.p.cir
+// RUN: sed -e '/cir.debug.value/d' -e '/#cir.poison/d' \
+// RUN:   -e 's/, llvm.di_composite_types = \[[^]]*\]//' %t.small.g.cir \
+// RUN:   | cir-opt -o %t.small.g.stripped.cir
+// RUN: cir-opt %t.small.p.cir -o %t.small.p.again.cir
+// RUN: diff %t.small.g.stripped.cir %t.small.p.again.cir
+// RUN: FileCheck --input-file=%t.small.g.cir %s --check-prefix=SMALL
+//
+// With `-g`, ClangIR carries `cir.debug.value` ops on the values of recorded
+// variables. They are not code. The structured inliner inlines the same calls
+// and makes the same code with them as without them: the same input with its
+// debug values removed gives the same output, once the debug values and the
+// poison values they keep are removed from it. A debug value of a value the
+// inliner erases takes poison.
+
+!s32i = !cir.int<s, 32>
+!rec_NT = !cir.record<struct "NT" {!s32i}>
+!rec_P = !cir.record<struct "P" {!s32i, !s32i}>
+!rec_W = !cir.record<struct "W" {!rec_P}>
+#di_file = #llvm.di_file<"t.cpp" in "">
+#di_once = #llvm.di_subprogram<scope = #di_file, name = "once", linkageName = "_ZN1S4onceEi", file = #di_file, line = 1, subprogramFlags = Optimized>
+#di_s = #llvm.di_composite_type<tag = DW_TAG_structure_type, name = "S", file = #di_file, line = 1, elements = #di_once>
+module attributes {cir.record_abi = {NT = 1 : i32}, llvm.di_composite_types = [#di_s]} {
+  cir.func private @ext()
+
+  // Six ops of code fit the size threshold of 10; the debug values do not
+  // count.
+  cir.func internal private @_ZL5sizedi(%arg0: !s32i) -> !s32i {
+    cir.debug.value %arg0 {varInfo = "a"} : !s32i
+    %0 = cir.const #cir.int<1> : !s32i
+    %1 = cir.binop(add, %arg0, %0) nsw : !s32i
+    cir.debug.value %1 {varInfo = "b"} : !s32i
+    %2 = cir.binop(mul, %1, %arg0) nsw : !s32i
+    cir.debug.value %2 {varInfo = "c"} : !s32i
+    %3 = cir.binop(sub, %2, %1) nsw : !s32i
+    cir.debug.value %3 {varInfo = "d"} : !s32i
+    %4 = cir.binop(xor, %3, %2) : !s32i
+    cir.debug.value %4 {varInfo = "e"} : !s32i
+    %5 = cir.binop(or, %4, %arg0) : !s32i
+    cir.debug.value %5 {varInfo = "f"} : !s32i
+    %6 = cir.binop(and, %5, %3) : !s32i
+    cir.return %6 : !s32i
+  }
+
+  // A local stored once is forwarded, though a debug value holds its
+  // address.
+  cir.func internal private @_ZL3fwdi(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["w", init] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    cir.debug.value %0 {varInfo = "p"} : !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    %2 = cir.binop(add, %1, %1) nsw : !s32i
+    cir.return %2 : !s32i
+  }
+
+  // A local stored twice keeps its slot. Its alloca records a variable.
+  cir.func internal private @_ZL5twicei(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["w2", init] {alignment = 4 : i64, cir.debug_local = "w2", cir.debug_more_locals = [["m", loc("t.cpp":9:3), unit]]}
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    %2 = cir.binop(add, %1, %1) nsw : !s32i
+    cir.store %2, %0 : !s32i, !cir.ptr<!s32i>
+    %3 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %3 : !s32i
+  }
+
+  // SLOTA-LABEL: cir.func @loop(
+  // SLOTA-NOT: cir.call
+  // SLOTA-NOT: cir.alloca !s32i, !cir.ptr<!s32i>, ["w", init]
+  // SLOTA: cir.return
+  // DEBUG-LABEL: cir.func @loop(
+  // DEBUG: %[[NOADDR:.*]] = cir.const #cir.poison : !cir.ptr<!s32i>
+  // DEBUG: cir.debug.value %{{.*}} {varInfo = "f"} : !s32i
+  // DEBUG: cir.debug.value %[[NOADDR]] {varInfo = "p"}
+  // LOOPS-LABEL: cir.func @loop(
+  // LOOPS-NOT: cir.call
+  // LOOPS-NOT: cir.alloca !s32i, !cir.ptr<!s32i>, ["w", init]
+  // The variables recorded on the callee's allocas go too.
+  // LOOPS: cir.alloca !s32i, !cir.ptr<!s32i>, ["w2", init] {alignment = 4 : i64}
+  // LOOPS-NOT: cir.debug_
+  // LOOPS: cir.return
+  // The default policy gives the inlined ops the call's location, outside
+  // the callee's scope, so the callee's debug values go.
+  // LOOPSDEBUG-LABEL: cir.func @loop(
+  // LOOPSDEBUG-NOT: cir.debug.value
+  // LOOPSDEBUG: cir.return
+
+  cir.func @loop(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %1 = cir.const #cir.int<0> : !s32i
+    cir.store %1, %0 : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %3 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+      %4 = cir.cmp(lt, %3, %arg0) : !s32i, !cir.bool
+      cir.condition(%4)
+    } body {
+      %3 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+      %4 = cir.call @_ZL5sizedi(%3) : (!s32i) -> !s32i
+      %5 = cir.call @_ZL5sizedi(%4) : (!s32i) -> !s32i
+      %6 = cir.call @_ZL3fwdi(%5) : (!s32i) -> !s32i
+      %7 = cir.call @_ZL3fwdi(%6) : (!s32i) -> !s32i
+      %8 = cir.call @_ZL5twicei(%7) : (!s32i) -> !s32i
+      %9 = cir.call @_ZL5twicei(%8) : (!s32i) -> !s32i
+      cir.store %9, %0 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      cir.yield
+    }
+    %2 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %2 : !s32i
+  }
+
+  // A record passed by address: the argument has a debug value besides the
+  // store into its slot, a debug value holds the slot's address before the
+  // store, and the load of the caller's temporary has a debug value too, as
+  // the temporary has after the call.
+  cir.func internal private @_ZL4getx2NT(%arg0: !rec_NT) -> !s32i {
+    %0 = cir.alloca !rec_NT, !cir.ptr<!rec_NT>, ["n", init] {alignment = 4 : i64}
+    cir.debug.value %0 {varInfo = "pn"} : !cir.ptr<!rec_NT>
+    cir.store %arg0, %0 : !rec_NT, !cir.ptr<!rec_NT>
+    cir.debug.value %arg0 {varInfo = "n"} : !rec_NT
+    %1 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_NT> -> !cir.ptr<!s32i>
+    %2 = cir.load align(4) %1 : !cir.ptr<!s32i>, !s32i
+    cir.return %2 : !s32i
+  }
+
+  // SLOTA-LABEL: cir.func @argAddr(
+  // SLOTA: %[[TMP:.*]] = cir.alloca !rec_NT, !cir.ptr<!rec_NT>, ["agg.tmp0"]
+  // SLOTA: cir.copy %arg0 to %[[TMP]]
+  // SLOTA-NOT: cir.call
+  // SLOTA-NOT: cir.load {{.*}} : !cir.ptr<!rec_NT>, !rec_NT
+  // SLOTA: cir.get_member %[[TMP]][0]
+  // DEBUG-LABEL: cir.func @argAddr(
+  // DEBUG: %[[NOTMP:.*]] = cir.const #cir.poison : !rec_NT
+  // DEBUG: cir.debug.value %[[NOTMP]] {varInfo = "tmp"}
+  // DEBUG: cir.debug.value %[[NOTMP]] {varInfo = "n"}
+  // DEBUG: cir.debug.value %{{.*}} {varInfo = "tp"} : !cir.ptr<!rec_NT>
+  cir.func @argAddr(%arg0: !cir.ptr<!rec_NT>) -> !s32i {
+    %0 = cir.alloca !rec_NT, !cir.ptr<!rec_NT>, ["agg.tmp0"] {alignment = 4 : i64}
+    cir.copy %arg0 to %0 : !cir.ptr<!rec_NT>
+    %1 = cir.load align(4) %0 : !cir.ptr<!rec_NT>, !rec_NT
+    cir.debug.value %1 {varInfo = "tmp"} : !rec_NT
+    %2 = cir.call @_ZL4getx2NT(%1) : (!rec_NT) -> !s32i
+    cir.debug.value %0 {varInfo = "tp"} : !cir.ptr<!rec_NT>
+    cir.return %2 : !s32i
+  }
+
+  // A record returned by address: the load every return gives and the call
+  // result have debug values.
+  cir.func internal private @_ZL4makei(%arg0: !s32i) -> !rec_NT {
+    %0 = cir.alloca !rec_NT, !cir.ptr<!rec_NT>, ["__retval", init, return_slot] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_NT> -> !cir.ptr<!s32i>
+    cir.store %arg0, %1 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.load %0 : !cir.ptr<!rec_NT>, !rec_NT
+    cir.debug.value %2 {varInfo = "r"} : !rec_NT
+    cir.return %2 : !rec_NT
+  }
+
+  // SLOTA-LABEL: cir.func @resAddr(
+  // SLOTA: %[[N:.*]] = cir.alloca !rec_NT, !cir.ptr<!rec_NT>, ["n", init]
+  // SLOTA-NOT: cir.call
+  // SLOTA: cir.get_member %[[N]][0]
+  // SLOTA-NEXT: cir.store %arg0
+  // SLOTA-NOT: cir.store {{.*}} : !rec_NT
+  // SLOTA: cir.return
+  cir.func @resAddr(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_NT, !cir.ptr<!rec_NT>, ["n", init] {alignment = 4 : i64}
+    %1 = cir.call @_ZL4makei(%arg0) : (!s32i) -> !rec_NT
+    cir.debug.value %1 {varInfo = "n"} : !rec_NT
+    cir.store align(4) %1, %0 : !rec_NT, !cir.ptr<!rec_NT>
+    %2 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_NT> -> !cir.ptr<!s32i>
+    %3 = cir.load align(4) %2 : !cir.ptr<!s32i>, !s32i
+    cir.return %3 : !s32i
+  }
+
+  // A record returned as a value: the result is copied into the object it
+  // initializes, though the load and the result have debug values.
+  cir.func internal private @_ZL3mkpi(%arg0: !s32i) -> !rec_P {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["__retval", init, return_slot] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %arg0, %1 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %arg0, %2 : !s32i, !cir.ptr<!s32i>
+    %3 = cir.load %0 : !cir.ptr<!rec_P>, !rec_P
+    cir.debug.value %3 {varInfo = "r"} : !rec_P
+    cir.return %3 : !rec_P
+  }
+
+  // The returned record is loaded from a member, so there is no return slot:
+  // the inlined body yields that load, which has a debug value.
+  cir.func internal private @_ZL4mkwpi(%arg0: !s32i) -> !rec_P {
+    %0 = cir.alloca !rec_W, !cir.ptr<!rec_W>, ["w", init] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "p"} : !cir.ptr<!rec_W> -> !cir.ptr<!rec_P>
+    %2 = cir.get_member %1[0] {name = "a"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %arg0, %2 : !s32i, !cir.ptr<!s32i>
+    %3 = cir.get_member %1[1] {name = "b"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %arg0, %3 : !s32i, !cir.ptr<!s32i>
+    %4 = cir.load %1 : !cir.ptr<!rec_P>, !rec_P
+    cir.debug.value %4 {varInfo = "r"} : !rec_P
+    cir.return %4 : !rec_P
+  }
+
+  // SLOTA-LABEL: cir.func @resMember(
+  // SLOTA: %[[Q:.*]] = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["q", init]
+  // SLOTA-NOT: cir.call
+  // SLOTA: cir.copy %{{.*}} to %[[Q]]
+  // SLOTA-NOT: cir.store {{.*}} : !rec_P
+  // SLOTA: cir.return
+  cir.func @resMember(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["q", init] {alignment = 4 : i64}
+    %1 = cir.call @_ZL4mkwpi(%arg0) : (!s32i) -> !rec_P
+    cir.store align(4) %1, %0 : !rec_P, !cir.ptr<!rec_P>
+    %2 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %3 = cir.load align(4) %2 : !cir.ptr<!s32i>, !s32i
+    cir.return %3 : !s32i
+  }
+
+  // SLOTA-LABEL: cir.func @resVal(
+  // SLOTA: %[[P:.*]] = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init]
+  // SLOTA-NOT: cir.call
+  // SLOTA: cir.copy %{{.*}} to %[[P]]
+  // SLOTA-NOT: cir.store {{.*}} : !rec_P
+  // SLOTA: cir.return
+  cir.func @resVal(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init] {alignment = 4 : i64}
+    %1 = cir.call @_ZL3mkpi(%arg0) : (!s32i) -> !rec_P
+    cir.debug.value %1 {varInfo = "p"} : !rec_P
+    cir.store align(4) %1, %0 : !rec_P, !cir.ptr<!rec_P>
+    %2 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %3 = cir.load align(4) %2 : !cir.ptr<!s32i>, !s32i
+    cir.return %3 : !s32i
+  }
+
+  // A record passed as a value: the argument is copied into the parameter's
+  // slot from the caller's object, though debug values use the argument
+  // before the store and between the load and the call, and one holds the
+  // address of the caller's temporary.
+  cir.func internal private @_ZL3sum1P(%arg0: !rec_P) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init] {alignment = 4 : i64}
+    cir.debug.value %arg0 {varInfo = "p"} : !rec_P
+    cir.store %arg0, %0 : !rec_P, !cir.ptr<!rec_P>
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %2 = cir.load align(4) %1 : !cir.ptr<!s32i>, !s32i
+    %3 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %4 = cir.load align(4) %3 : !cir.ptr<!s32i>, !s32i
+    %5 = cir.binop(add, %2, %4) nsw : !s32i
+    cir.return %5 : !s32i
+  }
+
+  // SLOTA-LABEL: cir.func @argVal(
+  // SLOTA-NOT: ["agg.tmp0"]
+  // SLOTA: %[[SLOT:.*]] = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init]
+  // SLOTA-NOT: cir.call
+  // SLOTA: cir.copy %arg0 to %[[SLOT]]
+  // SLOTA: cir.return
+  // DEBUG-LABEL: cir.func @argVal(
+  // DEBUG: %[[NOQ:.*]] = cir.const #cir.poison : !rec_P
+  // DEBUG: cir.debug.value %[[NOQ]] {varInfo = "q"}
+  cir.func @argVal(%arg0: !cir.ptr<!rec_P>) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["agg.tmp0"] {alignment = 4 : i64}
+    cir.copy %arg0 to %0 : !cir.ptr<!rec_P>
+    cir.debug.value %0 {varInfo = "t"} : !cir.ptr<!rec_P>
+    %1 = cir.load align(4) %0 : !cir.ptr<!rec_P>, !rec_P
+    cir.debug.value %1 {varInfo = "q"} : !rec_P
+    %2 = cir.call @_ZL3sum1P(%1) : (!rec_P) -> !s32i
+    cir.return %2 : !s32i
+  }
+
+  // Nested returns: the return slot's loads have debug values, and only a
+  // debug value follows the `cir.if` that holds a return, so nothing needs
+  // the guard.
+  cir.func always_inline linkonce_odr @_Z4picki(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["__retval", return_slot] {alignment = 4 : i64}
+    %1 = cir.const #cir.int<0> : !s32i
+    %2 = cir.cmp(gt, %arg0, %1) : !s32i, !cir.bool
+    cir.if %2 {
+      cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+      %5 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+      cir.debug.value %5 {varInfo = "r"} : !s32i
+      cir.return %5 : !s32i
+    }
+    %3 = cir.unary(minus, %arg0) nsw : !s32i, !s32i
+    cir.store %3, %0 : !s32i, !cir.ptr<!s32i>
+    %4 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.debug.value %4 {varInfo = "r"} : !s32i
+    cir.return %4 : !s32i
+  }
+
+  cir.func always_inline linkonce_odr @_Z5clampPi(%arg0: !cir.ptr<!s32i>) {
+    %0 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+    %1 = cir.const #cir.int<0> : !s32i
+    %2 = cir.cmp(lt, %0, %1) : !s32i, !cir.bool
+    cir.if %2 {
+      cir.store %1, %arg0 : !s32i, !cir.ptr<!s32i>
+      cir.return
+    }
+    cir.debug.value %0 {varInfo = "v"} : !s32i
+    cir.return
+  }
+
+  // SLOTA-LABEL: cir.func @usePick(
+  // SLOTA-NOT: cir.call
+  // SLOTA: ["__inline_done"]
+  // SLOTA: cir.return
+  cir.func @usePick(%arg0: !s32i, %arg1: !cir.ptr<!s32i>) -> !s32i {
+    cir.call @_Z5clampPi(%arg1) : (!cir.ptr<!s32i>) -> ()
+    %0 = cir.call @_Z4picki(%arg0) : (!s32i) -> !s32i
+    cir.return %0 : !s32i
+  }
+
+  // Two records passed as values: between the load of the first argument
+  // and the inlined body, the copy into the second argument's temporary
+  // writes a local that a debug value holds the address of.
+  cir.func internal private @_ZL4sum21PS_(%arg0: !rec_P, %arg1: !rec_P) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["a", init] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["b", init] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !rec_P, !cir.ptr<!rec_P>
+    cir.store %arg1, %1 : !rec_P, !cir.ptr<!rec_P>
+    %2 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %3 = cir.load align(4) %2 : !cir.ptr<!s32i>, !s32i
+    %4 = cir.get_member %1[1] {name = "b"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %5 = cir.load align(4) %4 : !cir.ptr<!s32i>, !s32i
+    %6 = cir.binop(add, %3, %5) nsw : !s32i
+    cir.return %6 : !s32i
+  }
+
+  // SLOTA-LABEL: cir.func @argVal2(
+  // SLOTA-NOT: cir.call
+  // SLOTA: %[[A:.*]] = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["a", init]
+  // SLOTA: cir.copy %arg0 to %[[A]]
+  // SLOTA: cir.return
+  cir.func @argVal2(%arg0: !cir.ptr<!rec_P>, %arg1: !cir.ptr<!rec_P>) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["agg.tmp0"] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["agg.tmp1"] {alignment = 4 : i64}
+    cir.copy %arg0 to %0 : !cir.ptr<!rec_P>
+    %2 = cir.load align(4) %0 : !cir.ptr<!rec_P>, !rec_P
+    cir.copy %arg1 to %1 : !cir.ptr<!rec_P>
+    cir.debug.value %1 {varInfo = "t1"} : !cir.ptr<!rec_P>
+    %3 = cir.load align(4) %1 : !cir.ptr<!rec_P>, !rec_P
+    %4 = cir.call @_ZL4sum21PS_(%2, %3) : (!rec_P, !rec_P) -> !s32i
+    cir.return %4 : !s32i
+  }
+
+  // Nested returns again: the return slot's load at the end is erased with
+  // its debug value, and nothing but debug values follows the `cir.if` that
+  // holds a return, so nothing needs the guard. In a `cir.case`, only a debug
+  // value comes between the `cir.if` and the `cir.break`.
+  cir.func always_inline linkonce_odr @_Z4tailbi(%arg0: !cir.bool, %arg1: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["__retval", return_slot] {alignment = 4 : i64}
+    cir.store %arg1, %0 : !s32i, !cir.ptr<!s32i>
+    cir.if %arg0 {
+      %2 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+      cir.return %2 : !s32i
+    }
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.debug.value %1 {varInfo = "t"} : !s32i
+    cir.return %1 : !s32i
+  }
+
+  cir.func always_inline linkonce_odr @_Z2swi(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["__retval", return_slot] {alignment = 4 : i64}
+    cir.switch(%arg0 : !s32i) {
+      cir.case(equal, [#cir.int<1> : !s32i]) {
+        %4 = cir.const #cir.int<0> : !s32i
+        %5 = cir.cmp(gt, %arg0, %4) : !s32i, !cir.bool
+        cir.if %5 {
+          cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+          %6 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+          cir.return %6 : !s32i
+        }
+        cir.debug.value %arg0 {varInfo = "s"} : !s32i
+        cir.break
+      }
+      cir.yield
+    }
+    %1 = cir.const #cir.int<0> : !s32i
+    cir.store %1, %0 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %2 : !s32i
+  }
+
+  // After the `cir.if` that holds a return, only a debug value of a poison
+  // value comes: neither is code, so nothing needs the guard.
+  cir.func always_inline linkonce_odr @_Z5tailpPi(%arg0: !cir.ptr<!s32i>) {
+    %0 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+    %1 = cir.const #cir.int<0> : !s32i
+    %2 = cir.cmp(lt, %0, %1) : !s32i, !cir.bool
+    cir.if %2 {
+      cir.store %1, %arg0 : !s32i, !cir.ptr<!s32i>
+      cir.return
+    }
+    %3 = cir.const #cir.poison : !s32i
+    cir.debug.value %3 {varInfo = "gone"} : !s32i
+    cir.return
+  }
+
+  // SLOTA-LABEL: cir.func @useTail(
+  // SLOTA-NOT: cir.call
+  // SLOTA: cir.return
+  cir.func @useTail(%arg0: !cir.bool, %arg1: !s32i, %arg2: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.call @_Z4tailbi(%arg0, %arg1) : (!cir.bool, !s32i) -> !s32i
+    %1 = cir.call @_Z2swi(%0) : (!s32i) -> !s32i
+    cir.call @_Z5tailpPi(%arg2) : (!cir.ptr<!s32i>) -> ()
+    cir.return %1 : !s32i
+  }
+
+  cir.func internal private @_ZL3inci(%arg0: !s32i) -> !s32i {
+    %0 = cir.const #cir.int<1> : !s32i
+    %1 = cir.binop(add, %arg0, %0) nsw : !s32i
+    cir.return %1 : !s32i
+  }
+
+  // The caller's size, a call and an add, fits `max-caller-size=5`; its
+  // debug values do not count.
+  // SMALL-LABEL: cir.func @smallCaller(
+  // SMALL-NOT: cir.call
+  // SMALL: cir.return
+  cir.func @smallCaller(%arg0: !s32i) -> !s32i {
+    cir.debug.value %arg0 {varInfo = "x"} : !s32i
+    %0 = cir.binop(add, %arg0, %arg0) nsw : !s32i
+    cir.debug.value %0 {varInfo = "y"} : !s32i
+    cir.debug.value %0 {varInfo = "z"} : !s32i
+    %1 = cir.call @_ZL3inci(%0) : (!s32i) -> !s32i
+    cir.return %1 : !s32i
+  }
+
+  cir.func always_inline linkonce_odr @_Z4onei(%arg0: !s32i) -> !s32i {
+    %0 = cir.binop(add, %arg0, %arg0) nsw : !s32i
+    cir.return %0 : !s32i
+  }
+
+  // A call's cleanup that holds only debug values runs no code.
+  // SLOTA-LABEL: cir.func @cleanupDebug(
+  // SLOTA-NOT: cir.call
+  // SLOTA: cir.return
+  cir.func @cleanupDebug(%arg0: !s32i) -> !s32i {
+    %0 = cir.call @_Z4onei(%arg0) : (!s32i) -> !s32i cleanup {
+      cir.debug.value %arg0 {varInfo = "x"} : !s32i
+      cir.yield
+    }
+    cir.return %0 : !s32i
+  }
+
+  // The debug information names the function as the linkage name of a
+  // member's subprogram. That is not a use: the one call is its only use.
+  cir.func linkonce_odr hidden @_ZN1S4onceEi(%arg0: !s32i) -> !s32i {
+    cir.call @ext() : () -> ()
+    cir.call @ext() : () -> ()
+    cir.call @ext() : () -> ()
+    cir.call @ext() : () -> ()
+    cir.return %arg0 : !s32i
+  }
+
+  // SLOTA-NOT: cir.func linkonce_odr hidden @_ZN1S4onceEi(
+  // SLOTA-LABEL: cir.func @useOnce(
+  // SLOTA-NOT: cir.call @_ZN1S4onceEi
+  // SLOTA: cir.call @ext()
+  cir.func @useOnce(%arg0: !s32i) -> !s32i {
+    %0 = cir.call @_ZN1S4onceEi(%arg0) : (!s32i) -> !s32i
+    cir.return %0 : !s32i
+  }
+}

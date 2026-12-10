@@ -1,0 +1,63 @@
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir.func( \
+// RUN:   cir-structured-mem2reg{forward-members=true}))' -o - \
+// RUN:   | FileCheck %s --check-prefixes=CHECK,ON
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir.func( \
+// RUN:   cir-structured-mem2reg))' -o - \
+// RUN:   | FileCheck %s --check-prefixes=CHECK,OFF
+
+// `forward-members` through a `cir.scope` that yields the local's address,
+// as a this-returning constructor inlined into a scope does under ARM's C++
+// ABI: the scope's result is the same address.
+
+!s64i = !cir.int<s, 64>
+!rec_Pair = !cir.record<struct "Pair" {!s64i, !s64i}>
+module attributes {cir.triple = "armv7a-unknown-linux-androideabi26",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @sink(!s64i) -> !s64i
+  cir.func private @use(!cir.ptr<!rec_Pair>)
+
+  // The load goes through the scope's result: it forwards.
+  // CHECK-LABEL: cir.func @scopeYieldsSlot(
+  // CHECK: cir.yield %0 : !cir.ptr<!rec_Pair>
+  // ON-NOT: cir.load
+  // ON: cir.call @sink(%arg0)
+  // OFF: %[[V:.*]] = cir.load align(8)
+  // OFF: cir.call @sink(%[[V]])
+  cir.func @scopeYieldsSlot(%arg0: !s64i) -> !s64i {
+    %0 = cir.alloca !rec_Pair, !cir.ptr<!rec_Pair>, ["p"]
+        {alignment = 8 : i64}
+    %1 = cir.scope {
+      %3 = cir.get_member %0[0] {name = "a"}
+          : !cir.ptr<!rec_Pair> -> !cir.ptr<!s64i>
+      cir.store align(8) %arg0, %3 : !s64i, !cir.ptr<!s64i>
+      cir.yield %0 : !cir.ptr<!rec_Pair>
+    } : !cir.ptr<!rec_Pair>
+    %4 = cir.get_member %1[0] {name = "a"}
+        : !cir.ptr<!rec_Pair> -> !cir.ptr<!s64i>
+    %5 = cir.load align(8) %4 : !cir.ptr<!s64i>, !s64i
+    %6 = cir.call @sink(%5) : (!s64i) -> !s64i
+    cir.return %6 : !s64i
+  }
+
+  // The scope's result escapes: nothing is forwarded.
+  // CHECK-LABEL: cir.func @scopeResultEscapes(
+  // CHECK: cir.call @use(%1)
+  // CHECK: %[[V:.*]] = cir.load align(8)
+  // CHECK: cir.call @sink(%[[V]])
+  cir.func @scopeResultEscapes(%arg0: !s64i) -> !s64i {
+    %0 = cir.alloca !rec_Pair, !cir.ptr<!rec_Pair>, ["p"]
+        {alignment = 8 : i64}
+    %1 = cir.scope {
+      %3 = cir.get_member %0[0] {name = "a"}
+          : !cir.ptr<!rec_Pair> -> !cir.ptr<!s64i>
+      cir.store align(8) %arg0, %3 : !s64i, !cir.ptr<!s64i>
+      cir.yield %0 : !cir.ptr<!rec_Pair>
+    } : !cir.ptr<!rec_Pair>
+    cir.call @use(%1) : (!cir.ptr<!rec_Pair>) -> ()
+    %4 = cir.get_member %0[0] {name = "a"}
+        : !cir.ptr<!rec_Pair> -> !cir.ptr<!s64i>
+    %5 = cir.load align(8) %4 : !cir.ptr<!s64i>, !s64i
+    %6 = cir.call @sink(%5) : (!s64i) -> !s64i
+    cir.return %6 : !s64i
+  }
+}

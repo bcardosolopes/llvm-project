@@ -1,0 +1,27 @@
+// RUN: cir-opt %s --cir-map-lookup-opt | FileCheck %s
+//
+// Regression test (Wave 32 V2): a `cir.scope` yielding `!cir.bool` that calls
+// a declless `cir.func` (no `cir.ast` attribute -> `getFunctionDecl == null`)
+// MUST NOT crash `matchInlineFindEndScope` and stays untouched.
+
+!s32i = !cir.int<s, 32>
+
+module {
+  cir.func private @declless_pred(!s32i) -> !cir.bool
+  cir.func private @declless_side_effect(!s32i)
+
+  // CHECK-LABEL: cir.func dso_local @declless_scope_no_crash
+  // CHECK: cir.scope
+  // CHECK: cir.call @declless_pred
+  // CHECK: cir.call @declless_side_effect
+  cir.func dso_local @declless_scope_no_crash(%x: !s32i) {
+    %b = cir.scope {
+      %r = cir.call @declless_pred(%x) : (!s32i) -> !cir.bool
+      cir.yield %r : !cir.bool
+    } : !cir.bool
+    cir.if %b {
+      cir.call @declless_side_effect(%x) : (!s32i) -> ()
+    }
+    cir.return
+  }
+}

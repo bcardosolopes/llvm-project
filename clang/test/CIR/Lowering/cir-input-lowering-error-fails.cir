@@ -1,0 +1,21 @@
+// RUN: rm -f %t.ll
+// RUN: not %clang_cc1 -triple aarch64-unknown-linux-android29 -fclangir \
+// RUN:   -x cir -emit-llvm %s -o %t.ll 2>&1 | FileCheck %s
+// RUN: not test -e %t.ll
+
+// clang with CIR as its input stops when lowering the CIR to LLVM IR fails:
+// the compile fails, and no output is left. Before, the pass reported its
+// error through MLIR's diagnostics, which clang does not count, and clang
+// exited with success and an empty output.
+
+// CHECK: error: indirect call callee operand must have pointer type
+// CHECK: error: CIR-to-CIR transformation failed
+
+!s32i = !cir.int<s, 32>
+
+module {
+  cir.func @f(%arg0: !s32i) {
+    cir.call %arg0() : (!s32i) -> ()
+    cir.return
+  }
+}

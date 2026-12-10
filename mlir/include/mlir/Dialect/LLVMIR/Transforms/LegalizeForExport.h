@@ -25,7 +25,10 @@ namespace LLVM {
 /// support different values coming from the same predecessor. If a block has
 /// another block as a successor more than once with different values, insert
 /// a new dummy block for LLVM PHI nodes to tell the sources apart.
-void ensureDistinctSuccessors(Operation *op);
+/// With `movedPassTranslation`, the new blocks are created in the order of the
+/// edges they take, and each takes its edge's place among the incoming orders
+/// of the phis with their own (`llvm.phi_arg_positions`).
+void ensureDistinctSuccessors(Operation *op, bool movedPassTranslation = false);
 
 } // namespace LLVM
 } // namespace mlir

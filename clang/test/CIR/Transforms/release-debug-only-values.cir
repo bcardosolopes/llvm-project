@@ -1,0 +1,133 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-release-debug-only-values))' -o - | FileCheck %s
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-release-debug-only-values,cir-generic-canonicalize))' -o - | FileCheck %s --check-prefix=DCE
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-release-debug-only-values))' -o - | FileCheck %s --check-prefix=SAME
+//
+// cir-release-debug-only-values: a value that only debug values and ops the
+// code does not need use is the variable's "optimized out", however long the
+// chain of such ops behind it, so that deleting dead code then deletes the
+// chain as it does without debug information. A constant stays the value of
+// its variable. A region op the code does not need, and a region with
+// nothing in it but debug values, lose them. Without debug values the pass
+// changes nothing. The poison a debug value gets is at the function's
+// entry, one for each type, so that the blocks hold the ops they hold
+// without debug information.
+
+!s32i = !cir.int<s, 32>
+
+module {
+  cir.func private @use(!s32i)
+
+  // `x = a * b; x = x / b; x = x + b;` with no use of `x`: every value of
+  // `x` is optimized out, and canonicalization deletes the whole chain.
+  // CHECK-LABEL: cir.func @chain(
+  // CHECK-NEXT:    %[[P:.*]] = cir.const #cir.poison : !s32i
+  // CHECK-NEXT:    cir.binop(mul
+  // CHECK-NEXT:    cir.debug.value %[[P]] {varInfo = "x"}
+  // CHECK-NEXT:    cir.binop(div
+  // CHECK-NEXT:    cir.debug.value %[[P]] {varInfo = "x"}
+  // CHECK-NEXT:    cir.binop(add
+  // CHECK-NEXT:    cir.debug.value %[[P]] {varInfo = "x"}
+  // CHECK-NEXT:    %[[C:.*]] = cir.const #cir.int<17> : !s32i
+  // CHECK-NEXT:    cir.debug.value %[[C]] {varInfo = "k"}
+  // DCE-LABEL: cir.func @chain(
+  // DCE-NOT:     cir.binop
+  // DCE:         cir.return
+  cir.func @chain(%arg0: !s32i, %arg1: !s32i) {
+    %0 = cir.binop(mul, %arg0, %arg1) nsw : !s32i
+    cir.debug.value %0 {varInfo = "x"} : !s32i
+    %1 = cir.binop(div, %0, %arg1) : !s32i
+    cir.debug.value %1 {varInfo = "x"} : !s32i
+    %2 = cir.binop(add, %1, %arg1) nsw : !s32i
+    cir.debug.value %2 {varInfo = "x"} : !s32i
+    %3 = cir.const #cir.int<17> : !s32i
+    cir.debug.value %3 {varInfo = "k"} : !s32i
+    cir.return
+  }
+
+  // A value the code uses keeps its debug value.
+  // CHECK-LABEL: cir.func @used(
+  // CHECK:         %[[V:.*]] = cir.binop(mul, %arg0, %arg1)
+  // CHECK-NEXT:    cir.debug.value %[[V]] {varInfo = "y"}
+  // CHECK-NEXT:    cir.call @use(%[[V]])
+  cir.func @used(%arg0: !s32i, %arg1: !s32i) {
+    %0 = cir.binop(mul, %arg0, %arg1) nsw : !s32i
+    cir.debug.value %0 {varInfo = "y"} : !s32i
+    cir.call @use(%0) : (!s32i) -> ()
+    cir.return
+  }
+
+  // A scope that holds only debug values (and a constant they use) loses
+  // them, so that canonicalization deletes it as it does without them.
+  // CHECK-LABEL: cir.func @debug_only_scope(
+  // CHECK:         cir.scope {
+  // CHECK-NEXT:    }
+  // DCE-LABEL: cir.func @debug_only_scope(
+  // DCE-NOT:     cir.scope
+  // DCE:         cir.return
+  cir.func @debug_only_scope(%arg0: !s32i) {
+    cir.scope {
+      %0 = cir.const #cir.int<1> : !s32i
+      cir.debug.value %0 {varInfo = "i"} : !s32i
+      cir.debug.value %arg0 {varInfo = "j"} : !s32i
+    }
+    cir.return
+  }
+
+  // A statement expression the code does not use: its scope is not needed,
+  // its value is optimized out, and its debug values go, so that
+  // canonicalization deletes the scope.
+  // DCE-LABEL: cir.func @unused_statement_expression(
+  // DCE-NOT:     cir.scope
+  // DCE-NOT:     cir.binop
+  // DCE:         cir.return
+  cir.func @unused_statement_expression(%arg0: !s32i) {
+    %0 = cir.scope {
+      %1 = cir.binop(mul, %arg0, %arg0) nsw : !s32i
+      cir.debug.value %1 {varInfo = "t"} : !s32i
+      cir.yield %1 : !s32i
+    } : !s32i
+    cir.debug.value %0 {varInfo = "u"} : !s32i
+    cir.return
+  }
+
+  // An if the code needs, with an arm that holds nothing but debug values:
+  // the arm loses them, and is empty as without debug information.
+  // CHECK-LABEL: cir.func @debug_only_arm(
+  // CHECK:         cir.if %arg1 {
+  // CHECK-NEXT:      cir.call @use(%arg0)
+  // CHECK-NEXT:    } else {
+  // CHECK-NEXT:    }
+  cir.func @debug_only_arm(%arg0: !s32i, %arg1: !cir.bool) {
+    cir.if %arg1 {
+      cir.call @use(%arg0) : (!s32i) -> ()
+    } else {
+      cir.debug.value %arg0 {varInfo = "w"} : !s32i
+    }
+    cir.return
+  }
+
+  // Without debug values nothing changes.
+  // SAME-LABEL: cir.func @no_debug(
+  // SAME-NEXT:    %[[M:.*]] = cir.binop(mul, %arg0, %arg0) nsw : !s32i
+  // SAME-NEXT:    cir.return
+  cir.func @no_debug(%arg0: !s32i) {
+    %0 = cir.binop(mul, %arg0, %arg0) nsw : !s32i
+    cir.return
+  }
+
+  // A return in a scope does something, so the scope and what it returns
+  // are needed, and the variable keeps its value.
+  // CHECK-LABEL: cir.func @return_in_scope(
+  // CHECK:         cir.scope {
+  // CHECK-NEXT:      %[[R:.*]] = cir.binop(mul, %arg0, %arg1)
+  // CHECK-NEXT:      cir.debug.value %[[R]] {varInfo = "r"}
+  // CHECK-NEXT:      cir.return %[[R]]
+  cir.func @return_in_scope(%arg0: !s32i, %arg1: !s32i) -> !s32i {
+    cir.scope {
+      %0 = cir.binop(mul, %arg0, %arg1) nsw : !s32i
+      cir.debug.value %0 {varInfo = "r"} : !s32i
+      cir.return %0 : !s32i
+    }
+    cir.unreachable
+  }
+}

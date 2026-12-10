@@ -1,0 +1,141 @@
+// RUN: cir-opt --cir-flatten-cfg %s -o - | FileCheck %s
+
+// cir-flatten-cfg shares the common end of cleanup-only landing pads. It cuts
+// each pad into units, and a pad that shares branches to copies of its units
+// in shared blocks; its own blocks are erased. So every block of the pad must
+// be in a unit. In @orphan_after_exit, the exit block of each pad branches on
+// a value from outside the pad, either to the continuation or to a block that
+// calls `elem_dtor` and ends in `cir.unreachable`. That block is in no unit,
+// so the pads are not shared and keep it. Before, sharing dropped the block,
+// and the output still verified. @no_orphan has the same pads without that
+// block, and they are still shared.
+
+// CHECK-LABEL: cir.func @orphan_after_exit(
+// CHECK:         cir.try_call @may_throw() ^{{bb[0-9]+}}, ^[[PAD1:bb[0-9]+]]
+// CHECK:         cir.try_call @may_throw() ^{{bb[0-9]+}}, ^[[PAD2:bb[0-9]+]]
+// CHECK:       ^[[PAD1]]:
+// CHECK-NEXT:    cir.eh.inflight_exception cleanup
+// CHECK:         cir.call @obj_dtor
+// CHECK:         cir.call @other_dtor
+// CHECK:         cir.brcond %{{.*}} ^[[ORPHAN1:bb[0-9]+]], ^[[CONT:bb[0-9]+]](
+// CHECK-NEXT:  ^[[ORPHAN1]]:
+// CHECK-NEXT:    cir.call @elem_dtor
+// CHECK-NEXT:    cir.unreachable
+// CHECK-NEXT:  ^[[PAD2]]:
+// CHECK-NEXT:    cir.eh.inflight_exception cleanup
+// CHECK:         cir.call @obj_dtor
+// CHECK:         cir.call @other_dtor
+// CHECK:         cir.brcond %{{.*}} ^[[ORPHAN2:bb[0-9]+]], ^[[CONT]](
+// CHECK-NEXT:  ^[[ORPHAN2]]:
+// CHECK-NEXT:    cir.call @elem_dtor
+// CHECK-NEXT:    cir.unreachable
+// CHECK-NEXT:  ^[[CONT]](
+// CHECK-NEXT:    cir.resume.flat
+
+// CHECK-LABEL: cir.func @no_orphan(
+// CHECK:         cir.try_call @may_throw() ^{{bb[0-9]+}}, ^[[PAD:bb[0-9]+]]
+// CHECK:         cir.try_call @may_throw() ^{{bb[0-9]+}}, ^[[PAD]]
+// CHECK:         cir.call @obj_dtor
+// CHECK-NOT:     cir.call @obj_dtor
+
+!u32i = !cir.int<u, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+!rec_V = !cir.record<struct "V" padded {!u8i}>
+
+module {
+  cir.func private @__gxx_personality_v0(...) -> !u32i
+  cir.func private @may_throw()
+  cir.func private @elem_dtor(!cir.ptr<!rec_V>)
+  cir.func private @obj_dtor(!cir.ptr<!rec_V>)
+  cir.func private @other_dtor(!cir.ptr<!rec_V>)
+
+  // Only here so that the module has a cir.try, without which the pass does
+  // not share cleanups.
+  cir.func @has_try() personality(@__gxx_personality_v0) {
+    %0 = cir.alloca !rec_V, !cir.ptr<!rec_V>, ["obj"] {alignment = 1 : i64}
+    cir.try synthetic cleanup {
+      cir.call exception @may_throw() : () -> () cleanup {
+        cir.call @obj_dtor(%0) nothrow : (!cir.ptr<!rec_V>) -> ()
+        cir.yield
+      }
+      cir.yield
+    } unwind {
+      cir.resume
+    }
+    cir.return
+  }
+
+  cir.func @orphan_after_exit(%f0: !cir.bool, %flag: !cir.bool) personality(@__gxx_personality_v0) {
+    %a = cir.alloca !rec_V, !cir.ptr<!rec_V>, ["a"] {alignment = 1 : i64}
+    %obj = cir.alloca !rec_V, !cir.ptr<!rec_V>, ["obj"] {alignment = 1 : i64}
+    cir.try_call @may_throw() ^bb1, ^p1 : () -> ()
+  ^bb1:
+    cir.try_call @may_throw() ^bb2, ^p2 : () -> ()
+  ^bb2:
+    cir.return
+  ^p1:
+    %e, %t = cir.eh.inflight_exception cleanup
+    cir.brcond %f0 ^D1a, ^D1b
+  ^D1a:
+    cir.call @obj_dtor(%obj) nothrow : (!cir.ptr<!rec_V>) -> ()
+    cir.br ^X1
+  ^D1b:
+    cir.call @other_dtor(%obj) nothrow : (!cir.ptr<!rec_V>) -> ()
+    cir.br ^X1
+  ^X1:
+    cir.brcond %flag ^B1, ^K(%e, %t : !cir.ptr<!void>, !u32i)
+  ^B1:
+    cir.call @elem_dtor(%a) nothrow : (!cir.ptr<!rec_V>) -> ()
+    cir.unreachable
+  ^p2:
+    %e2, %t2 = cir.eh.inflight_exception cleanup
+    cir.brcond %f0 ^D2a, ^D2b
+  ^D2a:
+    cir.call @obj_dtor(%obj) nothrow : (!cir.ptr<!rec_V>) -> ()
+    cir.br ^X2
+  ^D2b:
+    cir.call @other_dtor(%obj) nothrow : (!cir.ptr<!rec_V>) -> ()
+    cir.br ^X2
+  ^X2:
+    cir.brcond %flag ^B2, ^K(%e2, %t2 : !cir.ptr<!void>, !u32i)
+  ^B2:
+    cir.call @elem_dtor(%a) nothrow : (!cir.ptr<!rec_V>) -> ()
+    cir.unreachable
+  ^K(%x: !cir.ptr<!void>, %y: !u32i):
+    cir.resume.flat %x, %y
+  }
+
+  cir.func @no_orphan(%f0: !cir.bool) personality(@__gxx_personality_v0) {
+    %obj = cir.alloca !rec_V, !cir.ptr<!rec_V>, ["obj"] {alignment = 1 : i64}
+    cir.try_call @may_throw() ^bb1, ^p1 : () -> ()
+  ^bb1:
+    cir.try_call @may_throw() ^bb2, ^p2 : () -> ()
+  ^bb2:
+    cir.return
+  ^p1:
+    %e, %t = cir.eh.inflight_exception cleanup
+    cir.brcond %f0 ^D1a, ^D1b
+  ^D1a:
+    cir.call @obj_dtor(%obj) nothrow : (!cir.ptr<!rec_V>) -> ()
+    cir.br ^X1
+  ^D1b:
+    cir.call @other_dtor(%obj) nothrow : (!cir.ptr<!rec_V>) -> ()
+    cir.br ^X1
+  ^X1:
+    cir.br ^K(%e, %t : !cir.ptr<!void>, !u32i)
+  ^p2:
+    %e2, %t2 = cir.eh.inflight_exception cleanup
+    cir.brcond %f0 ^D2a, ^D2b
+  ^D2a:
+    cir.call @obj_dtor(%obj) nothrow : (!cir.ptr<!rec_V>) -> ()
+    cir.br ^X2
+  ^D2b:
+    cir.call @other_dtor(%obj) nothrow : (!cir.ptr<!rec_V>) -> ()
+    cir.br ^X2
+  ^X2:
+    cir.br ^K(%e2, %t2 : !cir.ptr<!void>, !u32i)
+  ^K(%x: !cir.ptr<!void>, %y: !u32i):
+    cir.resume.flat %x, %y
+  }
+}

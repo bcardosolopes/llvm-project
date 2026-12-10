@@ -1,0 +1,61 @@
+// RUN: cir-opt --cir-flatten-cfg %s -split-input-file -verify-diagnostics -o /dev/null
+// RUN: not cir-opt --cir-flatten-cfg %s -split-input-file -o /dev/null 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=FAIL
+
+// The handler of a dynamic exception specification (`throw(int)`) takes the
+// raw exception pointer from its first `cir.catch_param`. CIRGen emits one
+// that yields it; a handler of hand-written CIR may have none, or begin with
+// one that yields nothing, such as `cir.catch_param end`. cir-flatten-cfg
+// reports either as an error. Before, it failed an assertion, and a build
+// without assertions read past the end of an empty list or replaced an op
+// that has no result.
+
+// The pass fails (not a crash) and reports each handler.
+// FAIL-COUNT-2: error: 'cir.try' op has a catch handler without the 'cir.catch_param' that begins the catch
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+module {
+  cir.global "private" constant external @_ZTIi : !cir.ptr<!u8i>
+  cir.func private @use(!s32i)
+  cir.func private @__gxx_personality_v0(...) -> !s32i
+
+  cir.func @no_catch_param(%x: !s32i) personality(@__gxx_personality_v0) {
+    // expected-error @+1 {{'cir.try' op has a catch handler without the 'cir.catch_param' that begins the catch}}
+    cir.try synthetic {
+      cir.call exception @use(%x) : (!s32i) -> () cleanup {
+        cir.yield
+      }
+      cir.yield
+    } catch all {
+      cir.call @use(%x) nothrow : (!s32i) -> ()
+      cir.unreachable
+    } {cir.filter_types = [#cir.global_view<@_ZTIi> : !cir.ptr<!u8i>]}
+    cir.return
+  }
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+module {
+  cir.global "private" constant external @_ZTIi : !cir.ptr<!u8i>
+  cir.func private @use(!s32i)
+  cir.func private @__gxx_personality_v0(...) -> !s32i
+
+  cir.func @first_catch_param_end(%x: !s32i) personality(@__gxx_personality_v0) {
+    // expected-error @+1 {{'cir.try' op has a catch handler without the 'cir.catch_param' that begins the catch}}
+    cir.try synthetic {
+      cir.call exception @use(%x) : (!s32i) -> () cleanup {
+        cir.yield
+      }
+      cir.yield
+    } catch all {
+      cir.catch_param end
+      cir.call @use(%x) nothrow : (!s32i) -> ()
+      cir.unreachable
+    } {cir.filter_types = [#cir.global_view<@_ZTIi> : !cir.ptr<!u8i>]}
+    cir.return
+  }
+}

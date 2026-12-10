@@ -1,0 +1,80 @@
+// RUN: cir-opt %s -cir-flatten-cfg -o - | FileCheck %s
+//
+// A scope whose result is unused, inside a switch case or a loop body, holding
+// a call that can throw. Flattening the case or the body inlines the scope,
+// and the branch that replaces its yield must pass no values: the block after
+// the scope takes none. It used to pass the yielded value, which the verifier
+// rejects ("branch has 1 operands for successor #0, but target block has 0").
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!rec_S = !cir.record<struct "S" padded {!u8i}>
+module {
+  cir.func private @__gxx_personality_v0(...) -> i32
+  cir.func private @_ZN1SD1Ev(!cir.ptr<!rec_S>)
+  cir.func private @_Z1hi(!s32i) -> !s32i
+
+  // The scope in the case yields a value that nothing uses. Its call can
+  // throw, so its region has an edge out to the cleanup's landing pad, and
+  // switch flattening inlines it as a scope with an escaping branch. The
+  // yield becomes a branch to the code after the scope, which takes no
+  // arguments, so it passes nothing.
+  // CHECK-LABEL: cir.func @in_switch_case(
+  // CHECK:         cir.try_call @_Z1hi(%{{.*}}) ^[[NORMAL:bb[0-9]+]], ^{{bb[0-9]+}}
+  // CHECK:       ^[[NORMAL]]:
+  // CHECK-NEXT:    cir.br ^{{bb[0-9]+}}{{$}}
+  cir.func @in_switch_case(%arg0: !s32i) personality(@__gxx_personality_v0) {
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s"] {alignment = 1 : i64}
+    %1 = cir.const #cir.int<1> : !s32i
+    %2 = cir.const #cir.bool<true> : !cir.bool
+    cir.cleanup.scope {
+      cir.switch(%arg0 : !s32i) {
+        cir.case(equal, [#cir.int<0> : !s32i]) {
+          %3 = cir.scope {
+            %4 = cir.call exception @_Z1hi(%1) : (!s32i) -> !s32i
+            cir.yield %2 : !cir.bool
+          } : !cir.bool
+          cir.scope {
+            cir.break
+          }
+          cir.unreachable
+        }
+        cir.yield
+      }
+      cir.yield
+    } cleanup {
+      cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+      cir.yield
+    }
+    cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+    cir.return
+  }
+
+  // The same in a loop body, which loop flattening inlines.
+  // CHECK-LABEL: cir.func @in_loop_body(
+  // CHECK:         cir.try_call @_Z1hi(%{{.*}}) ^[[NORMAL:bb[0-9]+]], ^{{bb[0-9]+}}
+  // CHECK:       ^[[NORMAL]]:
+  // CHECK-NEXT:    cir.br ^{{bb[0-9]+}}{{$}}
+  cir.func @in_loop_body(%arg0: !s32i, %c: !cir.bool) personality(@__gxx_personality_v0) {
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s"] {alignment = 1 : i64}
+    %1 = cir.const #cir.int<1> : !s32i
+    %2 = cir.const #cir.bool<true> : !cir.bool
+    cir.cleanup.scope {
+      cir.while {
+        cir.condition(%c)
+      } do {
+        %3 = cir.scope {
+          %4 = cir.call exception @_Z1hi(%1) : (!s32i) -> !s32i
+          cir.yield %2 : !cir.bool
+        } : !cir.bool
+        cir.yield
+      }
+      cir.yield
+    } cleanup {
+      cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+      cir.yield
+    }
+    cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+    cir.return
+  }
+}

@@ -55,6 +55,7 @@
 #include "llvm/IR/AttributeMask.h"
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
@@ -72,13 +73,36 @@
 #include "llvm/TargetParser/RISCVISAInfo.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/TargetParser/X86TargetParser.h"
+#include "llvm/Transforms/IPO/LowerTypeTests.h"
 #include "llvm/Transforms/Instrumentation/KCFI.h"
 #include "llvm/Transforms/Utils/BuildLibCalls.h"
+#include "llvm/Transforms/Utils/Local.h"
 #include <optional>
 #include <set>
 
 using namespace clang;
 using namespace CodeGen;
+
+// A whole-program analysis that deletes what no virtual call can reach
+// (whole-app virtual function elimination) has to see every
+// load out of a vtable. Under -fwhole-program-vtables alone, a virtual member
+// function pointer call computes a type test it never uses, so the test is
+// dead code before the link, and a class with forced public LTO visibility
+// gets no test at all. ClangIR's CIRGenModule reads the same option.
+namespace clang {
+llvm::cl::opt<bool> WholeProgramVTablesTestAllCalls(
+    "whole-program-vtables-test-all-calls", llvm::cl::Hidden,
+    llvm::cl::desc("With -fwhole-program-vtables, keep a type test on every "
+                   "virtual call: assume the test of a virtual member "
+                   "function pointer call, and test calls on classes with "
+                   "forced public LTO visibility"),
+    llvm::cl::init(false));
+} // namespace clang
+
+bool CodeGenModule::shouldTestAllVirtualCalls() const {
+  return getCodeGenOpts().WholeProgramVTables &&
+         WholeProgramVTablesTestAllCalls;
+}
 
 static llvm::cl::opt<bool> LimitedCoverage(
     "limited-coverage-experimental", llvm::cl::Hidden,
@@ -961,6 +985,8 @@ void CodeGenModule::Release() {
   applyGlobalValReplacements();
   applyReplacements();
   emitMultiVersionFunctions();
+  if (!LocalDtorVPtrResetStores.empty())
+    dropLocalDtorVPtrResets();
 
   if (Context.getLangOpts().IncrementalExtensions &&
       GlobalTopLevelStmtBlockInFlight.first) {
@@ -1234,7 +1260,20 @@ void CodeGenModule::Release() {
     // appropriately in the optimizer.
     getModule().addModuleFlag(llvm::Module::Error, "Virtual Function Elim",
                               CodeGenOpts.VirtualFunctionElimination);
+    // A Min flag: a module linked in without it zeroes it, so a whole-program
+    // analysis can tell that some code's virtual calls went untested.
+    if (shouldTestAllVirtualCalls())
+      getModule().addModuleFlag(llvm::Module::Min, "Virtual Calls Tested", 1);
   }
+
+  // A Min flag: once modules are linked, a 1 says that every module marks the
+  // RTTI read of each polymorphic typeid with llvm.typeid.load. Code that is
+  // not C++ has no typeid and marks them all. Only the Itanium ABI's typeid
+  // is marked.
+  if (CodeGenOpts.MarkPolymorphicTypeid &&
+      getTarget().getCXXABI().isItaniumFamily())
+    getModule().addModuleFlag(llvm::Module::Min, "Polymorphic Typeid Marked",
+                              1);
 
   if (LangOpts.Sanitize.has(SanitizerKind::CFIICall)) {
     getModule().addModuleFlag(llvm::Module::Override,
@@ -1655,6 +1694,35 @@ void CodeGenModule::EmitBackendOptionsMetadata(
 void CodeGenModule::UpdateCompletedType(const TagDecl *TD) {
   // Make sure that this type is translated.
   getTypes().UpdateCompletedType(TD);
+}
+
+void CodeGenModule::dropLocalDtorVPtrResets() {
+  bool Remark = getLLVMContext().getDiagHandlerPtr()->isPassedOptRemarkEnabled(
+      LocalDtorVPtrResetsRemarkName);
+  for (auto &[Handle, RD] : LocalDtorVPtrResetStores) {
+    // The handle is null if the store's function was erased.
+    auto *Store =
+        cast_or_null<llvm::StoreInst>(static_cast<llvm::Value *>(Handle));
+    // A declaration after the destructor (a module declaration, a weak
+    // redeclaration) can change the answer, so ask again.
+    if (!Store || LocalDtorVPtrResets.hasSubclass(RD) ||
+        !LocalDtorVPtrResetTracker::isCandidate(getContext(), RD))
+      continue;
+    if (Remark) {
+      std::string Name;
+      llvm::raw_string_ostream OS(Name);
+      RD->getNameForDiagnostic(OS, getContext().getPrintingPolicy(),
+                               /*Qualified=*/true);
+      getLLVMContext().diagnose(
+          llvm::OptimizationRemark(LocalDtorVPtrResetsRemarkName,
+                                   "DroppedVPtrReset", Store)
+          << "dropped a vtable pointer reset in the destructor of " << Name);
+    }
+    llvm::Value *Ptr = Store->getPointerOperand();
+    Store->eraseFromParent();
+    llvm::RecursivelyDeleteTriviallyDeadInstructions(Ptr);
+  }
+  LocalDtorVPtrResetStores.clear();
 }
 
 void CodeGenModule::RefreshTypeCacheForClass(const CXXRecordDecl *RD) {

@@ -1,0 +1,194 @@
+// cir-symbol-dce erases what nothing live references, by ClangIR linkage, with
+// LLVM GlobalDCE's roots.
+//
+// RUN: cir-opt %s --cir-symbol-dce -o - | FileCheck %s
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir-symbol-dce{linkonce=false})' \
+// RUN:   -o - | FileCheck %s --check-prefix=KEEP
+// RUN: cir-opt %s --cir-symbol-dce --mlir-pass-statistics -o /dev/null 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=STATS
+
+!s32i = !cir.int<s, 32>
+!void = !cir.void
+!rec_S = !cir.record<struct "S" {!s32i}>
+!method_S = !cir.method<!cir.func<(!cir.ptr<!rec_S>) -> !s32i> in !rec_S>
+module attributes {
+  cir.llvm_used = [@used_fn],
+  cir.llvm_compiler_used = [@compiler_used_var],
+  cir.global_ctors = [#cir.global_ctor<"listed_ctor", 65535>],
+  cir.global_annotations = #cir<global_annotations [["annotated_fn", #cir.annotation<name = "a", args = []>]]>
+} {
+  // Definitions with external or weak linkage are roots, and so is what they
+  // reach, through calls, variables and initializers.
+  cir.func @root() {
+    cir.call @called_internal() : () -> ()
+    %0 = cir.get_global @read_var : !cir.ptr<!s32i>
+    %1 = cir.get_global @table : !cir.ptr<!cir.ptr<!cir.func<()>>>
+    cir.call @declared() : () -> ()
+    cir.return
+  }
+  // CHECK: cir.func @root()
+  cir.func internal private @called_internal() {
+    cir.call @chained_linkonce() : () -> ()
+    cir.return
+  }
+  // CHECK: cir.func internal private @called_internal()
+  cir.func comdat linkonce_odr @chained_linkonce() {
+    cir.return
+  }
+  // CHECK: cir.func comdat linkonce_odr @chained_linkonce()
+  cir.global "private" internal @read_var = #cir.int<1> : !s32i
+  // CHECK: cir.global "private" internal @read_var
+  cir.global "private" internal @table = #cir.global_view<@through_table> : !cir.ptr<!cir.func<()>>
+  // CHECK: cir.global "private" internal @table
+  cir.func internal private @through_table() {
+    cir.return
+  }
+  // CHECK: cir.func internal private @through_table()
+  cir.func private @declared()
+  // CHECK: cir.func private @declared()
+  cir.func weak @weak_def() {
+    cir.return
+  }
+  // CHECK: cir.func weak @weak_def()
+  cir.global common @common_var = #cir.int<0> : !s32i
+  // CHECK: cir.global common @common_var
+
+  // What nothing live references goes: local, linkonce and
+  // available_externally definitions, aliases with such linkage, and
+  // declarations, along with what only they reference.
+  cir.func internal private @dead_internal() {
+    cir.call @dead_callee() : () -> ()
+    %0 = cir.get_global @dead_var : !cir.ptr<!s32i>
+    cir.return
+  }
+  // CHECK-NOT: @dead_internal
+  // KEEP-NOT: @dead_internal
+  cir.func internal private @dead_callee() {
+    cir.call @dead_decl() : () -> ()
+    cir.return
+  }
+  // CHECK-NOT: @dead_callee
+  cir.func private @dead_decl()
+  // CHECK-NOT: @dead_decl
+  // KEEP-NOT: @dead_decl
+  cir.global "private" internal @dead_var = #cir.int<2> : !s32i
+  // CHECK-NOT: @dead_var
+  cir.func comdat linkonce_odr @dead_linkonce() {
+    cir.return
+  }
+  // CHECK-NOT: @dead_linkonce
+  // Without linkonce, linkonce definitions stay: the object's symbol table
+  // may still offer them to the linker.
+  // KEEP: cir.func comdat linkonce_odr @dead_linkonce()
+  cir.func available_externally @dead_available() {
+    cir.return
+  }
+  // CHECK-NOT: @dead_available
+  // KEEP-NOT: @dead_available
+  cir.alias internal @dead_alias = @dead_alias_target : !cir.func<()>
+  cir.func internal private @dead_alias_target() {
+    cir.return
+  }
+  // CHECK-NOT: @dead_alias
+
+  // An alias with external linkage is a root and keeps its aliasee, whatever
+  // the aliasee's own linkage; so does a function alias.
+  cir.alias external @live_alias = @aliased_internal : !cir.func<()>
+  // CHECK: cir.alias external @live_alias = @aliased_internal
+  cir.func internal private @aliased_internal() {
+    cir.return
+  }
+  // CHECK: cir.func internal private @aliased_internal()
+  cir.func @fn_alias() alias(@fn_alias_target)
+  // CHECK: cir.func @fn_alias() alias(@fn_alias_target)
+  cir.func comdat linkonce_odr @fn_alias_target() {
+    cir.return
+  }
+  // CHECK: cir.func comdat linkonce_odr @fn_alias_target()
+
+  // The module's used and compiler-used lists, constructor list and
+  // annotations keep what they name; the constructor list and the
+  // annotations name it by string.
+  cir.func internal private @used_fn() {
+    cir.return
+  }
+  // CHECK: cir.func internal private @used_fn()
+  cir.global "private" internal @compiler_used_var = #cir.int<3> : !s32i
+  // CHECK: cir.global "private" internal @compiler_used_var
+  cir.func internal private @listed_ctor() {
+    cir.return
+  }
+  // CHECK: cir.func internal private @listed_ctor()
+  cir.func internal private @annotated_fn() {
+    cir.return
+  }
+  // CHECK: cir.func internal private @annotated_fn()
+
+  // A function marked as a constructor or a destructor is a root.
+  cir.func internal private @marked_ctor() global_ctor(101) {
+    cir.return
+  }
+  // CHECK: cir.func internal private @marked_ctor() global_ctor(101)
+  cir.func internal private @marked_dtor() global_dtor(101) {
+    cir.return
+  }
+  // CHECK: cir.func internal private @marked_dtor() global_dtor(101)
+
+  // A live member keeps its whole comdat: the group is `comdat_name` when it
+  // is given (a C5 constructor group here), else the symbol's own name.
+  cir.func @uses_c1() {
+    cir.call @_ZN1SC1Ev() : () -> ()
+    cir.return
+  }
+  cir.func comdat linkonce_odr @_ZN1SC1Ev() attributes {comdat_name = "_ZN1SC5Ev"} {
+    cir.return
+  }
+  // CHECK: cir.func comdat linkonce_odr @_ZN1SC1Ev()
+  cir.func comdat linkonce_odr @_ZN1SC2Ev() attributes {comdat_name = "_ZN1SC5Ev"} {
+    cir.return
+  }
+  // CHECK: cir.func comdat linkonce_odr @_ZN1SC2Ev()
+  cir.func comdat linkonce_odr @_ZN1TC2Ev() attributes {comdat_name = "_ZN1TC5Ev"} {
+    cir.return
+  }
+  // CHECK-NOT: @_ZN1TC2Ev
+
+  // A member function pointer constant names its function, in an
+  // initializer and in code.
+  cir.global external @pmf = #cir.method<@_ZN1S2mfEv> : !method_S
+  cir.func comdat linkonce_odr @_ZN1S2mfEv(%arg0: !cir.ptr<!rec_S>) -> !s32i {
+    %0 = cir.const #cir.int<1> : !s32i
+    cir.return %0 : !s32i
+  }
+  // CHECK: cir.func comdat linkonce_odr @_ZN1S2mfEv(
+  cir.func @takes_pmf() {
+    %0 = cir.const #cir.method<@_ZN1S2ofEv> : !method_S
+    cir.return
+  }
+  cir.func internal private @_ZN1S2ofEv(%arg0: !cir.ptr<!rec_S>) -> !s32i {
+    %0 = cir.const #cir.int<2> : !s32i
+    cir.return %0 : !s32i
+  }
+  // CHECK: cir.func internal private @_ZN1S2ofEv(
+
+  // An alias belongs to its aliasee's comdat: nothing names this vtable
+  // alias, but the linker may keep this object's copy of the group for
+  // another object that names it. An alias into a dead group goes.
+  cir.global linkonce_odr comdat @_ZTV1V.local = #cir.int<4> : !s32i
+  cir.alias linkonce_odr @_ZTV1V = @_ZTV1V.local : !s32i
+  cir.func @uses_vtable() {
+    %0 = cir.get_global @_ZTV1V.local : !cir.ptr<!s32i>
+    cir.return
+  }
+  // CHECK: cir.global linkonce_odr comdat @_ZTV1V.local
+  // CHECK: cir.alias linkonce_odr @_ZTV1V = @_ZTV1V.local
+  cir.global linkonce_odr comdat @_ZTV1W.local = #cir.int<5> : !s32i
+  cir.alias linkonce_odr @_ZTV1W = @_ZTV1W.local : !s32i
+  // CHECK-NOT: @_ZTV1W
+}
+
+// STATS: CIRSymbolDCE
+// STATS-DAG: 2 erased-aliases
+// STATS-DAG: 1 erased-declarations
+// STATS-DAG: 6 erased-functions
+// STATS-DAG: 2 erased-variables

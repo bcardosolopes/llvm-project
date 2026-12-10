@@ -1,0 +1,64 @@
+// RUN: cir-opt %s --cir-loop-opt -clangir-loop-opt=bounds | FileCheck %s
+
+// Regression test: when `StdContainerOpt` has specialized a container's
+// `data()`/`begin()` into a short-only `.spec.<hash>` clone (which preserves
+// the original `ast` / `cir.std` metadata), `LoopOpt::transformBounds` MUST
+// NEVER hoist that `.spec.` clone for an arbitrary (possibly heap-allocated)
+// container loop.
+
+!u64i = !cir.int<u, 64>
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!rec_str = !cir.record<class "std::__1::basic_string<char>" {!cir.ptr<!s8i>, !u64i, !u64i}>
+
+module attributes {cir.std_models_audited = ["libc++"]} {
+  // Unspecialized data() is a declaration (cannot be hoisted).
+  cir.func private @_ZNKSt3__112basic_stringIcE4dataEv(!cir.ptr<!rec_str>) -> !cir.ptr<!s8i> attributes {cir.std = {family = "libc++.basic_string", member = "data"}}
+  // Short-only specialized clone left in the module by StdContainerOpt.
+  cir.func internal private @_ZNKSt3__112basic_stringIcE4dataEv.spec.DEADBEEF(%arg0: !cir.ptr<!rec_str>) -> !cir.ptr<!s8i> attributes {cir.std = {family = "libc++.basic_string", member = "data"}} {
+    %0 = cir.get_member %arg0[0] {name = "__data_"} : !cir.ptr<!rec_str> -> !cir.ptr<!cir.ptr<!s8i>>
+    %1 = cir.load %0 : !cir.ptr<!cir.ptr<!s8i>>, !cir.ptr<!s8i>
+    cir.return %1 : !cir.ptr<!s8i>
+  }
+  cir.func private @_ZNKSt3__112basic_stringIcE4sizeEv(!cir.ptr<!rec_str>) -> !u64i attributes {cir.std = {family = "libc++.basic_string", member = "size"}}
+  cir.func private @_ZNKSt3__112basic_stringIcEixEm(!cir.ptr<!rec_str>, !u64i) -> !cir.ptr<!s8i> attributes {cir.std = {family = "libc++.basic_string", member = "index"}}
+
+  // CHECK-LABEL: cir.func dso_local @sum_any_str
+  // CHECK-NOT: .spec.
+  // CHECK: cir.for
+  // CHECK: cir.call @_ZNKSt3__112basic_stringIcEixEm(
+  // CHECK: cir.return
+  cir.func dso_local @sum_any_str(%s: !cir.ptr<!rec_str>) -> !s32i {
+    %sum = cir.alloca !s32i, !cir.ptr<!s32i>, ["sum", init]
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %sum : !s32i, !cir.ptr<!s32i>
+    cir.scope {
+      %i = cir.alloca !u64i, !cir.ptr<!u64i>, ["i", init]
+      %zero = cir.const #cir.int<0> : !u64i
+      cir.store %zero, %i : !u64i, !cir.ptr<!u64i>
+      cir.for : cond {
+        %iv = cir.load %i : !cir.ptr<!u64i>, !u64i
+        %n = cir.call @_ZNKSt3__112basic_stringIcE4sizeEv(%s) nothrow : (!cir.ptr<!rec_str>) -> !u64i
+        %c = cir.cmp(lt, %iv, %n) : !u64i, !cir.bool
+        cir.condition(%c)
+      } body {
+        %iv = cir.load %i : !cir.ptr<!u64i>, !u64i
+        %ep = cir.call @_ZNKSt3__112basic_stringIcEixEm(%s, %iv) nothrow : (!cir.ptr<!rec_str>, !u64i) -> !cir.ptr<!s8i>
+        %ch = cir.load %ep : !cir.ptr<!s8i>, !s8i
+        %ext = cir.cast integral %ch : !s8i -> !s32i
+        %acc = cir.load %sum : !cir.ptr<!s32i>, !s32i
+        %add = cir.binop(add, %acc, %ext) : !s32i
+        cir.store %add, %sum : !s32i, !cir.ptr<!s32i>
+        cir.yield
+      } step {
+        %iv = cir.load %i : !cir.ptr<!u64i>, !u64i
+        %one = cir.const #cir.int<1> : !u64i
+        %next = cir.binop(add, %iv, %one) : !u64i
+        cir.store %next, %i : !u64i, !cir.ptr<!u64i>
+        cir.yield
+      }
+    }
+    %res = cir.load %sum : !cir.ptr<!s32i>, !s32i
+    cir.return %res : !s32i
+  }
+}

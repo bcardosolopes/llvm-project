@@ -1,0 +1,9 @@
+// Third input for ../odr-events-window-overlap.cir. Not a test on its own:
+// it brings the body of "R".
+
+!s32i = !cir.int<s, 32>
+!rec_R = !cir.record<struct "R" {!s32i, !s32i}>
+
+module {
+  cir.global external @r = #cir.zero : !rec_R
+}

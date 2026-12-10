@@ -1,0 +1,147 @@
+// RUN: cir-opt %s --cir-loop-opt="transforms=licm" | FileCheck %s
+//
+// Verifies `eraseDeadAddresses` in `LoopOpt.cpp` cleans up dead in-loop pure
+// operand trees (`cir.binop`, `cir.unary`, `cir.cmp`, `cir.select`,
+// `cir.shift`, pure `cir.llvm.intrinsic`, pure scalar `cir.call`, and their
+// now-dead invariant `cir.load`s) after LICM hoists their consumer, so
+// downstream loop transforms (unroll, fuse, parallel) see the clean loop body
+// immediately.
+
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!u64i = !cir.int<u, 64>
+#strictfp = #cir<extra({strictfp})>
+
+module {
+  // Hoisting `cir.sqrt(var + eps)` must also erase the now-dead in-loop
+  // `cir.binop(add)` and the invariant loads of `var` and `eps` from inside
+  // `cir.for`.
+  // CHECK-LABEL: cir.func dso_local @licm_erases_dead_add_and_loads(
+  // CHECK: cir.load {{.*}} : !cir.ptr<!cir.float>, !cir.float
+  // CHECK: cir.load {{.*}} : !cir.ptr<!cir.float>, !cir.float
+  // CHECK: cir.binop(add,
+  // CHECK: cir.sqrt
+  // CHECK: cir.for : cond {
+  // CHECK: } body {
+  // CHECK-NOT: cir.binop(add,
+  // CHECK-NOT: cir.sqrt
+  // CHECK: cir.store
+  // CHECK: cir.yield
+  cir.func dso_local @licm_erases_dead_add_and_loads(
+      %out: !cir.ptr<!cir.float>, %n: !s32i, %var: !cir.float, %eps: !cir.float) {
+    %var_slot = cir.alloca !cir.float, !cir.ptr<!cir.float>, ["var", init] {alignment = 4 : i64}
+    %eps_slot = cir.alloca !cir.float, !cir.ptr<!cir.float>, ["eps", init] {alignment = 4 : i64}
+    cir.store %var, %var_slot : !cir.float, !cir.ptr<!cir.float>
+    cir.store %eps, %eps_slot : !cir.float, !cir.ptr<!cir.float>
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %lv = cir.load %var_slot : !cir.ptr<!cir.float>, !cir.float
+      %le = cir.load %eps_slot : !cir.ptr<!cir.float>, !cir.float
+      %sum = cir.binop(add, %lv, %le) : !cir.float
+      %r = cir.sqrt %sum : !cir.float
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!cir.float>, !s32i) -> !cir.ptr<!cir.float>
+      cir.store %r, %p : !cir.float, !cir.ptr<!cir.float>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nxt, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // Hoisting `1.0f / (-x)` with `cir.select` must erase the dead `cir.unary`,
+  // `cir.cmp`, and `cir.select` from the loop body.
+  // CHECK-LABEL: cir.func dso_local @licm_erases_dead_unary_select(
+  // CHECK: cir.unary(minus,
+  // CHECK: cir.select
+  // CHECK: cir.binop(div,
+  // CHECK: cir.for : cond {
+  // CHECK: } body {
+  // CHECK-NOT: cir.unary(minus,
+  // CHECK-NOT: cir.select
+  // CHECK-NOT: cir.binop(div,
+  // CHECK: cir.store
+  // CHECK: cir.yield
+  cir.func dso_local @licm_erases_dead_unary_select(
+      %out: !cir.ptr<!cir.float>, %n: !s32i, %x: !cir.float, %flag: !s32i) {
+    %x_slot = cir.alloca !cir.float, !cir.ptr<!cir.float>, ["x", init] {alignment = 4 : i64}
+    %f_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["f", init] {alignment = 4 : i64}
+    cir.store %x, %x_slot : !cir.float, !cir.ptr<!cir.float>
+    cir.store %flag, %f_slot : !s32i, !cir.ptr<!s32i>
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %lx = cir.load %x_slot : !cir.ptr<!cir.float>, !cir.float
+      %lf = cir.load %f_slot : !cir.ptr<!s32i>, !s32i
+      %zero = cir.const #cir.int<0> : !s32i
+      %cond = cir.cmp(ne, %lf, %zero) : !s32i, !cir.bool
+      %neg = cir.unary(minus, %lx) : !cir.float, !cir.float
+      %den = cir.select if %cond then %neg else %lx : (!cir.bool, !cir.float, !cir.float) -> !cir.float
+      %onef = cir.const #cir.fp<1.000000e+00> : !cir.float
+      %inv = cir.binop(div, %onef, %den) : !cir.float
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!cir.float>, !s32i) -> !cir.ptr<!cir.float>
+      cir.store %inv, %p : !cir.float, !cir.ptr<!cir.float>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nxt, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // Negative (`strictfp` vector FP): a dead vector-FP `cir.binop(add)` inside
+  // a `strictfp` function must not be erased when its consumer (`cir.vec.extract`)
+  // has no non-debug uses or is hoisted.
+  // CHECK-LABEL: cir.func dso_local @strictfp_keeps_vec_fp_add(
+  // CHECK: cir.for : cond {
+  // CHECK: } body {
+  // CHECK: cir.binop(add, {{.*}}) : !cir.vector<4 x !cir.float>
+  // CHECK: cir.yield
+  cir.func dso_local @strictfp_keeps_vec_fp_add(
+      %out: !cir.ptr<!cir.float>, %n: !s32i,
+      %a: !cir.vector<4 x !cir.float>, %b: !cir.vector<4 x !cir.float>) extra(#strictfp) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %vsum = cir.binop(add, %a, %b) : !cir.vector<4 x !cir.float>
+      %idx = cir.const #cir.int<0> : !s32i
+      %dead = cir.vec.extract %vsum[%idx : !s32i] : !cir.vector<4 x !cir.float>
+      %f0 = cir.const #cir.fp<0.000000e+00> : !cir.float
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!cir.float>, !s32i) -> !cir.ptr<!cir.float>
+      cir.store %f0, %p : !cir.float, !cir.ptr<!cir.float>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nxt, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+}

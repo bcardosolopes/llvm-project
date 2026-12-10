@@ -1,0 +1,290 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir-global-opt)' -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir-global-opt)' -mlir-pass-statistics -o /dev/null 2>&1 | FileCheck %s --check-prefix=STATS
+// RUN: sed -e '/cir\.debug\./d' -e '/#cir.poison/d' %t.g.cir > %t.g.code.cir
+// RUN: sed -e '/cir\.debug\./d' %s | cir-opt -pass-pipeline='builtin.module(cir-global-opt)' -o %t.n.cir
+// RUN: diff %t.n.cir %t.g.code.cir
+//
+// cir-global-opt folds variables of local linkage that only plain loads and
+// stores use, with three of LLVM GlobalOpt's rules: a variable nothing loads
+// goes with its stores; a variable whose stores all store its initializer
+// reads as the initializer; a variable that starts null and is only called
+// reads as the one constant stored into it. Everything else stays. The
+// output is the same with and without debug ops, which do not count as uses.
+
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!fn = !cir.func<(!cir.ptr<!u8i>, !s32i)>
+#nullok = #cir<extra({"null-pointer-is-valid" = "true"})>
+
+// STATS: 5 erased-stores
+// STATS: 6 erased-variables
+// STATS: 4 folded-loads
+
+// The four foldable variables go; the others stay.
+// CHECK-NOT:   @keccak_ptr =
+// CHECK-NOT:   @blake =
+// CHECK-NOT:   @written =
+// CHECK-NOT:   @name =
+// CHECK:       cir.global "private" internal @tested
+// CHECK:       cir.global "private" internal @two
+// CHECK:       cir.global "private" internal @escaped
+// CHECK:       cir.global "private" internal @counter
+// CHECK:       cir.global "private" internal @passed
+// CHECK:       cir.global "private" internal @in_view
+// CHECK:       cir.global external @view_holder
+// CHECK:       cir.global "private" internal @vol
+// CHECK:       cir.global external @ext_ptr
+// CHECK:       cir.global "private" internal tls_dyn @tls
+// CHECK:       cir.global "private" internal @kept_used
+// CHECK-NOT:   @order_g1 =
+// CHECK-NOT:   @order_g2 =
+// CHECK:       cir.global "private" internal @nullok
+module attributes {cir.used = ["kept_used"]} {
+  cir.global "private" internal @keccak_ptr = #cir.ptr<null> : !cir.ptr<!fn>
+  cir.global "private" internal @blake = #cir.global_view<@impl> : !cir.ptr<!fn>
+  cir.global "private" internal @written = #cir.int<0> : !s32i
+  cir.global "private" internal @name = #cir.global_view<@".str"> : !cir.ptr<!s8i>
+  cir.global "private" internal @tested = #cir.ptr<null> : !cir.ptr<!fn>
+  cir.global "private" internal @two = #cir.ptr<null> : !cir.ptr<!fn>
+  cir.global "private" internal @escaped = #cir.int<0> : !s32i
+  cir.global "private" internal @counter = #cir.int<0> : !s32i
+  cir.global "private" internal @passed = #cir.ptr<null> : !cir.ptr<!fn>
+  cir.global "private" internal @in_view = #cir.int<3> : !s32i
+  cir.global external @view_holder = #cir.global_view<@in_view> : !cir.ptr<!s32i>
+  cir.global "private" internal @vol = #cir.int<1> : !s32i
+  cir.global external @ext_ptr = #cir.ptr<null> : !cir.ptr<!fn>
+  cir.global "private" internal tls_dyn @tls = #cir.int<0> : !s32i
+  cir.global "private" internal @kept_used = #cir.int<0> : !s32i
+  cir.global "private" internal @order_g1 = #cir.ptr<null> : !cir.ptr<!s32i>
+  cir.global "private" internal @order_g2 = #cir.int<7> : !s32i
+  cir.global "private" internal @nullok = #cir.ptr<null> : !cir.ptr<!fn>
+  cir.global "private" constant cir_private @".str" = #cir.const_array<"abc\00" : !cir.array<!s8i x 4>> : !cir.array<!s8i x 4>
+  cir.func private @impl(!cir.ptr<!u8i>, !s32i)
+  cir.func private @impl2(!cir.ptr<!u8i>, !s32i)
+  cir.func private @take(!cir.ptr<!fn>)
+
+  // Null, one constant stored, only called: the call takes the constant.
+  // CHECK-LABEL: cir.func @keccak_dispatch(
+  // CHECK-NEXT:    cir.return
+  cir.func @keccak_dispatch() {
+    %0 = cir.get_global @impl : !cir.ptr<!fn>
+    %1 = cir.get_global @keccak_ptr : !cir.ptr<!cir.ptr<!fn>>
+    cir.store align(8) %0, %1 : !cir.ptr<!fn>, !cir.ptr<!cir.ptr<!fn>>
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @keccak_absorb(
+  // CHECK-NEXT:    %[[F:.*]] = cir.get_global @impl : !cir.ptr<!cir.func<(!cir.ptr<!u8i>, !s32i)>>
+  // CHECK-NEXT:    cir.call %[[F]](%arg0, %arg1)
+  cir.func @keccak_absorb(%arg0: !cir.ptr<!u8i>, %arg1: !s32i) {
+    %0 = cir.get_global @keccak_ptr : !cir.ptr<!cir.ptr<!fn>>
+    %1 = cir.load align(8) %0 : !cir.ptr<!cir.ptr<!fn>>, !cir.ptr<!fn>
+    cir.call %1(%arg0, %arg1) : (!cir.ptr<!fn>, !cir.ptr<!u8i>, !s32i) -> ()
+    cir.return
+  }
+
+  // Every store stores the initializer: a load gives it. A debug value of
+  // the load follows the value.
+  // CHECK-LABEL: cir.func @blake_pick(
+  // CHECK-NEXT:    cir.return
+  cir.func @blake_pick() {
+    %0 = cir.get_global @impl : !cir.ptr<!fn>
+    %1 = cir.get_global @blake : !cir.ptr<!cir.ptr<!fn>>
+    cir.store align(8) %0, %1 : !cir.ptr<!fn>, !cir.ptr<!cir.ptr<!fn>>
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @blake_use(
+  // CHECK-NEXT:    %[[F:.*]] = cir.get_global @impl : !cir.ptr<!cir.func<(!cir.ptr<!u8i>, !s32i)>>
+  // CHECK-NEXT:    cir.debug.value %[[F]]
+  // CHECK:         cir.call %[[F]](%arg0,
+  cir.func @blake_use(%arg0: !cir.ptr<!u8i>) {
+    %0 = cir.get_global @blake : !cir.ptr<!cir.ptr<!fn>>
+    %1 = cir.load align(8) %0 : !cir.ptr<!cir.ptr<!fn>>, !cir.ptr<!fn>
+    cir.debug.value %1 {varInfo = "f"} : !cir.ptr<!fn>
+    %2 = cir.const #cir.int<1> : !s32i
+    cir.call %1(%arg0, %2) : (!cir.ptr<!fn>, !cir.ptr<!u8i>, !s32i) -> ()
+    cir.return
+  }
+
+  // Never loaded: the store goes; a debug value of the address loses it.
+  // CHECK-LABEL: cir.func @write_only(
+  // CHECK-NEXT:    %[[P:.*]] = cir.const #cir.poison : !cir.ptr<!s32i>
+  // CHECK-NEXT:    cir.debug.value %[[P]]
+  // CHECK-NEXT:    cir.return
+  cir.func @write_only(%arg0: !s32i) {
+    %0 = cir.get_global @written : !cir.ptr<!s32i>
+    cir.debug.value %0 {varInfo = "w"} : !cir.ptr<!s32i>
+    cir.store align(4) %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+
+  // Never stored, initialized with a decayed string: a load gives the view.
+  // CHECK-LABEL: cir.func @get_name(
+  // CHECK-NEXT:    %[[S:.*]] = cir.const #cir.global_view<@".str"> : !cir.ptr<!s8i>
+  // CHECK-NEXT:    cir.return %[[S]]
+  cir.func @get_name() -> !cir.ptr<!s8i> {
+    %0 = cir.get_global @name : !cir.ptr<!cir.ptr<!s8i>>
+    %1 = cir.load align(8) %0 : !cir.ptr<!cir.ptr<!s8i>>, !cir.ptr<!s8i>
+    cir.return %1 : !cir.ptr<!s8i>
+  }
+
+  // Compared with null before the call: a load before the store is not
+  // undefined, so it stays.
+  // CHECK-LABEL: cir.func @tested_use(
+  // CHECK:         cir.load
+  cir.func @tested_set() {
+    %0 = cir.get_global @impl : !cir.ptr<!fn>
+    %1 = cir.get_global @tested : !cir.ptr<!cir.ptr<!fn>>
+    cir.store align(8) %0, %1 : !cir.ptr<!fn>, !cir.ptr<!cir.ptr<!fn>>
+    cir.return
+  }
+  cir.func @tested_use(%arg0: !cir.ptr<!u8i>) -> !s32i {
+    %0 = cir.get_global @tested : !cir.ptr<!cir.ptr<!fn>>
+    %1 = cir.load align(8) %0 : !cir.ptr<!cir.ptr<!fn>>, !cir.ptr<!fn>
+    %2 = cir.cast ptr_to_bool %1 : !cir.ptr<!fn> -> !cir.bool
+    cir.if %2 {
+      %4 = cir.get_global @tested : !cir.ptr<!cir.ptr<!fn>>
+      %5 = cir.load align(8) %4 : !cir.ptr<!cir.ptr<!fn>>, !cir.ptr<!fn>
+      %6 = cir.const #cir.int<2> : !s32i
+      cir.call %5(%arg0, %6) : (!cir.ptr<!fn>, !cir.ptr<!u8i>, !s32i) -> ()
+      %7 = cir.const #cir.int<1> : !s32i
+      cir.return %7 : !s32i
+    }
+    %3 = cir.const #cir.int<0> : !s32i
+    cir.return %3 : !s32i
+  }
+
+  // Two different constants stored: it stays.
+  // CHECK-LABEL: cir.func @two_use(
+  // CHECK:         cir.load
+  cir.func @two_a() {
+    %0 = cir.get_global @impl : !cir.ptr<!fn>
+    %1 = cir.get_global @two : !cir.ptr<!cir.ptr<!fn>>
+    cir.store align(8) %0, %1 : !cir.ptr<!fn>, !cir.ptr<!cir.ptr<!fn>>
+    cir.return
+  }
+  cir.func @two_b() {
+    %0 = cir.get_global @impl2 : !cir.ptr<!fn>
+    %1 = cir.get_global @two : !cir.ptr<!cir.ptr<!fn>>
+    cir.store align(8) %0, %1 : !cir.ptr<!fn>, !cir.ptr<!cir.ptr<!fn>>
+    cir.return
+  }
+  cir.func @two_use(%arg0: !cir.ptr<!u8i>) {
+    %0 = cir.get_global @two : !cir.ptr<!cir.ptr<!fn>>
+    %1 = cir.load align(8) %0 : !cir.ptr<!cir.ptr<!fn>>, !cir.ptr<!fn>
+    %2 = cir.const #cir.int<3> : !s32i
+    cir.call %1(%arg0, %2) : (!cir.ptr<!fn>, !cir.ptr<!u8i>, !s32i) -> ()
+    cir.return
+  }
+
+  // An address that escapes: it stays.
+  // CHECK-LABEL: cir.func @escape(
+  // CHECK-NEXT:    cir.get_global @escaped
+  cir.func @escape() -> !cir.ptr<!s32i> {
+    %0 = cir.get_global @escaped : !cir.ptr<!s32i>
+    cir.return %0 : !cir.ptr<!s32i>
+  }
+
+  // Stored a value other than the initializer and read: it stays.
+  // CHECK-LABEL: cir.func @count(
+  // CHECK:         cir.store
+  // CHECK:         cir.load
+  cir.func @count() -> !s32i {
+    %0 = cir.const #cir.int<5> : !s32i
+    %1 = cir.get_global @counter : !cir.ptr<!s32i>
+    cir.store align(4) %0, %1 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.get_global @counter : !cir.ptr<!s32i>
+    %3 = cir.load align(4) %2 : !cir.ptr<!s32i>, !s32i
+    cir.return %3 : !s32i
+  }
+
+  // The loaded pointer is passed on, not only called: it stays.
+  // CHECK-LABEL: cir.func @passed_use(
+  // CHECK:         cir.load
+  cir.func @passed_set() {
+    %0 = cir.get_global @impl : !cir.ptr<!fn>
+    %1 = cir.get_global @passed : !cir.ptr<!cir.ptr<!fn>>
+    cir.store align(8) %0, %1 : !cir.ptr<!fn>, !cir.ptr<!cir.ptr<!fn>>
+    cir.return
+  }
+  cir.func @passed_use() {
+    %0 = cir.get_global @passed : !cir.ptr<!cir.ptr<!fn>>
+    %1 = cir.load align(8) %0 : !cir.ptr<!cir.ptr<!fn>>, !cir.ptr<!fn>
+    cir.call @take(%1) : (!cir.ptr<!fn>) -> ()
+    cir.return
+  }
+
+  // Another variable's initializer names it: it stays.
+  // CHECK-LABEL: cir.func @in_view_get(
+  // CHECK:         cir.load
+  cir.func @in_view_get() -> !s32i {
+    %0 = cir.get_global @in_view : !cir.ptr<!s32i>
+    %1 = cir.load align(4) %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  }
+
+  // A variable before another in the module whose only store stores the
+  // other's address: the first goes with that address, then the second
+  // folds; nothing reads an erased op.
+  // CHECK-LABEL: cir.func @order_clear(
+  // CHECK-NEXT:    cir.return
+  // CHECK-LABEL: cir.func @order_set(
+  // CHECK-NEXT:    cir.return
+  // CHECK-LABEL: cir.func @order_get(
+  // CHECK-NEXT:    %[[C:.*]] = cir.const #cir.int<7> : !s32i
+  // CHECK-NEXT:    cir.return %[[C]]
+  cir.func @order_clear() {
+    %0 = cir.const #cir.ptr<null> : !cir.ptr<!s32i>
+    %1 = cir.get_global @order_g1 : !cir.ptr<!cir.ptr<!s32i>>
+    cir.store align(8) %0, %1 : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>
+    cir.return
+  }
+  cir.func @order_set() {
+    %0 = cir.get_global @order_g2 : !cir.ptr<!s32i>
+    %1 = cir.get_global @order_g1 : !cir.ptr<!cir.ptr<!s32i>>
+    cir.store align(8) %0, %1 : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>
+    cir.return
+  }
+  cir.func @order_get() -> !s32i {
+    %0 = cir.get_global @order_g2 : !cir.ptr<!s32i>
+    %1 = cir.load align(4) %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  }
+
+  // Calling null is defined (-fno-delete-null-pointer-checks): it stays.
+  // CHECK-LABEL: cir.func @nullok_use(
+  // CHECK:         cir.load
+  cir.func @nullok_set() {
+    %0 = cir.get_global @impl : !cir.ptr<!fn>
+    %1 = cir.get_global @nullok : !cir.ptr<!cir.ptr<!fn>>
+    cir.store align(8) %0, %1 : !cir.ptr<!fn>, !cir.ptr<!cir.ptr<!fn>>
+    cir.return
+  }
+  cir.func @nullok_use(%arg0: !cir.ptr<!u8i>) extra(#nullok) {
+    %0 = cir.get_global @nullok : !cir.ptr<!cir.ptr<!fn>>
+    %1 = cir.load align(8) %0 : !cir.ptr<!cir.ptr<!fn>>, !cir.ptr<!fn>
+    %2 = cir.const #cir.int<4> : !s32i
+    cir.call %1(%arg0, %2) : (!cir.ptr<!fn>, !cir.ptr<!u8i>, !s32i) -> ()
+    cir.return
+  }
+
+  // Volatile, external, thread-local or named by the module's used list:
+  // they stay.
+  // CHECK-LABEL: cir.func @others(
+  // CHECK:         cir.load volatile
+  // CHECK:         cir.load
+  // CHECK:         cir.store
+  // CHECK:         cir.store
+  cir.func @others() -> !s32i {
+    %0 = cir.get_global @vol : !cir.ptr<!s32i>
+    %1 = cir.load volatile align(4) %0 : !cir.ptr<!s32i>, !s32i
+    %2 = cir.get_global @ext_ptr : !cir.ptr<!cir.ptr<!fn>>
+    %3 = cir.load align(8) %2 : !cir.ptr<!cir.ptr<!fn>>, !cir.ptr<!fn>
+    %4 = cir.get_global thread_local @tls : !cir.ptr<!s32i>
+    cir.store align(4) %1, %4 : !s32i, !cir.ptr<!s32i>
+    %5 = cir.get_global @kept_used : !cir.ptr<!s32i>
+    cir.store align(4) %1, %5 : !s32i, !cir.ptr<!s32i>
+    cir.return %1 : !s32i
+  }
+}

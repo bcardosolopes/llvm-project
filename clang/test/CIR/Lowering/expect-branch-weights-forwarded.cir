@@ -1,0 +1,69 @@
+// -cir-lower-expect-to-branch-weights on a branch whose two edges go to one
+// block with different arguments. The translation moves the second edge to a
+// block of its own, which passes the argument on through a phi. So, as for
+// LowerExpectIntrinsic on the translated IR, only the first edge's constant
+// can weight the branch.
+
+// RUN: %clang_cc1 -triple aarch64-unknown-linux-android29 -O2 -fclangir \
+// RUN:   -x cir -emit-llvm -disable-llvm-passes \
+// RUN:   -mllvm -cir-lower-expect-to-branch-weights %s -o %t.on.ll
+// RUN: FileCheck --input-file=%t.on.ll %s --check-prefixes=CHECK,ON \
+// RUN:   --implicit-check-not=llvm.expect
+// RUN: %clang_cc1 -triple aarch64-unknown-linux-android29 -O2 -fclangir \
+// RUN:   -x cir -emit-llvm -disable-llvm-passes %s -o %t.off.ll
+// RUN: opt -passes=lower-expect -S %t.off.ll -o %t.off.lx.ll
+// RUN: FileCheck --input-file=%t.off.lx.ll %s --check-prefixes=CHECK,LOWER \
+// RUN:   --implicit-check-not='call {{.*}}@llvm.expect'
+
+!s64i = !cir.int<s, 64>
+module attributes {cir.triple = "aarch64-unknown-linux-android29"} {
+  cir.func private @f1()
+
+  // The first edge passes 0, which contradicts the expected 1: the true
+  // successor is unlikely.
+  // CHECK-LABEL: define void @first_contradicts(
+  // CHECK: br i1 %{{.*}}, label %{{.*}}, label %{{.*}}, !prof [[UNLIKELY:![0-9]+]]
+  // CHECK: br i1 %{{.*}}, label %{{.*}}, label %{{.*}}, !prof [[LIKELY:![0-9]+]]
+  cir.func @first_contradicts(%arg0: !cir.bool) {
+    %0 = cir.const #cir.int<0> : !s64i
+    %1 = cir.const #cir.int<1> : !s64i
+    cir.brcond %arg0 ^bb1(%0 : !s64i), ^bb1(%1 : !s64i)
+  ^bb1(%2: !s64i):
+    %3 = cir.const #cir.int<1> : !s64i
+    %4 = cir.expect(%2, %3) : !s64i
+    %5 = cir.cast int_to_bool %4 : !s64i -> !cir.bool
+    cir.brcond %5 ^bb2, ^bb3
+  ^bb2:
+    cir.call @f1() : () -> ()
+    cir.br ^bb3
+  ^bb3:
+    cir.return
+  }
+
+  // Only the second edge's 0 contradicts the expected 1, and it reaches the
+  // phi through the block the translation adds: no weights on the first
+  // branch.
+  // CHECK-LABEL: define void @second_contradicts(
+  // CHECK: br i1 %{{.*}}, label %{{.*}}, label %{{.*}}{{$}}
+  // CHECK: br i1 %{{.*}}, label %{{.*}}, label %{{.*}}, !prof [[LIKELY]]
+  cir.func @second_contradicts(%arg0: !cir.bool) {
+    %0 = cir.const #cir.int<0> : !s64i
+    %1 = cir.const #cir.int<1> : !s64i
+    cir.brcond %arg0 ^bb1(%1 : !s64i), ^bb1(%0 : !s64i)
+  ^bb1(%2: !s64i):
+    %3 = cir.const #cir.int<1> : !s64i
+    %4 = cir.expect(%2, %3) : !s64i
+    %5 = cir.cast int_to_bool %4 : !s64i -> !cir.bool
+    cir.brcond %5 ^bb2, ^bb3
+  ^bb2:
+    cir.call @f1() : () -> ()
+    cir.br ^bb3
+  ^bb3:
+    cir.return
+  }
+}
+
+// ON-DAG: [[UNLIKELY]] = !{!"branch_weights", i32 1, i32 2000}
+// ON-DAG: [[LIKELY]] = !{!"branch_weights", i32 2000, i32 1}
+// LOWER-DAG: [[UNLIKELY]] = !{!"branch_weights", !"expected", i32 1, i32 2000}
+// LOWER-DAG: [[LIKELY]] = !{!"branch_weights", !"expected", i32 2000, i32 1}

@@ -1673,6 +1673,8 @@ collectSanitizerRuntimes(const ToolChain &TC, const ArgList &Args,
     StaticRuntimes.push_back("dfsan");
   if (SanArgs.needsLsanRt())
     StaticRuntimes.push_back("lsan");
+  if (SanArgs.needsCopyProfRt())
+    StaticRuntimes.push_back("copyprof");
   if (SanArgs.needsMsanRt()) {
     StaticRuntimes.push_back("msan");
     if (SanArgs.linkCXXRuntimes())
@@ -1820,10 +1822,12 @@ void tools::linkXRayRuntimeDeps(const ToolChain &TC,
                                 const llvm::opt::ArgList &Args,
                                 ArgStringList &CmdArgs) {
   addAsNeededOption(TC, Args, CmdArgs, false);
-  CmdArgs.push_back("-lpthread");
-  if (!TC.getTriple().isOSOpenBSD())
+  if (!TC.getTriple().isAndroid())
+    CmdArgs.push_back("-lpthread");
+  if (!TC.getTriple().isOSOpenBSD() && !TC.getTriple().isAndroid())
     CmdArgs.push_back("-lrt");
-  CmdArgs.push_back("-lm");
+  if (!TC.getTriple().isAndroid())
+    CmdArgs.push_back("-lm");
 
   if (!TC.getTriple().isOSFreeBSD() &&
       !TC.getTriple().isOSNetBSD() &&

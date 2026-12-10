@@ -1,0 +1,185 @@
+// RUN: cir-opt -cir-flat-cfg-cleanup="nothrow-calls=true" %s -o - | FileCheck %s
+// RUN: cir-opt -cir-flat-cfg-cleanup %s -o - | FileCheck %s --check-prefix=OFF
+
+// With nothrow-calls, cir-flat-cfg-cleanup turns a cir.try_call that the
+// conversion would mark nounwind into a cir.call and a cir.br to its normal
+// destination, as LLVM's removeUnreachableBlocks does to an invoke of a
+// nounwind callee. A landing pad that no other edge reaches goes with the
+// blocks the entry block no longer reaches. The normal edge of a cir.try_call
+// may also bypass a block that only branches.
+
+!s32i = !cir.int<s, 32>
+#nothrow = #cir<extra({nothrow = #cir.nothrow})>
+#pure = #cir<extra({side_effect = 1 : i32})>
+module {
+  cir.func private @__gxx_personality_v0(...) -> !s32i
+  cir.func private @may_throw()
+  cir.func private @may_throw_int() -> !s32i
+  cir.func private @nothrow_decl() extra(#nothrow)
+  cir.func private @pure_decl(!s32i) -> !s32i extra(#pure)
+  cir.func @nothrow_def(%arg0: !s32i) -> !s32i extra(#nothrow) {
+    cir.return %arg0 : !s32i
+  }
+  cir.func private @use(!s32i)
+
+  // The callee cannot unwind: the call stays, its landing pad goes, and the
+  // normal destination joins the call's block.
+  cir.func @callee_nothrow() personality(@__gxx_personality_v0) {
+    cir.try_call @nothrow_decl() ^bb1, ^bb2 : () -> ()
+  ^bb1:
+    cir.call @use_nothing() : () -> ()
+    cir.return
+  ^bb2:
+    %e, %t = cir.eh.inflight_exception cleanup
+    cir.resume.flat %e, %t
+  }
+  cir.func private @use_nothing()
+  // CHECK-LABEL: cir.func @callee_nothrow()
+  // CHECK-NEXT:    cir.call @nothrow_decl() : () -> ()
+  // CHECK-NEXT:    cir.call @use_nothing() : () -> ()
+  // CHECK-NEXT:    cir.return
+  // CHECK-NEXT:  }
+  // OFF-LABEL: cir.func @callee_nothrow()
+  // OFF-NEXT:    cir.try_call @nothrow_decl() ^bb1, ^bb2
+
+  // A defined callee that cannot unwind, with a result the normal
+  // destination uses.
+  cir.func @result_used(%arg0: !s32i) personality(@__gxx_personality_v0) {
+    %0 = cir.try_call @nothrow_def(%arg0) ^bb1, ^bb2 : (!s32i) -> !s32i
+  ^bb1:
+    cir.call @use(%0) : (!s32i) -> ()
+    cir.return
+  ^bb2:
+    %e, %t = cir.eh.inflight_exception cleanup
+    cir.resume.flat %e, %t
+  }
+  // CHECK-LABEL: cir.func @result_used(
+  // CHECK-NEXT:    %[[R:.*]] = cir.call @nothrow_def(%arg0) : (!s32i) -> !s32i
+  // CHECK-NEXT:    cir.call @use(%[[R]]) : (!s32i) -> ()
+  // CHECK-NEXT:    cir.return
+  // CHECK-NEXT:  }
+
+  // A callee with a pure side effect, and a call that carries nothrow
+  // itself, cannot unwind either; a call that may unwind keeps its edges and
+  // the landing pad it shares.
+  cir.func @shared_landing_pad(%arg0: !s32i) personality(@__gxx_personality_v0) {
+    %0 = cir.try_call @pure_decl(%arg0) ^bb1, ^bb4 : (!s32i) -> !s32i
+  ^bb1:
+    cir.try_call @may_throw() ^bb2, ^bb4 nothrow : () -> ()
+  ^bb2:
+    cir.try_call @may_throw() ^bb3, ^bb4 : () -> ()
+  ^bb3:
+    cir.call @use(%0) : (!s32i) -> ()
+    cir.return
+  ^bb4:
+    %e, %t = cir.eh.inflight_exception cleanup
+    cir.resume.flat %e, %t
+  }
+  // CHECK-LABEL: cir.func @shared_landing_pad(
+  // CHECK-NEXT:    %[[P:.*]] = cir.call @pure_decl(%arg0) : (!s32i) -> !s32i
+  // CHECK-NEXT:    cir.call @may_throw() nothrow : () -> ()
+  // CHECK-NEXT:    cir.try_call @may_throw() ^bb1, ^bb2 : () -> ()
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    cir.call @use(%[[P]]) : (!s32i) -> ()
+  // CHECK-NEXT:    cir.return
+  // CHECK-NEXT:  ^bb2:
+  // CHECK-NEXT:    cir.eh.inflight_exception cleanup
+  // CHECK-NEXT:    cir.resume.flat
+
+  // The normal edge of a call that may unwind bypasses a block that only
+  // branches, when the destination takes no values.
+  cir.func @normal_edge(%arg0: !cir.bool) personality(@__gxx_personality_v0) {
+    cir.brcond %arg0 ^bb1, ^bb3
+  ^bb1:
+    cir.try_call @may_throw() ^bb2, ^bb4 : () -> ()
+  ^bb2:
+    cir.br ^bb3
+  ^bb3:
+    cir.call @use_nothing() : () -> ()
+    cir.return
+  ^bb4:
+    %e, %t = cir.eh.inflight_exception cleanup
+    cir.resume.flat %e, %t
+  }
+  // CHECK-LABEL: cir.func @normal_edge(
+  // CHECK-NEXT:    cir.brcond %arg0 ^bb1, ^bb2
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    cir.try_call @may_throw() ^bb2, ^bb3 : () -> ()
+  // CHECK-NEXT:  ^bb2:
+  // CHECK-NEXT:    cir.call @use_nothing() : () -> ()
+  // CHECK-NEXT:    cir.return
+  // CHECK-NEXT:  ^bb3:
+  // CHECK-NEXT:    cir.eh.inflight_exception cleanup
+  // OFF-LABEL: cir.func @normal_edge(
+  // OFF:         cir.try_call @may_throw() ^bb2, ^bb4 : () -> ()
+  // OFF-NEXT:  ^bb2:
+  // OFF-NEXT:    cir.br ^bb3
+
+  // A destination that takes values cannot take the normal edge of a
+  // cir.try_call, which passes none.
+  cir.func @normal_edge_arguments(%arg0: !cir.bool, %arg1: !s32i) personality(@__gxx_personality_v0) {
+    cir.brcond %arg0 ^bb1, ^bb3(%arg1 : !s32i)
+  ^bb1:
+    %0 = cir.try_call @may_throw_int() ^bb2, ^bb4 : () -> !s32i
+  ^bb2:
+    cir.br ^bb3(%0 : !s32i)
+  ^bb3(%1: !s32i):
+    cir.call @use(%1) : (!s32i) -> ()
+    cir.return
+  ^bb4:
+    %e, %t = cir.eh.inflight_exception cleanup
+    cir.resume.flat %e, %t
+  }
+  // CHECK-LABEL: cir.func @normal_edge_arguments(
+  // CHECK:         cir.try_call @may_throw_int() ^bb2, ^bb4 : () -> !s32i
+  // CHECK-NEXT:  ^bb2:
+  // CHECK-NEXT:    cir.br ^bb3(
+
+  // An alias lowers without attributes, so the nothrow its extra attributes
+  // may carry promises nothing: a constructor's C1 alias of a C2 that may
+  // throw keeps its edges.
+  cir.func private @may_throw_c2()
+  cir.func @alias_c1() alias(@may_throw_c2) extra(#nothrow)
+  cir.func @alias_callee() personality(@__gxx_personality_v0) {
+    cir.try_call @alias_c1() ^bb1, ^bb2 : () -> ()
+  ^bb1:
+    cir.return
+  ^bb2:
+    %e, %t = cir.eh.inflight_exception cleanup
+    cir.resume.flat %e, %t
+  }
+  // CHECK-LABEL: cir.func @alias_callee(
+  // CHECK-NEXT:    cir.try_call @alias_c1() ^bb1, ^bb2
+
+  // An indirect call has no callee to read: it keeps its edges unless it
+  // carries nothrow.
+  cir.func @indirect(%arg0: !cir.ptr<!cir.func<()>>) personality(@__gxx_personality_v0) {
+    cir.try_call %arg0() ^bb1, ^bb2 : (!cir.ptr<!cir.func<()>>) -> ()
+  ^bb1:
+    cir.return
+  ^bb2:
+    %e, %t = cir.eh.inflight_exception cleanup
+    cir.resume.flat %e, %t
+  }
+  // CHECK-LABEL: cir.func @indirect(
+  // CHECK-NEXT:    cir.try_call %arg0() ^bb1, ^bb2
+
+  // The try_call passes values to both destinations: the branch takes the
+  // normal ones, and the unwind ones go away with the edge.
+  cir.func @nothrow_forwarding(%a: !s32i, %b: !s32i) personality(@__gxx_personality_v0) {
+    cir.try_call @nothrow_decl() ^bb1(%a : !s32i), ^bb2(%b : !s32i) : () -> ()
+  ^bb1(%x: !s32i):
+    cir.call @use(%x) : (!s32i) -> ()
+    cir.return
+  ^bb2(%y: !s32i):
+    %e, %t = cir.eh.inflight_exception cleanup
+    cir.call @use(%y) : (!s32i) -> ()
+    cir.resume.flat %e, %t
+  }
+  // CHECK-LABEL: cir.func @nothrow_forwarding(
+  // CHECK-NEXT:    cir.call @nothrow_decl() : () -> ()
+  // CHECK-NEXT:    cir.call @use(%arg0) : (!s32i) -> ()
+  // CHECK-NEXT:    cir.return
+  // OFF-LABEL: cir.func @nothrow_forwarding(
+  // OFF-NEXT:    cir.try_call @nothrow_decl() ^bb1(%arg0 : !s32i), ^bb2(%arg1 : !s32i)
+}

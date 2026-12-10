@@ -1,0 +1,2 @@
+// A program's own file named __config; it does not define the libc++
+// version.

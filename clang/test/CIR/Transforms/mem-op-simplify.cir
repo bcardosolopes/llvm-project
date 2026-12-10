@@ -1,0 +1,398 @@
+// RUN: cir-opt %s --cir-mem-op-simplify -o - | FileCheck %s
+//
+// Verifies `--cir-mem-op-simplify` (alias & live-slot overwrite memory opts):
+// 1. Converts provably disjoint `memmove` (distinct allocas, alloca vs defined
+//    global) to `memcpy`, keeping potentially aliasing parameter `memmove`.
+// 2. Removes immediately overwritten live-slot `memset` (by wider/equal
+//    `memset` or disjoint `memcpy`) and same-type non-volatile `cir.copy`,
+//    while preserving narrowing `cir.copy`, smaller-length overwrites, and
+//    `optnone` functions.
+
+!s16i = !cir.int<s, 16>
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+!void = !cir.void
+!rec_pair = !cir.record<struct "Pair" {!s32i, !s32i}>
+!rec_pun = !cir.record<struct "PunB" {!s16i, !s16i, !s32i}>
+!rec_union = !cir.record<union "U" {!s32i, !s32i}>
+
+module {
+  cir.global external dso_local @gbuf = #cir.zero : !cir.array<!s32i x 8> {alignment = 4 : i64}
+  cir.global external tls_dyn dso_local @tls_dyn_var = ctor : !s32i {
+    cir.call @tls_init() : () -> ()
+    cir.yield
+  } {alignment = 4 : i64}
+  cir.global external tls_dyn dso_local @tls_const_var = #cir.int<3> : !s32i {alignment = 4 : i64}
+  cir.global external dso_local @gptr = #cir.ptr<null> : !cir.ptr<!void> {alignment = 8 : i64}
+  cir.func private @escape_call(!cir.ptr<!void>)
+  cir.func private @tls_init()
+  cir.func private @may_trap_ro() attributes {cir.modref = {captures = array<i32>, free = [], mod = [], modp = [], ref = [], returns = array<i32>, stores = array<i32>, traps, version = 3 : i64}}
+
+  // CHECK-LABEL: cir.func dso_local @disjoint_memmove_to_memcpy
+  // CHECK: cir.libc.memcpy
+  // CHECK: cir.libc.memcpy
+  // CHECK: cir.libc.memmove
+  cir.func dso_local @disjoint_memmove_to_memcpy(%a: !cir.ptr<!void>, %b: !cir.ptr<!void>) {
+    %c16 = cir.const #cir.int<16> : !u64i
+    %s1 = cir.alloca !cir.array<!s32i x 8>, !cir.ptr<!cir.array<!s32i x 8>>, ["s1"] {alignment = 4 : i64}
+    %s2 = cir.alloca !cir.array<!s32i x 8>, !cir.ptr<!cir.array<!s32i x 8>>, ["s2"] {alignment = 4 : i64}
+    %g = cir.get_global @gbuf : !cir.ptr<!cir.array<!s32i x 8>>
+    %p1 = cir.cast bitcast %s1 : !cir.ptr<!cir.array<!s32i x 8>> -> !cir.ptr<!void>
+    %p2 = cir.cast bitcast %s2 : !cir.ptr<!cir.array<!s32i x 8>> -> !cir.ptr<!void>
+    %pg = cir.cast bitcast %g : !cir.ptr<!cir.array<!s32i x 8>> -> !cir.ptr<!void>
+    cir.libc.memmove %c16 bytes from %p1 to %p2 : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    cir.libc.memmove %c16 bytes from %pg to %p1 : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    cir.libc.memmove %c16 bytes from %a to %b : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func dso_local @dead_overwrites_live_slot
+  // CHECK-NOT: cir.libc.memset
+  // CHECK: cir.libc.memcpy
+  cir.func dso_local @dead_overwrites_live_slot(%out: !cir.ptr<!void>) {
+    %c16 = cir.const #cir.int<16> : !u64i
+    %c32 = cir.const #cir.int<32> : !u64i
+    %z = cir.const #cir.int<0> : !s32i
+    %s1 = cir.alloca !cir.array<!s32i x 8>, !cir.ptr<!cir.array<!s32i x 8>>, ["s1"] {alignment = 4 : i64}
+    %s2 = cir.alloca !cir.array<!s32i x 8>, !cir.ptr<!cir.array<!s32i x 8>>, ["s2"] {alignment = 4 : i64}
+    %p1 = cir.cast bitcast %s1 : !cir.ptr<!cir.array<!s32i x 8>> -> !cir.ptr<!void>
+    %p2 = cir.cast bitcast %s2 : !cir.ptr<!cir.array<!s32i x 8>> -> !cir.ptr<!void>
+    cir.libc.memset %c16 bytes from %p1 set to %z : !cir.ptr<!void>, !s32i, !u64i
+    cir.libc.memcpy %c32 bytes from %p2 to %p1 : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    cir.libc.memcpy %c32 bytes from %p1 to %out : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    cir.return
+  }
+
+  // Negative: smaller second memset MUST keep first memset!
+  // CHECK-LABEL: cir.func dso_local @partial_overwrite_kept
+  // CHECK: cir.libc.memset
+  // CHECK: cir.libc.memset
+  cir.func dso_local @partial_overwrite_kept(%p: !cir.ptr<!void>) {
+    %c32 = cir.const #cir.int<32> : !u64i
+    %c16 = cir.const #cir.int<16> : !u64i
+    %z = cir.const #cir.int<0> : !s32i
+    %one = cir.const #cir.int<1> : !s32i
+    cir.libc.memset %c32 bytes from %p set to %z : !cir.ptr<!void>, !s32i, !u64i
+    cir.libc.memset %c16 bytes from %p set to %one : !cir.ptr<!void>, !s32i, !u64i
+    cir.return
+  }
+
+  // Negative: narrower second `cir.copy` via bitcast MUST keep first!
+  // CHECK-LABEL: cir.func dso_local @copy_narrowing_kept
+  // CHECK: cir.copy
+  // CHECK: cir.copy
+  cir.func dso_local @copy_narrowing_kept() {
+    %dst = cir.alloca !cir.array<!s32i x 4>, !cir.ptr<!cir.array<!s32i x 4>>, ["dst"] {alignment = 4 : i64}
+    %src1 = cir.alloca !cir.array<!s32i x 4>, !cir.ptr<!cir.array<!s32i x 4>>, ["src1"] {alignment = 4 : i64}
+    %src2 = cir.alloca !cir.array<!s32i x 2>, !cir.ptr<!cir.array<!s32i x 2>>, ["src2"] {alignment = 4 : i64}
+    %dst_narrow = cir.cast bitcast %dst : !cir.ptr<!cir.array<!s32i x 4>> -> !cir.ptr<!cir.array<!s32i x 2>>
+    cir.copy %src1 to %dst : !cir.ptr<!cir.array<!s32i x 4>>
+    cir.copy %src2 to %dst_narrow : !cir.ptr<!cir.array<!s32i x 2>>
+    cir.return
+  }
+
+  // Negative: `optnone` MUST stay untouched!
+  // CHECK-LABEL: cir.func optnone dso_local @optnone_kept
+  // CHECK: cir.libc.memmove
+  cir.func optnone dso_local @optnone_kept() {
+    %c16 = cir.const #cir.int<16> : !u64i
+    %s1 = cir.alloca !cir.array<!s32i x 8>, !cir.ptr<!cir.array<!s32i x 8>>, ["s1"] {alignment = 4 : i64}
+    %s2 = cir.alloca !cir.array<!s32i x 8>, !cir.ptr<!cir.array<!s32i x 8>>, ["s2"] {alignment = 4 : i64}
+    %p1 = cir.cast bitcast %s1 : !cir.ptr<!cir.array<!s32i x 8>> -> !cir.ptr<!void>
+    %p2 = cir.cast bitcast %s2 : !cir.ptr<!cir.array<!s32i x 8>> -> !cir.ptr<!void>
+    cir.libc.memmove %c16 bytes from %p1 to %p2 : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    cir.return
+  }
+
+  // Negative: summarized `traps` call between two `memset`s of a global MUST
+  // keep BOTH `memset`s!
+  // CHECK-LABEL: cir.func dso_local @memset_across_traps_kept
+  // CHECK: cir.libc.memset
+  // CHECK: cir.call @may_trap_ro
+  // CHECK: cir.libc.memset
+  cir.func dso_local @memset_across_traps_kept() {
+    %c16 = cir.const #cir.int<16> : !u64i
+    %z = cir.const #cir.int<0> : !s32i
+    %one = cir.const #cir.int<1> : !s32i
+    %g = cir.get_global @gbuf : !cir.ptr<!cir.array<!s32i x 8>>
+    %pg = cir.cast bitcast %g : !cir.ptr<!cir.array<!s32i x 8>> -> !cir.ptr<!void>
+    cir.libc.memset %c16 bytes from %pg set to %z : !cir.ptr<!void>, !s32i, !u64i
+    cir.call @may_trap_ro() : () -> ()
+    cir.libc.memset %c16 bytes from %pg set to %one : !cir.ptr<!void>, !s32i, !u64i
+    cir.return
+  }
+
+  // Negative: a `cir.get_global` marked `tls_init` between two `memset`s of a
+  // global stands for the `thread_local`'s constructor, which may observe or
+  // modify `@gbuf` — MUST keep BOTH `memset`s!
+  // CHECK-LABEL: cir.func dso_local @memset_across_tls_ctor_kept
+  // CHECK: cir.libc.memset
+  // CHECK: cir.get_global thread_local tls_init @tls_dyn_var
+  // CHECK: cir.libc.memset
+  cir.func dso_local @memset_across_tls_ctor_kept() -> !cir.ptr<!s32i> {
+    %c16 = cir.const #cir.int<16> : !u64i
+    %z = cir.const #cir.int<0> : !s32i
+    %one = cir.const #cir.int<1> : !s32i
+    %g = cir.get_global @gbuf : !cir.ptr<!cir.array<!s32i x 8>>
+    %pg = cir.cast bitcast %g : !cir.ptr<!cir.array<!s32i x 8>> -> !cir.ptr<!void>
+    cir.libc.memset %c16 bytes from %pg set to %z : !cir.ptr<!void>, !s32i, !u64i
+    %t = cir.get_global thread_local tls_init @tls_dyn_var : !cir.ptr<!s32i>
+    cir.libc.memset %c16 bytes from %pg set to %one : !cir.ptr<!void>, !s32i, !u64i
+    cir.return %t : !cir.ptr<!s32i>
+  }
+
+  // An unmarked access to the same variable runs nothing: only the access in
+  // the wrapper, and the copies made of it, run the constructor.
+  // CHECK-LABEL: cir.func dso_local @memset_across_tls_ctor_unmarked
+  // CHECK-NOT: cir.libc.memset
+  // CHECK: cir.get_global thread_local @tls_dyn_var
+  // CHECK-NEXT: cir.libc.memset
+  // CHECK-NOT: cir.libc.memset
+  // CHECK: cir.return
+  cir.func dso_local @memset_across_tls_ctor_unmarked() -> !cir.ptr<!s32i> {
+    %c16 = cir.const #cir.int<16> : !u64i
+    %z = cir.const #cir.int<0> : !s32i
+    %one = cir.const #cir.int<1> : !s32i
+    %g = cir.get_global @gbuf : !cir.ptr<!cir.array<!s32i x 8>>
+    %pg = cir.cast bitcast %g : !cir.ptr<!cir.array<!s32i x 8>> -> !cir.ptr<!void>
+    cir.libc.memset %c16 bytes from %pg set to %z : !cir.ptr<!void>, !s32i, !u64i
+    %t = cir.get_global thread_local @tls_dyn_var : !cir.ptr<!s32i>
+    cir.libc.memset %c16 bytes from %pg set to %one : !cir.ptr<!void>, !s32i, !u64i
+    cir.return %t : !cir.ptr<!s32i>
+  }
+
+  // The same with a constant-initialized `thread_local`, whose access runs
+  // nothing: the first `memset` is overwritten and goes.
+  // CHECK-LABEL: cir.func dso_local @memset_across_tls_const
+  // CHECK-NOT: cir.libc.memset
+  // CHECK: cir.get_global thread_local @tls_const_var
+  // CHECK-NEXT: cir.libc.memset
+  // CHECK-NOT: cir.libc.memset
+  // CHECK: cir.return
+  cir.func dso_local @memset_across_tls_const() -> !cir.ptr<!s32i> {
+    %c16 = cir.const #cir.int<16> : !u64i
+    %z = cir.const #cir.int<0> : !s32i
+    %one = cir.const #cir.int<1> : !s32i
+    %g = cir.get_global @gbuf : !cir.ptr<!cir.array<!s32i x 8>>
+    %pg = cir.cast bitcast %g : !cir.ptr<!cir.array<!s32i x 8>> -> !cir.ptr<!void>
+    cir.libc.memset %c16 bytes from %pg set to %z : !cir.ptr<!void>, !s32i, !u64i
+    %t = cir.get_global thread_local @tls_const_var : !cir.ptr<!s32i>
+    cir.libc.memset %c16 bytes from %pg set to %one : !cir.ptr<!void>, !s32i, !u64i
+    cir.return %t : !cir.ptr<!s32i>
+  }
+
+  // Wave 30: local `alloca` vs entry param (`memmove -> memcpy`, dead `memset`
+  // before `memcpy`, dead `memset` before `cir.copy`, dead `memcpy` before
+  // `memcpy`/`memset`, and dead `cir.store` before same-address `cir.store`).
+  // CHECK-LABEL: cir.func dso_local @alloca_vs_param_and_dse
+  // CHECK-NOT: cir.libc.memmove
+  // CHECK-NOT: cir.libc.memset
+  // CHECK: cir.libc.memcpy
+  // CHECK: cir.copy
+  // CHECK-NOT: cir.store align(4) %arg1
+  // CHECK: cir.store align(4) %arg2
+  cir.func dso_local @alloca_vs_param_and_dse(%src: !cir.ptr<!void>, %v1: !s32i, %v2: !s32i, %psrc: !cir.ptr<!rec_pair>, %out: !cir.ptr<!s32i>) {
+    %c16 = cir.const #cir.int<16> : !u64i
+    %c8 = cir.const #cir.int<8> : !u64i
+    %z = cir.const #cir.int<0> : !s32i
+    %buf = cir.alloca !cir.array<!s32i x 4>, !cir.ptr<!cir.array<!s32i x 4>>, ["buf"] {alignment = 4 : i64}
+    %pbuf = cir.cast bitcast %buf : !cir.ptr<!cir.array<!s32i x 4>> -> !cir.ptr<!void>
+    cir.libc.memset %c16 bytes from %pbuf set to %z : !cir.ptr<!void>, !s32i, !u64i
+    cir.libc.memmove %c16 bytes from %src to %pbuf : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    %pair = cir.alloca !rec_pair, !cir.ptr<!rec_pair>, ["p"] {alignment = 4 : i64}
+    %pp = cir.cast bitcast %pair : !cir.ptr<!rec_pair> -> !cir.ptr<!void>
+    cir.libc.memset %c8 bytes from %pp set to %z : !cir.ptr<!void>, !s32i, !u64i
+    cir.copy %psrc to %pair : !cir.ptr<!rec_pair>
+    cir.store align(4) %v1, %out : !s32i, !cir.ptr<!s32i>
+    cir.store align(4) %v2, %out : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+
+  // Wave 30: `cir.noalias` written param vs distinct param (`memmove -> memcpy`),
+  // while non-`noalias` params MUST stay `memmove`!
+  // CHECK-LABEL: cir.func dso_local @noalias_param_memmove
+  // CHECK-NOT: cir.libc.memmove
+  // CHECK: cir.libc.memcpy
+  cir.func dso_local @noalias_param_memmove(%dst: !cir.ptr<!void> {cir.noalias}, %src: !cir.ptr<!void>, %n: !u64i) {
+    cir.libc.memmove %n bytes from %src to %dst : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func dso_local @plain_param_memmove_kept
+  // CHECK: cir.libc.memmove
+  cir.func dso_local @plain_param_memmove_kept(%dst: !cir.ptr<!void>, %src: !cir.ptr<!void>, %n: !u64i) {
+    cir.libc.memmove %n bytes from %src to %dst : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    cir.return
+  }
+
+  // Wave 30: distinct non-union fields (`in-bounds` len 4 -> `memcpy`) vs
+  // over-length (8 > 4 -> KEPT `memmove`) vs union fields (KEPT `memmove`)!
+  // CHECK-LABEL: cir.func dso_local @struct_field_memmove_and_negatives
+  // CHECK: cir.libc.memcpy %{{.*}} bytes from %{{.*}} to %{{.*}}
+  // CHECK: cir.libc.memmove %{{.*}} bytes from %{{.*}} to %{{.*}}
+  // CHECK: cir.libc.memmove %{{.*}} bytes from %{{.*}} to %{{.*}}
+  cir.func dso_local @struct_field_memmove_and_negatives(%p: !cir.ptr<!rec_pair>, %u: !cir.ptr<!rec_union>) {
+    %c4 = cir.const #cir.int<4> : !u64i
+    %c8 = cir.const #cir.int<8> : !u64i
+    %f0 = cir.get_member %p[0] {name = "a"} : !cir.ptr<!rec_pair> -> !cir.ptr<!s32i>
+    %f1 = cir.get_member %p[1] {name = "b"} : !cir.ptr<!rec_pair> -> !cir.ptr<!s32i>
+    %v0 = cir.cast bitcast %f0 : !cir.ptr<!s32i> -> !cir.ptr<!void>
+    %v1 = cir.cast bitcast %f1 : !cir.ptr<!s32i> -> !cir.ptr<!void>
+    cir.libc.memmove %c4 bytes from %v1 to %v0 : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    cir.libc.memmove %c8 bytes from %v1 to %v0 : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    %u0 = cir.get_member %u[0] {name = "x"} : !cir.ptr<!rec_union> -> !cir.ptr<!s32i>
+    %u1 = cir.get_member %u[1] {name = "y"} : !cir.ptr<!rec_union> -> !cir.ptr<!s32i>
+    %uv0 = cir.cast bitcast %u0 : !cir.ptr<!s32i> -> !cir.ptr<!void>
+    %uv1 = cir.cast bitcast %u1 : !cir.ptr<!s32i> -> !cir.ptr<!void>
+    cir.libc.memmove %c4 bytes from %uv1 to %uv0 : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    cir.return
+  }
+
+  // Wave 30 negative: volatile and atomic stores MUST NOT be eliminated!
+  // CHECK-LABEL: cir.func dso_local @volatile_and_atomic_stores_kept
+  // CHECK: cir.store volatile align(4) %arg1
+  // CHECK: cir.store align(4) %arg2
+  // CHECK: cir.store align(4) atomic(release) %arg1
+  // CHECK: cir.store align(4) %arg2
+  cir.func dso_local @volatile_and_atomic_stores_kept(%p: !cir.ptr<!s32i>, %v1: !s32i, %v2: !s32i) {
+    cir.store volatile align(4) %v1, %p : !s32i, !cir.ptr<!s32i>
+    cir.store align(4) %v2, %p : !s32i, !cir.ptr<!s32i>
+    cir.store align(4) atomic(release) %v1, %p : !s32i, !cir.ptr<!s32i>
+    cir.store align(4) %v2, %p : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+
+  // Wave 30 V2 regression: an `alloca` whose address escapes (stored into a
+  // global, passed to a callee, or cast via `ptr_to_int`) MUST NOT be treated
+  // as disjoint from a parameter or global!
+  // CHECK-LABEL: cir.func dso_local @escaped_alloca_stored_to_global_kept
+  // CHECK: cir.libc.memmove
+  // CHECK: cir.libc.memmove
+  cir.func dso_local @escaped_alloca_stored_to_global_kept(%src: !cir.ptr<!void>) {
+    %c16 = cir.const #cir.int<16> : !u64i
+    %buf = cir.alloca !cir.array<!s32i x 4>, !cir.ptr<!cir.array<!s32i x 4>>, ["buf"] {alignment = 4 : i64}
+    %pbuf = cir.cast bitcast %buf : !cir.ptr<!cir.array<!s32i x 4>> -> !cir.ptr<!void>
+    %gp = cir.get_global @gptr : !cir.ptr<!cir.ptr<!void>>
+    cir.store align(8) %pbuf, %gp : !cir.ptr<!void>, !cir.ptr<!cir.ptr<!void>>
+    cir.libc.memmove %c16 bytes from %src to %pbuf : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    %g = cir.get_global @gbuf : !cir.ptr<!cir.array<!s32i x 8>>
+    %pg = cir.cast bitcast %g : !cir.ptr<!cir.array<!s32i x 8>> -> !cir.ptr<!void>
+    cir.libc.memmove %c16 bytes from %pg to %pbuf : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func dso_local @escaped_alloca_passed_to_call_kept
+  // CHECK: cir.libc.memmove
+  // CHECK: cir.libc.memmove
+  cir.func dso_local @escaped_alloca_passed_to_call_kept(%src: !cir.ptr<!void>) -> !u64i {
+    %c16 = cir.const #cir.int<16> : !u64i
+    %buf1 = cir.alloca !cir.array<!s32i x 4>, !cir.ptr<!cir.array<!s32i x 4>>, ["b1"] {alignment = 4 : i64}
+    %p1 = cir.cast bitcast %buf1 : !cir.ptr<!cir.array<!s32i x 4>> -> !cir.ptr<!void>
+    cir.call @escape_call(%p1) : (!cir.ptr<!void>) -> ()
+    cir.libc.memmove %c16 bytes from %src to %p1 : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    %buf2 = cir.alloca !cir.array<!s32i x 4>, !cir.ptr<!cir.array<!s32i x 4>>, ["b2"] {alignment = 4 : i64}
+    %p2 = cir.cast bitcast %buf2 : !cir.ptr<!cir.array<!s32i x 4>> -> !cir.ptr<!void>
+    %iv = cir.cast ptr_to_int %p2 : !cir.ptr<!void> -> !u64i
+    cir.libc.memmove %c16 bytes from %src to %p2 : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    cir.return %iv : !u64i
+  }
+
+  // Wave 30 V2 regression (General Reviewer): type-punned bases (`(Pair*)p` vs
+  // `(PunB*)p` where `Pair::a` is `[0,4)` and `PunB::t` is `[2,6)` —
+  // overlapping!) MUST NOT fold `memmove -> memcpy` or drop live `memset`!
+  // CHECK-LABEL: cir.func dso_local @type_punned_struct_memmove_and_dse_kept
+  // CHECK: cir.libc.memmove
+  // CHECK: cir.libc.memset
+  // CHECK: cir.libc.memcpy
+  // CHECK: cir.libc.memmove
+  cir.func dso_local @type_punned_struct_memmove_and_dse_kept(%raw: !cir.ptr<!void>) {
+    %c4 = cir.const #cir.int<4> : !u64i
+    %z = cir.const #cir.int<0> : !s32i
+    %pa = cir.cast bitcast %raw : !cir.ptr<!void> -> !cir.ptr<!rec_pair>
+    %pb = cir.cast bitcast %raw : !cir.ptr<!void> -> !cir.ptr<!rec_pun>
+    %pu = cir.cast bitcast %raw : !cir.ptr<!void> -> !cir.ptr<!rec_union>
+    %ax = cir.get_member %pa[0] {name = "x"} : !cir.ptr<!rec_pair> -> !cir.ptr<!s32i>
+    %bt = cir.get_member %pb[1] {name = "t"} : !cir.ptr<!rec_pun> -> !cir.ptr<!s16i>
+    %uy = cir.get_member %pu[1] {name = "y"} : !cir.ptr<!rec_union> -> !cir.ptr<!s32i>
+    %vax = cir.cast bitcast %ax : !cir.ptr<!s32i> -> !cir.ptr<!void>
+    %vbt = cir.cast bitcast %bt : !cir.ptr<!s16i> -> !cir.ptr<!void>
+    %vuy = cir.cast bitcast %uy : !cir.ptr<!s32i> -> !cir.ptr<!void>
+    cir.libc.memmove %c4 bytes from %vbt to %vax : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    cir.libc.memset %c4 bytes from %vax set to %z : !cir.ptr<!void>, !s32i, !u64i
+    cir.libc.memcpy %c4 bytes from %vbt to %vax : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    cir.libc.memmove %c4 bytes from %vuy to %vax : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    cir.return
+  }
+
+  // 15. Wave 41: zero-length `memset`/`memcpy`/`memmove` and self-no-op
+  //     `memmove(p, p, n)` / `cir.copy(p, p)` are erased.
+  // CHECK-LABEL: cir.func dso_local @wave41_zero_len_and_self_noop
+  // CHECK-NOT: cir.libc.memset
+  // CHECK-NOT: cir.libc.memcpy
+  // CHECK-NOT: cir.libc.memmove
+  // CHECK-NOT: cir.copy
+  // CHECK: cir.return
+  cir.func dso_local @wave41_zero_len_and_self_noop(%p: !cir.ptr<!void>, %q: !cir.ptr<!void>, %s: !cir.ptr<!rec_pair>, %n: !u64i) {
+    %z8 = cir.const #cir.int<0> : !s32i
+    %z64 = cir.const #cir.int<0> : !u64i
+    cir.libc.memset %z64 bytes from %p set to %z8 : !cir.ptr<!void>, !s32i, !u64i
+    cir.libc.memcpy %z64 bytes from %q to %p : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    cir.libc.memmove %z64 bytes from %q to %p : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    cir.libc.memmove %n bytes from %p to %p : !u64i, !cir.ptr<!void> -> !cir.ptr<!void>
+    cir.return
+  }
+
+  // 16. Wave 41: `memset(&s, 0, sizeof(Pair))` followed by interleaved non-zero
+  //     field write (`s.a = 42`), redundant zero field write (`s.b = 0` -> ERASED),
+  //     and reads (`s.b` -> FORWARDED 0, while dirty `s.a` -> KEPT!).
+  // CHECK-LABEL: cir.func dso_local @wave41_memset_store_elim_and_load_fwd
+  // CHECK: cir.libc.memset
+  // CHECK: cir.store{{.*}}%{{.*}}
+  // CHECK-NOT: cir.store
+  // CHECK: %[[LA:.*]] = cir.load
+  // CHECK-NOT: cir.load
+  // CHECK: cir.binop(add, %[[LA]],
+  cir.func dso_local @wave41_memset_store_elim_and_load_fwd() -> !s32i {
+    %s = cir.alloca !rec_pair, !cir.ptr<!rec_pair>, ["s"] {alignment = 4 : i64}
+    %sp = cir.cast bitcast %s : !cir.ptr<!rec_pair> -> !cir.ptr<!void>
+    %z8 = cir.const #cir.int<0> : !s32i
+    %len = cir.const #cir.int<8> : !u64i
+    cir.libc.memset %len bytes from %sp set to %z8 : !cir.ptr<!void>, !s32i, !u64i
+    %c42 = cir.const #cir.int<42> : !s32i
+    %c0 = cir.const #cir.int<0> : !s32i
+    %fa = cir.get_member %s[0] {name = "a"} : !cir.ptr<!rec_pair> -> !cir.ptr<!s32i>
+    %fb = cir.get_member %s[1] {name = "b"} : !cir.ptr<!rec_pair> -> !cir.ptr<!s32i>
+    cir.store %c42, %fa : !s32i, !cir.ptr<!s32i>
+    cir.store %c0, %fb : !s32i, !cir.ptr<!s32i>
+    %va = cir.load %fa : !cir.ptr<!s32i>, !s32i
+    %vb = cir.load %fb : !cir.ptr<!s32i>, !s32i
+    %sum = cir.binop(add, %va, %vb) : !s32i
+    cir.return %sum : !s32i
+  }
+
+  // 17. Wave 41 negative: `-0.0` store after `memset(0)` (sign bit 1!),
+  //     out-of-bounds offset, and volatile store MUST NOT be erased!
+  // CHECK-LABEL: cir.func dso_local @wave41_neg_zero_and_oob_kept
+  // CHECK: cir.libc.memset
+  // CHECK: cir.store
+  // CHECK: cir.store
+  // CHECK: cir.store volatile
+  cir.func dso_local @wave41_neg_zero_and_oob_kept(%fp: !cir.ptr<!cir.double>, %s: !cir.ptr<!rec_pair>) {
+    %p = cir.cast bitcast %fp : !cir.ptr<!cir.double> -> !cir.ptr<!void>
+    %z8 = cir.const #cir.int<0> : !s32i
+    %len8 = cir.const #cir.int<8> : !u64i
+    cir.libc.memset %len8 bytes from %p set to %z8 : !cir.ptr<!void>, !s32i, !u64i
+    %negz = cir.const #cir.fp<-0.000000e+00> : !cir.double
+    cir.store %negz, %fp : !cir.double, !cir.ptr<!cir.double>
+
+    %sp = cir.cast bitcast %s : !cir.ptr<!rec_pair> -> !cir.ptr<!void>
+    %len4 = cir.const #cir.int<4> : !u64i
+    cir.libc.memset %len4 bytes from %sp set to %z8 : !cir.ptr<!void>, !s32i, !u64i
+    %c0 = cir.const #cir.int<0> : !s32i
+    %fb = cir.get_member %s[1] {name = "b"} : !cir.ptr<!rec_pair> -> !cir.ptr<!s32i>
+    cir.store %c0, %fb : !s32i, !cir.ptr<!s32i>
+    %fa = cir.get_member %s[0] {name = "a"} : !cir.ptr<!rec_pair> -> !cir.ptr<!s32i>
+    cir.store volatile %c0, %fa : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+}

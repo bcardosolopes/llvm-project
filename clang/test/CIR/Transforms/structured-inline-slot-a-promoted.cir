@@ -1,0 +1,35 @@
+// RUN: cir-opt %s -cir-structured-inline='policy=slot-a' -o - | FileCheck %s
+//
+// After mem2reg has promoted a callee's return slot, the callee returns its
+// value itself. To rewrite nested returns, the inlined body stores the value
+// in a slot of its own, `__inline_retval`, and reads it after the body.
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func always_inline linkonce_odr @pick(%arg0: !s32i) -> !s32i {
+    %0 = cir.const #cir.int<0> : !s32i
+    %1 = cir.cmp(gt, %arg0, %0) : !s32i, !cir.bool
+    cir.if %1 {
+      %3 = cir.const #cir.int<1> : !s32i
+      cir.return %3 : !s32i
+    }
+    %2 = cir.const #cir.int<2> : !s32i
+    cir.return %2 : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @caller(
+  // CHECK-NOT: cir.call @pick
+  // CHECK: %[[DONE:.*]] = cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["__inline_done"]
+  // CHECK: %[[RET:.*]] = cir.alloca !s32i, !cir.ptr<!s32i>, ["__inline_retval"]
+  // CHECK: cir.if
+  // CHECK: %[[ONE:.*]] = cir.const #cir.int<1> : !s32i
+  // CHECK-NEXT: cir.store %[[ONE]], %[[RET]]
+  // CHECK: %[[TWO:.*]] = cir.const #cir.int<2> : !s32i
+  // CHECK-NEXT: cir.store %[[TWO]], %[[RET]]
+  // CHECK: %[[V:.*]] = cir.load %[[RET]] : !cir.ptr<!s32i>, !s32i
+  // CHECK-NEXT: cir.yield %[[V]] : !s32i
+  cir.func @caller(%arg0: !s32i) -> !s32i {
+    %0 = cir.call @pick(%arg0) : (!s32i) -> !s32i
+    cir.return %0 : !s32i
+  }
+}

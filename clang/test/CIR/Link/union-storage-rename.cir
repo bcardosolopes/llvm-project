@@ -1,0 +1,17 @@
+// RUN: cir-link %s %S/Inputs/union-storage-rename-b.cir -o %t.cir
+// RUN: cir-opt %t.cir | FileCheck %s
+
+// Two inputs define union "U" differently, so the second one is renamed. Its
+// storage index must survive the rename: without it, the renamed union's
+// storage member would be guessed from the member sizes, and here the guess
+// picks the 16-byte member instead of the 24-byte one.
+
+!s32i = !cir.int<s, 32>
+!rec_U = !cir.record<union "U" {!s32i}>
+
+module {
+  cir.global external @a = #cir.zero : !rec_U
+}
+
+// CHECK-DAG: !cir.record<union "U" {!s32i}>
+// CHECK-DAG: !cir.record<union "U.m1" padded storage 1 {!rec_V3, !rec_Str, !s8i, !cir.array<!u8i x 8>}>

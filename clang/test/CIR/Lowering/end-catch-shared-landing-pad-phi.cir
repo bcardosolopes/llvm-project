@@ -1,0 +1,58 @@
+// RUN: cir-translate %s -cir-to-llvmir --target x86_64-unknown-linux-gnu --disable-cc-lowering | FileCheck %s
+
+// A `__cxa_end_catch` call on the normal exit of a catch handler becomes an
+// invoke after translation. When the handler's normal path leads to another
+// invoke, the new invoke shares that invoke's landing pad. If the pad has a
+// phi, the new edge must give it a value: the one the shared edge carries.
+// When that value is defined after the handler, it is not available on the
+// new edge, so the pad is not shared and the call stays a call.
+
+module {
+  llvm.func @__gxx_personality_v0(...) -> i32
+  llvm.func @__cxa_end_catch()
+  llvm.func @may()
+  llvm.func @use(i8)
+  llvm.func @get() -> i8
+
+  llvm.func @f(%flag: i8) attributes {personality = @__gxx_personality_v0, cir.func_has_end_catch_normal_cleanup} {
+    llvm.call @__cxa_end_catch() : () -> ()
+    llvm.br ^next
+  ^next:
+    llvm.invoke @may() to ^done unwind ^pad(%flag : i8) : () -> ()
+  ^done:
+    llvm.return
+  ^pad(%v: i8):
+    %lp = llvm.landingpad cleanup : !llvm.struct<(ptr, i32)>
+    llvm.call @use(%v) : (i8) -> ()
+    llvm.resume %lp : !llvm.struct<(ptr, i32)>
+  }
+
+  llvm.func @g() attributes {personality = @__gxx_personality_v0, cir.func_has_end_catch_normal_cleanup} {
+    llvm.call @__cxa_end_catch() : () -> ()
+    llvm.br ^next
+  ^next:
+    %v0 = llvm.call @get() : () -> i8
+    llvm.invoke @may() to ^done unwind ^pad(%v0 : i8) : () -> ()
+  ^done:
+    llvm.return
+  ^pad(%v: i8):
+    %lp = llvm.landingpad cleanup : !llvm.struct<(ptr, i32)>
+    llvm.call @use(%v) : (i8) -> ()
+    llvm.resume %lp : !llvm.struct<(ptr, i32)>
+  }
+}
+
+// CHECK-LABEL: define void @f(i8 %0)
+// CHECK:         invoke void @__cxa_end_catch()
+// CHECK-NEXT:      to label %[[NEXT:[0-9]+]] unwind label %[[PAD:[0-9]+]]
+// CHECK:       [[NEXT]]:
+// CHECK:         invoke void @may()
+// CHECK-NEXT:      to label %{{.*}} unwind label %[[PAD]]
+// CHECK:       [[PAD]]:
+// CHECK-NEXT:    phi i8 [ %0, %[[NEXT]] ], [ %0, %{{[0-9]+}} ]
+// CHECK-NEXT:    landingpad
+
+// CHECK-LABEL: define void @g()
+// CHECK:         call void @__cxa_end_catch()
+// CHECK-NOT:     invoke void @__cxa_end_catch()
+// CHECK:         invoke void @may()

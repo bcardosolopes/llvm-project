@@ -1,0 +1,210 @@
+// RUN: cir-opt --cir-flatten-cfg %s -split-input-file -verify-diagnostics -o /dev/null
+// RUN: not cir-opt --cir-flatten-cfg %s -split-input-file -o /dev/null 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=FAIL
+
+// cir-flatten-cfg begins each catch at the first `cir.catch_param` of its
+// handler, which must yield the exception; a raw handler has only that one.
+// CIRGen always emits them so. In a catch-all handler, in a dead ObjC catch
+// handler, and for a raw handler with more than one, hand-written CIR that
+// breaks this failed an assertion before. A build without assertions used a
+// null value, or, for a raw handler, rewrote only the first param and left
+// output that the verifier rejects. cir-flatten-cfg now reports each as an
+// error and fails. A catch-all without any `cir.catch_param` that
+// forwards an outer try's exception needs a yield and the selector.
+
+// The pass fails (not a crash) and reports each handler.
+// FAIL-COUNT-7: error: 'cir.try' op has a {{(raw )?}}catch handler
+
+// A catch-all whose `cir.catch_param` yields nothing.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+module {
+  cir.global "private" constant external @_ZTIi : !cir.ptr<!u8i>
+  cir.func private @use(!s32i)
+  cir.func private @usep(!cir.ptr<!void>)
+  cir.func @all_noresult(%x: !s32i) {
+    cir.scope {
+      // expected-error @+1 {{'cir.try' op has a catch handler without the 'cir.catch_param' that begins the catch}}
+      cir.try {
+        cir.call exception @use(%x) : (!s32i) -> ()
+        cir.yield
+      } catch all {
+        cir.catch_param
+        cir.call @use(%x) : (!s32i) -> ()
+        cir.yield
+      }
+    }
+    cir.return
+  }
+}
+
+// -----
+
+// A catch-all without a `cir.catch_param` that does not end in a yield.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+module {
+  cir.global "private" constant external @_ZTIi : !cir.ptr<!u8i>
+  cir.func private @use(!s32i)
+  cir.func private @usep(!cir.ptr<!void>)
+  cir.func @all_none_unreachable(%x: !s32i) {
+    cir.scope {
+      // expected-error @+1 {{'cir.try' op has a catch handler without the 'cir.catch_param' that begins the catch}}
+      cir.try {
+        cir.call exception @use(%x) : (!s32i) -> ()
+        cir.yield
+      } catch all {
+        cir.call @use(%x) : (!s32i) -> ()
+        cir.unreachable
+      }
+    }
+    cir.return
+  }
+}
+
+// -----
+
+// A catch-all without a `cir.catch_param` in a try that has no selector.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+module {
+  cir.global "private" constant external @_ZTIi : !cir.ptr<!u8i>
+  cir.func private @use(!s32i)
+  cir.func private @usep(!cir.ptr<!void>)
+  cir.func @all_none_yield(%x: !s32i) {
+    cir.scope {
+      // expected-error @+1 {{'cir.try' op has a catch handler without the 'cir.catch_param' that begins the catch}}
+      cir.try {
+        cir.call exception @use(%x) : (!s32i) -> ()
+        cir.yield
+      } catch all {
+        cir.call @use(%x) : (!s32i) -> ()
+        cir.yield
+      }
+    }
+    cir.return
+  }
+}
+
+// -----
+
+// A raw typed handler with two `cir.catch_param`s.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+module {
+  cir.global "private" constant external @_ZTIi : !cir.ptr<!u8i>
+  cir.func private @use(!s32i)
+  cir.func private @usep(!cir.ptr<!void>)
+  cir.func @type_raw_two(%x: !s32i) {
+    cir.scope {
+      // expected-error @+1 {{'cir.try' op has a raw catch handler with more than one 'cir.catch_param'}}
+      cir.try {
+        cir.call exception @use(%x) : (!s32i) -> ()
+        cir.yield
+      } catch [type #cir.global_view<@_ZTIi> : !cir.ptr<!u8i>] {
+        %0 = cir.catch_param : !cir.ptr<!void> {cir.raw_handler}
+        %1 = cir.catch_param : !cir.ptr<!void>
+        cir.call @usep(%0) : (!cir.ptr<!void>) -> ()
+        cir.yield
+      } unwind {
+        cir.resume
+      }
+    }
+    cir.return
+  }
+}
+
+// -----
+
+// A raw catch-all with two `cir.catch_param`s.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+module {
+  cir.global "private" constant external @_ZTIi : !cir.ptr<!u8i>
+  cir.func private @use(!s32i)
+  cir.func private @usep(!cir.ptr<!void>)
+  cir.func @all_raw_two(%x: !s32i) {
+    cir.scope {
+      // expected-error @+1 {{'cir.try' op has a raw catch handler with more than one 'cir.catch_param'}}
+      cir.try {
+        cir.call exception @use(%x) : (!s32i) -> ()
+        cir.yield
+      } catch all {
+        %0 = cir.catch_param : !cir.ptr<!void> {cir.raw_handler}
+        %1 = cir.catch_param : !cir.ptr<!void>
+        cir.call @usep(%0) : (!cir.ptr<!void>) -> ()
+        cir.yield
+      }
+    }
+    cir.return
+  }
+}
+
+// -----
+
+// A dead ObjC catch whose `cir.catch_param` yields nothing.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+module {
+  cir.global "private" constant external @_ZTIi : !cir.ptr<!u8i>
+  cir.func private @use(!s32i)
+  cir.func private @usep(!cir.ptr<!void>)
+  cir.func @dead_noresult(%x: !s32i) {
+    cir.scope {
+      // expected-error @+1 {{'cir.try' op has a catch handler without the 'cir.catch_param' that begins the catch}}
+      cir.try {
+        cir.call @use(%x) nothrow : (!s32i) -> ()
+        cir.yield
+      } catch [type #cir.global_view<@_ZTIi> : !cir.ptr<!u8i>] {
+        cir.catch_param
+        cir.call @use(%x) : (!s32i) -> ()
+        cir.yield
+      } unwind {
+        cir.resume
+      } {cir.objc_dead_catches}
+    }
+    cir.return
+  }
+}
+
+// -----
+
+// A raw dead ObjC catch with two `cir.catch_param`s.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+module {
+  cir.global "private" constant external @_ZTIi : !cir.ptr<!u8i>
+  cir.func private @use(!s32i)
+  cir.func private @usep(!cir.ptr<!void>)
+  cir.func @dead_raw_two(%x: !s32i) {
+    cir.scope {
+      // expected-error @+1 {{'cir.try' op has a raw catch handler with more than one 'cir.catch_param'}}
+      cir.try {
+        cir.call @use(%x) nothrow : (!s32i) -> ()
+        cir.yield
+      } catch [type #cir.global_view<@_ZTIi> : !cir.ptr<!u8i>] {
+        %0 = cir.catch_param : !cir.ptr<!void> {cir.raw_handler}
+        %1 = cir.catch_param : !cir.ptr<!void>
+        cir.call @usep(%0) : (!cir.ptr<!void>) -> ()
+        cir.yield
+      } unwind {
+        cir.resume
+      } {cir.objc_dead_catches}
+    }
+    cir.return
+  }
+}

@@ -41,6 +41,12 @@ public:
 
   virtual ~PassInstrumentation() = 0;
 
+  /// Whether this instrumentation's callbacks may run on several threads at
+  /// once (it keeps its state per thread or synchronizes it itself). The
+  /// PassInstrumentor runs the callbacks of an instrumentation that is not
+  /// under one lock, one at a time.
+  virtual bool isThreadSafe() const { return false; }
+
   /// A callback to run before a pass pipeline is executed. This function takes
   /// the name of the operation type being operated on, or std::nullopt if the
   /// pipeline is op-agnostic, and information related to the parent that

@@ -1,0 +1,19 @@
+// RUN: cir-opt %s | FileCheck %s
+// RUN: cir-opt %s | cir-opt | FileCheck %s
+
+// A record referred to by name before its alias is read takes the definition
+// from the alias. One that is never defined stays incomplete.
+
+!s32i = !cir.int<s, 32>
+!rec_Holder = !cir.record<struct "Holder" {!cir.ptr<!cir.record<struct "Later">>, !cir.ptr<!cir.record<struct "Never">>, !cir.record<struct "ByValue">}>
+!rec_Later = !cir.record<struct "Later" {!s32i}>
+!rec_ByValue = !cir.record<struct "ByValue" {!s32i, !s32i}>
+
+// CHECK-DAG: !rec_Later = !cir.record<struct "Later" {!s32i}>
+// CHECK-DAG: !rec_Never = !cir.record<struct "Never" incomplete>
+// CHECK-DAG: !rec_ByValue = !cir.record<struct "ByValue" {!s32i, !s32i}>
+// CHECK-DAG: !rec_Holder = !cir.record<struct "Holder" {!cir.ptr<!rec_Later>, !cir.ptr<!rec_Never>, !rec_ByValue}>
+
+module {
+  cir.func private @f(!rec_Holder)
+}

@@ -1,14 +1,93 @@
 add_subdirectory(TargetLowering)
 
 add_clang_library(MLIRCIRTransforms
+  AddressCSE.cpp
+  AutoVarInit.cpp
+  ABILowering.cpp
+  CallConvLowering.cpp
   CIRCanonicalize.cpp
   CIRSimplify.cpp
   CXXABILowering.cpp
+  ContainerStateAnalysis.cpp
+  ContainerDataFlow.cpp
+  ContainerFacts.cpp
+  DeadSlots.cpp
+  DeadArgElim.cpp
+  DeleteDeadLoops.cpp
+  ObjectLifetimes.cpp
+  OverwrittenVPtrStores.cpp
+  FlatCFGCleanup.cpp
   FlattenCFG.cpp
+  FunctionDevirt.cpp
+  GVN.cpp
+  HierarchyDevirt.cpp
   HoistAllocas.cpp
+  IdiomRecognizer.cpp
+  JumpTableToSwitch.cpp
+  KnownBitsSimplify.cpp
+  LibOpt.cpp
+  LibcxxRedundantChecks.cpp
+  BisectOpt.cpp
+  MapLookupOpt.cpp
+  RangePrefetch.cpp
+  LifetimeCheck.cpp
+  LowerObjSize.cpp
   LoweringPrepare.cpp
+  LoweringPrepareAArch64CXXABI.cpp
+  LoweringPrepareARMCXXABI.cpp
   LoweringPrepareItaniumCXXABI.cpp
+  MemOpSimplify.cpp
   GotoSolver.cpp
+  GlobalOpt.cpp
+  GlobalOptAliases.cpp
+  FunctionAttrs.cpp
+  SregRangeSimplify.cpp
+  InferAddressSpaces.cpp
+  OptKnobs.cpp
+  Peephole.cpp
+  PointsToAnalysis.cpp
+  LiveObjectAnalysis.cpp
+  LoopAnalysis.cpp
+  LoopContainerAdapter.cpp
+  GlibcxxModel.cpp
+  FollyModel.cpp
+  LibcxxModel.cpp
+  LoopOpt.cpp
+  MakeSharedStackPromo.cpp
+  DeadMovedFromDtor.cpp
+  MoveOpt.cpp
+  NvvmLibdeviceSimplify.cpp
+  NvvmSyncSimplify.cpp
+  MoveSemanticsUtils.cpp
+  RecordCopies.cpp
+  RefcountOptAggregates.cpp
+  RefcountOpt.cpp
+  VectorReserveOpt.cpp
+  SCFPrepare.cpp
+  StructuredInliner.cpp
+  GenericCanonicalize.cpp
+  StructuredMem2Reg.cpp
+  StructuredSCCP.cpp
+  CIRSROA.cpp
+  StdContainerOpt.cpp
+  StdHelpers.cpp
+  StdLibStatistics.cpp
+  StdLibrary.cpp
+  StdLibraryModel.cpp
+  StdQueries.cpp
+  StdRaise.cpp
+  StdSpecialize.cpp
+  SpecializeContext.cpp
+  StaticCtors.cpp
+  OptAggregateReport.cpp
+  SCCP.cpp
+  SymbolDCE.cpp
+  TailMerge.cpp
+  TestContainerState.cpp
+  TestRegionSuccessors.cpp
+  TestSpecialize.cpp
+  TestSpecializeContext.cpp
+  CIRInliner.cpp
 
   DEPENDS
   MLIRCIRPassIncGen
@@ -16,11 +95,18 @@ add_clang_library(MLIRCIRTransforms
   LINK_LIBS PUBLIC
   clangAST
   clangBasic
+  clangFrontend
 
   MLIRAnalysis
+  MLIRArithDialect
   MLIRIR
   MLIRPass
+  MLIRSCFDialect
+  MLIRSCFUtils
   MLIRTransformUtils
+  MLIRLLVMIRTransforms
+  MLIRFuncInlinerExtension
+  MLIRSideEffectInterfaces
 
   MLIRCIR
   MLIRCIRInterfaces

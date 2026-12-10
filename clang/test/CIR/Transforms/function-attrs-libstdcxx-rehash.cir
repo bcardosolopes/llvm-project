@@ -1,0 +1,112 @@
+// RUN: split-file %s %t
+// RUN: cir-opt %t/pos.cir --cir-function-attrs -o %t/pos.out.cir
+// RUN: FileCheck %s --input-file=%t/pos.out.cir --check-prefix=CIR
+// RUN: cir-translate --cir-to-llvmir %t/pos.out.cir -o %t/pos.out.ll
+// RUN: FileCheck %s --input-file=%t/pos.out.ll --check-prefix=LLVM
+// RUN: cir-opt %t/neg.cir --cir-function-attrs -o %t/neg.out.cir
+// RUN: FileCheck %s --input-file=%t/neg.out.cir --check-prefix=NEG
+// RUN: cir-opt %t/strictfp.cir --cir-function-attrs -o %t/strictfp.out.cir
+// RUN: FileCheck %s --input-file=%t/strictfp.out.cir --check-prefix=SFP
+// RUN: cir-translate --cir-to-llvmir %t/strictfp.out.cir -o %t/strictfp.out.ll
+// RUN: FileCheck %s --input-file=%t/strictfp.out.ll --check-prefix=SFP_LLVM
+// RUN: cir-opt %t/strictfp_indirect.cir --cir-function-attrs -o %t/strictfp_ind.out.cir
+// RUN: FileCheck %s --input-file=%t/strictfp_ind.out.cir --check-prefix=SFP_IND
+//
+// Verifies `FunctionAttrsPass` stamps `memory(argmem: readwrite)`,
+// `cir.noescape`, `nothrow`, `willreturn`, `nofree`, `nosync`, `norecurse`,
+// and `nocallback` on all four GNU libstdc++
+// `std::__detail::_Prime_rehash_policy` helpers (`_M_next_bkt` and
+// `_M_need_rehash` for LP64 and ILP32, including 5-arg `sret`), while
+// rejecting mismatched signatures on the exact same mangled names.
+
+//--- pos.cir
+!u32i = !cir.int<u, 32>
+!u64i = !cir.int<u, 64>
+!rec_policy = !cir.record<struct "policy" {!cir.float, !u64i}>
+!rec_pair64 = !cir.record<struct "pair64" {!cir.bool, !u64i}>
+!rec_pair32 = !cir.record<struct "pair32" {!cir.bool, !u32i}>
+
+// CIR: #[[ARGMEM_RW:.*]] = #cir<extra({memory = array<i32: 0, 3, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+
+module {
+  // CIR: cir.func private @_ZNKSt8__detail20_Prime_rehash_policy11_M_next_bktEm(!cir.ptr<!rec_policy> {cir.noescape}, !u64i) -> !u64i extra(#[[ARGMEM_RW]])
+  cir.func private @_ZNKSt8__detail20_Prime_rehash_policy11_M_next_bktEm(!cir.ptr<!rec_policy>, !u64i) -> !u64i
+
+  // CIR: cir.func private @_ZNKSt8__detail20_Prime_rehash_policy11_M_next_bktEj(!cir.ptr<!rec_policy> {cir.noescape}, !u32i) -> !u32i extra(#[[ARGMEM_RW]])
+  cir.func private @_ZNKSt8__detail20_Prime_rehash_policy11_M_next_bktEj(!cir.ptr<!rec_policy>, !u32i) -> !u32i
+
+  // CIR: cir.func private @_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm(!cir.ptr<!rec_policy> {cir.noescape}, !u64i, !u64i, !u64i) -> !rec_pair64 extra(#[[ARGMEM_RW]])
+  cir.func private @_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm(!cir.ptr<!rec_policy>, !u64i, !u64i, !u64i) -> !rec_pair64
+
+  // 5-arg sret variant for ILP32.
+  // CIR: cir.func private @_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEjjj(!cir.ptr<!rec_pair32> {cir.noescape, cir.writeonly}, !cir.ptr<!rec_policy> {cir.noescape}, !u32i, !u32i, !u32i) extra(#[[ARGMEM_RW]])
+  cir.func private @_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEjjj(!cir.ptr<!rec_pair32>, !cir.ptr<!rec_policy>, !u32i, !u32i, !u32i)
+}
+
+// LLVM: declare {{.*}}i64 @_ZNKSt8__detail20_Prime_rehash_policy11_M_next_bktEm(ptr captures(none), i64) #[[ATTR:[0-9]+]]
+// LLVM: declare {{.*}}void @_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEjjj(ptr writeonly captures(none), ptr captures(none), i32, i32, i32) #[[ATTR]]
+// LLVM: attributes #[[ATTR]] = { {{.*}}nofree {{.*}}norecurse {{.*}}nosync {{.*}}nounwind {{.*}}willreturn memory(argmem: readwrite) }
+
+//--- neg.cir
+!u32i = !cir.int<u, 32>
+!u64i = !cir.int<u, 64>
+!s64i = !cir.int<s, 64>
+!rec_policy = !cir.record<struct "policy" {!cir.float, !u64i}>
+
+module {
+  // Wrong signedness on LP64 `_M_next_bktEm` -> untouched.
+  // NEG: cir.func private @_ZNKSt8__detail20_Prime_rehash_policy11_M_next_bktEm(!cir.ptr<!rec_policy>, !s64i) -> !u64i{{$}}
+  cir.func private @_ZNKSt8__detail20_Prime_rehash_policy11_M_next_bktEm(!cir.ptr<!rec_policy>, !s64i) -> !u64i
+
+  // Pointer return on `_M_need_rehashEmmm` -> untouched.
+  // NEG: cir.func private @_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm(!cir.ptr<!rec_policy>, !u64i, !u64i, !u64i) -> !cir.ptr<!u64i>{{$}}
+  cir.func private @_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm(!cir.ptr<!rec_policy>, !u64i, !u64i, !u64i) -> !cir.ptr<!u64i>
+
+  // Wrong integer width (64-bit on ILP32 `Ejjj`) -> untouched.
+  // NEG: cir.func private @_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEjjj(!cir.ptr<!rec_policy>, !u64i, !u64i, !u64i) -> !u32i{{$}}
+  cir.func private @_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEjjj(!cir.ptr<!rec_policy>, !u64i, !u64i, !u64i) -> !u32i
+}
+
+//--- strictfp.cir
+!u64i = !cir.int<u, 64>
+!rec_policy = !cir.record<struct "policy" {!cir.float, !u64i}>
+!rec_pair64 = !cir.record<struct "pair64" {!cir.bool, !u64i}>
+#fn_strict = #cir<extra({strictfp})>
+
+// SFP: #[[SFP_ARGMEM:.*]] = #cir<extra({memory = array<i32: 0, 3, 3, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+
+module {
+  // Called from a `strictfp` caller -> preserves `inaccessiblemem: readwrite`
+  // (`[0, 3, 3, 0]`) so `FE_INEXACT` / rounding-mode effects are not dropped.
+  // SFP: cir.func private @_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm(!cir.ptr<!rec_policy> {cir.noescape}, !u64i, !u64i, !u64i) -> !rec_pair64 extra(#[[SFP_ARGMEM]])
+  cir.func private @_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm(!cir.ptr<!rec_policy>, !u64i, !u64i, !u64i) -> !rec_pair64
+
+  cir.func dso_local @strict_caller(%p: !cir.ptr<!rec_policy>, %a: !u64i) -> !rec_pair64 extra(#fn_strict) {
+    %r = cir.call @_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm(%p, %a, %a, %a) : (!cir.ptr<!rec_policy>, !u64i, !u64i, !u64i) -> !rec_pair64 extra(#fn_strict)
+    cir.return %r : !rec_pair64
+  }
+}
+
+// SFP_LLVM: declare {{.*}}@_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm(ptr captures(none), i64, i64, i64) #[[SATTR:[0-9]+]]
+// SFP_LLVM: attributes #[[SATTR]] = { {{.*}}memory(argmem: readwrite, inaccessiblemem: readwrite) }
+
+//--- strictfp_indirect.cir
+!u64i = !cir.int<u, 64>
+!rec_policy = !cir.record<struct "policy" {!cir.float, !u64i}>
+!rec_pair64 = !cir.record<struct "pair64" {!cir.bool, !u64i}>
+#fn_strict = #cir<extra({strictfp})>
+
+// SFP_IND: #[[SFP_IND_ARGMEM:.*]] = #cir<extra({memory = array<i32: 0, 3, 3, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+
+module {
+  // Indirect / address-taken call inside a `strictfp` TU still preserves
+  // `inaccessiblemem: readwrite` (`[0, 3, 3, 0]`).
+  // SFP_IND: cir.func private @_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm(!cir.ptr<!rec_policy> {cir.noescape}, !u64i, !u64i, !u64i) -> !rec_pair64 extra(#[[SFP_IND_ARGMEM]])
+  cir.func private @_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm(!cir.ptr<!rec_policy>, !u64i, !u64i, !u64i) -> !rec_pair64
+
+  cir.func dso_local @strict_indirect(%p: !cir.ptr<!rec_policy>, %a: !u64i) -> !rec_pair64 extra(#fn_strict) {
+    %fn = cir.get_global @_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm : !cir.ptr<!cir.func<(!cir.ptr<!rec_policy>, !u64i, !u64i, !u64i) -> !rec_pair64>>
+    %r = cir.call %fn(%p, %a, %a, %a) : (!cir.ptr<!cir.func<(!cir.ptr<!rec_policy>, !u64i, !u64i, !u64i) -> !rec_pair64>>, !cir.ptr<!rec_policy>, !u64i, !u64i, !u64i) -> !rec_pair64 extra(#fn_strict)
+    cir.return %r : !rec_pair64
+  }
+}

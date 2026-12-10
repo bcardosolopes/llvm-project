@@ -582,6 +582,7 @@ static bool FixupInvocation(CompilerInvocation &Invocation,
   if (FrontendOpts.ShowStats)
     CodeGenOpts.ClearASTBeforeBackend = false;
   LangOpts.SanitizeCoverage = CodeGenOpts.hasSanitizeCoverage();
+  LangOpts.MemoryProfiler = !CodeGenOpts.MemoryProfileOutput.empty();
   LangOpts.ForceEmitVTables = CodeGenOpts.ForceEmitVTables;
   LangOpts.SpeculativeLoadHardening = CodeGenOpts.SpeculativeLoadHardening;
   LangOpts.CurrentModule = LangOpts.ModuleName;
@@ -693,6 +694,17 @@ static bool FixupInvocation(CompilerInvocation &Invocation,
       Diags.Report(diag::err_drv_argument_not_allowed_with)
           << A->getSpelling() << T.getTriple();
   }
+
+  // -fclangir-only-objects writes an LTO compile's bitcode without clang's
+  // pipeline, which is what inserts profile instrumentation: the link would
+  // get no counters from it. Refused until the link instruments.
+  if (FrontendOpts.ClangIROnlyObjects &&
+      (CodeGenOpts.PrepareForLTO || CodeGenOpts.PrepareForThinLTO) &&
+      CodeGenOpts.getProfileInstr() !=
+          llvm::driver::ProfileInstrKind::ProfileNone)
+    if (const Arg *A = Args.getLastArg(OPT_fprofile_instrument_EQ))
+      Diags.Report(diag::err_drv_argument_not_allowed_with)
+          << "-fclangir-only-objects" << A->getAsString(Args);
 
   return Diags.getNumErrors() == NumErrorsBefore;
 }
@@ -2771,6 +2783,7 @@ static const auto &getFrontendActionTable() {
       {frontend::EmitAssembly, OPT_S},
       {frontend::EmitBC, OPT_emit_llvm_bc},
       {frontend::EmitCIR, OPT_emit_cir},
+      {frontend::EmitMLIR, OPT_emit_mlir_EQ},
       {frontend::EmitHTML, OPT_emit_html},
       {frontend::EmitLLVM, OPT_emit_llvm},
       {frontend::EmitLLVMOnly, OPT_emit_llvm_only},
@@ -2835,6 +2848,20 @@ static void GenerateFrontendArgs(const FrontendOptions &Opts,
 #include "clang/Options/Options.inc"
 #undef FRONTEND_OPTION_WITH_MARSHALLING
 
+  // -fclangir-emit-pass-remarks[=<mode>] is parsed manually (not via
+  // marshalling); regenerate the canonical form. The bare flag stands in for
+  // the default "stream" mode (back-compat).
+  switch (Opts.ClangIREmitPassRemarks) {
+  case CIR_EmitPassRemarks_Off:
+    break;
+  case CIR_EmitPassRemarks_Stream:
+    GenerateArg(Consumer, OPT_fclangir_emit_pass_remarks);
+    break;
+  case CIR_EmitPassRemarks_Embed:
+    GenerateArg(Consumer, OPT_fclangir_emit_pass_remarks_EQ, "embed");
+    break;
+  }
+
   std::optional<OptSpecifier> ProgramActionOpt =
       getProgramActionOpt(Opts.ProgramAction);
 
@@ -2884,6 +2911,15 @@ static void GenerateFrontendArgs(const FrontendOptions &Opts,
   if (Opts.ProgramAction == frontend::FixIt && !Opts.FixItSuffix.empty()) {
     GenerateProgramAction = [&]() {
       GenerateArg(Consumer, OPT_fixit_EQ, Opts.FixItSuffix);
+    };
+  }
+
+  if (Opts.ProgramAction == frontend::EmitMLIR) {
+    GenerateProgramAction = [&]() {
+      if (!Opts.ClangIREmitMLIR.empty())
+        GenerateArg(Consumer, OPT_emit_mlir_EQ, Opts.ClangIREmitMLIR);
+      else
+        GenerateArg(Consumer, OPT_emit_mlir_EQ, "llvm");
     };
   }
 
@@ -3135,8 +3171,31 @@ static bool ParseFrontendArgs(FrontendOptions &Opts, ArgList &Args,
   if (Opts.ProgramAction != frontend::GenerateModule && Opts.IsSystemModule)
     Diags.Report(diag::err_drv_argument_only_allowed_with) << "-fsystem-module"
                                                            << "-emit-module";
-  if (Args.hasArg(OPT_fclangir) || Args.hasArg(OPT_emit_cir))
+  if (Args.hasArg(OPT_emit_cir) || Args.hasArg(OPT_emit_mlir_EQ))
     Opts.UseClangIRPipeline = true;
+
+  // A fat object's CIR is captured before CallConvLowering, and whoever lowers
+  // it runs the pass; built with the pass off, the native code and the CIR
+  // would disagree about the calling convention.
+  if (Opts.ClangIRFatObjects && !Opts.ClangIRCallConvLowering)
+    Diags.Report(diag::err_drv_argument_not_allowed_with)
+        << "-fno-clangir-call-conv-lowering" << "-fclangir-fat-objects";
+  if (Opts.ClangIROnlyObjects && !Opts.ClangIRFatObjects)
+    Diags.Report(diag::err_drv_argument_only_allowed_with)
+        << "-fclangir-only-objects" << "-fclangir-fat-objects";
+  if (Opts.ClangIRSymtabObjects && !Opts.ClangIROnlyObjects)
+    Diags.Report(diag::err_drv_argument_only_allowed_with)
+        << "-fclangir-symtab-objects" << "-fclangir-only-objects";
+  if (Opts.ClangIRFatObjectsDebugInfo && !Opts.ClangIRFatObjects)
+    Diags.Report(diag::err_drv_argument_only_allowed_with)
+        << "-fclangir-fat-objects-debug-info" << "-fclangir-fat-objects";
+  if (Opts.ClangIRDebugInfoAtCIRGen && !Opts.UseClangIRPipeline)
+    Diags.Report(diag::err_drv_argument_only_allowed_with)
+        << "-fclangir-debug-info-at-cirgen" << "-fclangir";
+  if (Opts.ClangIRDebugInfoAtCIRGen && Opts.ClangIRFatObjectsDebugInfo)
+    Diags.Report(diag::err_drv_argument_not_allowed_with)
+        << "-fclangir-debug-info-at-cirgen"
+        << "-fclangir-fat-objects-debug-info";
 
 #if CLANG_ENABLE_CIR
   if (Args.hasArg(OPT_clangir_disable_passes))
@@ -3144,6 +3203,73 @@ static bool ParseFrontendArgs(FrontendOptions &Opts, ArgList &Args,
 
   if (Args.hasArg(OPT_clangir_disable_verifier))
     Opts.ClangIRDisableCIRVerifier = true;
+
+  if (Args.hasArg(OPT_clangir_verify_diagnostics))
+    Opts.ClangIRVerifyDiags = true;
+
+  if (const Arg *A = Args.getLastArg(OPT_fclangir_lifetime_check,
+                                     OPT_fclangir_lifetime_check_EQ)) {
+    Opts.ClangIRLifetimeCheck = true;
+    Opts.ClangIRLifetimeCheckOpts = A->getValue();
+  }
+
+  if (const Arg *A = Args.getLastArg(OPT_fclangir_idiom_recognizer,
+                                     OPT_fclangir_idiom_recognizer_EQ)) {
+    Opts.ClangIRIdiomRecognizer = true;
+    if (A->getOption().matches(OPT_fclangir_idiom_recognizer_EQ))
+      Opts.ClangIRIdiomRecognizerOpts = A->getValue();
+  }
+
+  if (const Arg *A =
+          Args.getLastArg(OPT_fclangir_lib_opt, OPT_fclangir_lib_opt_EQ)) {
+    Opts.ClangIRLibOpt = true;
+    if (A->getOption().matches(OPT_fclangir_lib_opt_EQ))
+      Opts.ClangIRLibOptOpts = A->getValue();
+  }
+
+  if (const Arg *A = Args.getLastArg(OPT_emit_mlir_EQ))
+    Opts.ClangIREmitMLIR = A->getValue();
+
+  // -fclangir-emit-pass-remarks[=<mode>]: the bare flag turns on remarks in the
+  // default "stream" transport (back-compat); the =<mode> form selects an
+  // explicit transport. -fno-clangir-emit-pass-remarks turns them off. All feed
+  // the single ClangIREmitPassRemarks enum (Off == disabled).
+  if (const Arg *A = Args.getLastArg(OPT_fclangir_emit_pass_remarks,
+                                     OPT_fclangir_emit_pass_remarks_EQ,
+                                     OPT_fno_clangir_emit_pass_remarks)) {
+    if (A->getOption().matches(OPT_fno_clangir_emit_pass_remarks)) {
+      Opts.ClangIREmitPassRemarks = CIR_EmitPassRemarks_Off;
+    } else if (A->getOption().matches(OPT_fclangir_emit_pass_remarks_EQ)) {
+      StringRef Mode = A->getValue();
+      if (Mode == "embed")
+        Opts.ClangIREmitPassRemarks = CIR_EmitPassRemarks_Embed;
+      else if (Mode == "stream")
+        Opts.ClangIREmitPassRemarks = CIR_EmitPassRemarks_Stream;
+      else {
+        Diags.Report(diag::err_drv_invalid_value)
+            << A->getAsString(Args) << Mode;
+        Opts.ClangIREmitPassRemarks = CIR_EmitPassRemarks_Stream;
+      }
+    } else {
+      // Bare -fclangir-emit-pass-remarks == =stream (back-compat).
+      Opts.ClangIREmitPassRemarks = CIR_EmitPassRemarks_Stream;
+    }
+  }
+
+  if (const Arg *A = Args.getLastArg(OPT_fstd_lib_stats_EQ)) {
+    Opts.StdLibStats = true;
+    Opts.StdLibStatsMode = A->getValue();
+    if (Opts.StdLibStatsMode != "json" && Opts.StdLibStatsMode != "embed")
+      Diags.Report(diag::err_drv_invalid_value)
+          << A->getAsString(Args) << A->getValue();
+  } else if (Args.hasArg(OPT_fstd_lib_stats)) {
+    Opts.StdLibStats = true;
+  }
+  if (Opts.StdLibStats && Opts.StdLibStatsMode.empty())
+    Opts.StdLibStatsMode = "json";
+
+  if (const Arg *A = Args.getLastArg(OPT_fstd_lib_stats_libs_EQ))
+    Opts.StdLibStatsLibs = A->getValue();
 #endif // CLANG_ENABLE_CIR
 
   if (Args.hasArg(OPT_aux_target_cpu))
@@ -3693,6 +3819,10 @@ void CompilerInvocationBase::GenerateLangArgs(const LangOptions &Opts,
       GenerateArg(Consumer, OPT_pic_is_pie);
     for (StringRef Sanitizer : serializeSanitizerKinds(Opts.Sanitize))
       GenerateArg(Consumer, OPT_fsanitize_EQ, Sanitizer);
+    for (StringRef Sanitizer :
+         serializeSanitizerKinds(Opts.UBSanFeatureIgnoredSanitize))
+      GenerateArg(Consumer, OPT_fsanitize_ignore_for_ubsan_feature_EQ,
+                  Sanitizer);
 
     return;
   }
@@ -3892,6 +4022,9 @@ void CompilerInvocationBase::GenerateLangArgs(const LangOptions &Opts,
 
   for (StringRef Sanitizer : serializeSanitizerKinds(Opts.Sanitize))
     GenerateArg(Consumer, OPT_fsanitize_EQ, Sanitizer);
+  for (StringRef Sanitizer :
+       serializeSanitizerKinds(Opts.UBSanFeatureIgnoredSanitize))
+    GenerateArg(Consumer, OPT_fsanitize_ignore_for_ubsan_feature_EQ, Sanitizer);
 
   // Conflating '-fsanitize-system-ignorelist' and '-fsanitize-ignorelist'.
   for (const std::string &F : Opts.NoSanitizeFiles)
@@ -3982,6 +4115,10 @@ bool CompilerInvocation::ParseLangArgs(LangOptions &Opts, ArgList &Args,
     Opts.PIE = Args.hasArg(OPT_pic_is_pie);
     parseSanitizerKinds("-fsanitize=", Args.getAllArgValues(OPT_fsanitize_EQ),
                         Diags, Opts.Sanitize);
+    parseSanitizerKinds(
+        "-fsanitize-ignore-for-ubsan-feature=",
+        Args.getAllArgValues(OPT_fsanitize_ignore_for_ubsan_feature_EQ), Diags,
+        Opts.UBSanFeatureIgnoredSanitize);
 
     return Diags.getNumErrors() == NumErrorsBefore;
   }
@@ -4399,6 +4536,10 @@ bool CompilerInvocation::ParseLangArgs(LangOptions &Opts, ArgList &Args,
   // Parse -fsanitize= arguments.
   parseSanitizerKinds("-fsanitize=", Args.getAllArgValues(OPT_fsanitize_EQ),
                       Diags, Opts.Sanitize);
+  parseSanitizerKinds(
+      "-fsanitize-ignore-for-ubsan-feature=",
+      Args.getAllArgValues(OPT_fsanitize_ignore_for_ubsan_feature_EQ), Diags,
+      Opts.UBSanFeatureIgnoredSanitize);
   Opts.NoSanitizeFiles = Args.getAllArgValues(OPT_fsanitize_ignorelist_EQ);
   std::vector<std::string> systemIgnorelists =
       Args.getAllArgValues(OPT_fsanitize_system_ignorelist_EQ);
@@ -4658,6 +4799,7 @@ static bool isStrictlyPreprocessorAction(frontend::ActionKind Action) {
   case frontend::EmitAssembly:
   case frontend::EmitBC:
   case frontend::EmitCIR:
+  case frontend::EmitMLIR:
   case frontend::EmitHTML:
   case frontend::EmitLLVM:
   case frontend::EmitLLVMOnly:
@@ -4700,6 +4842,7 @@ static bool isCodeGenAction(frontend::ActionKind Action) {
   case frontend::EmitAssembly:
   case frontend::EmitBC:
   case frontend::EmitCIR:
+  case frontend::EmitMLIR:
   case frontend::EmitHTML:
   case frontend::EmitLLVM:
   case frontend::EmitLLVMOnly:

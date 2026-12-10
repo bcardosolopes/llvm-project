@@ -1,0 +1,144 @@
+// RUN: split-file %s %t
+//
+// 1. Ordered deduplication of `cir.dependent_libraries` across two modules
+//    (both orders), plus present + absent for all 6 `Module::Override` unit
+//    flags and all 3 `Module::Override` integer flags.
+// RUN: cir-link %t/mod_a.cir %t/mod_b.cir -o %t/ab.cir
+// RUN: FileCheck %s --check-prefix=AB < %t/ab.cir
+// RUN: cir-link %t/mod_b.cir %t/mod_a.cir -o %t/ba.cir
+// RUN: FileCheck %s --check-prefix=BA < %t/ba.cir
+//
+// 2. Present + absent for `cir.dependent_libraries` and `Override` flags, plus
+//    lowered `!llvm.dependent-libraries` and `!llvm.module.flags` check.
+// RUN: cir-link %t/mod_a.cir %t/absent.cir -o %t/pa.cir
+// RUN: FileCheck %s --check-prefix=PA < %t/pa.cir
+// RUN: cir-link %t/absent.cir %t/mod_a.cir -o %t/ap.cir
+// RUN: FileCheck %s --check-prefix=PA < %t/ap.cir
+// RUN: cir-translate --cir-to-llvmir %t/ab.cir -o %t/ab.ll
+// RUN: FileCheck %s --check-prefix=LLVM < %t/ab.ll
+//
+// 3. Conflicting `Override` integer values (`nvvm_reflect_ftz` 0 vs 1) MUST
+//    still fail closed, and malformed attribute types MUST fail closed.
+// RUN: not cir-link %t/mod_a.cir %t/ftz_conflict.cir -o %t/bad1.cir 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=ERR-FTZ
+// RUN: not cir-link %t/mod_a.cir %t/bad_dep_type.cir -o %t/bad2.cir 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=ERR-DEP
+// RUN: not cir-link %t/absent.cir %t/bad_unit_type.cir -o %t/bad3.cir 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=ERR-UNIT
+
+// AB: module attributes {
+// AB-SAME: cir.cfi_canonical_jump_tables = 1 : i32
+// AB-SAME: cir.cfi_normalize_integers
+// AB-SAME: cir.cross_dso_cfi
+// AB-SAME: cir.dependent_libraries = ["foo", "bar", "baz"]
+// AB-SAME: cir.kcfi
+// AB-SAME: cir.nvvm_reflect_ftz = 0 : i32
+// AB-SAME: cir.regcallv4
+// AB-SAME: cir.skip_rax_setup
+// AB-SAME: cir.tag_stack_memory_buildattr = 1 : i32
+
+// BA: module attributes {
+// BA-SAME: cir.cfi_canonical_jump_tables = 1 : i32
+// BA-SAME: cir.cfi_normalize_integers
+// BA-SAME: cir.cross_dso_cfi
+// BA-SAME: cir.dependent_libraries = ["bar", "baz", "foo"]
+// BA-SAME: cir.kcfi
+// BA-SAME: cir.nvvm_reflect_ftz = 0 : i32
+// BA-SAME: cir.regcallv4
+// BA-SAME: cir.skip_rax_setup
+// BA-SAME: cir.tag_stack_memory_buildattr = 1 : i32
+
+// PA: module attributes {
+// PA-SAME: cir.cfi_canonical_jump_tables = 1 : i32
+// PA-SAME: cir.cfi_normalize_integers
+// PA-SAME: cir.cross_dso_cfi
+// PA-SAME: cir.dependent_libraries = ["foo", "bar"]
+// PA-SAME: cir.kcfi
+// PA-SAME: cir.nvvm_reflect_ftz = 0 : i32
+// PA-SAME: cir.regcallv4
+// PA-SAME: cir.skip_rax_setup
+// PA-SAME: cir.tag_stack_memory_buildattr = 1 : i32
+
+// LLVM-DAG: !llvm.dependent-libraries = !{![[L1:[0-9]+]], ![[L2:[0-9]+]], ![[L3:[0-9]+]]}
+// LLVM-DAG: ![[L1]] = !{!"foo"}
+// LLVM-DAG: ![[L2]] = !{!"bar"}
+// LLVM-DAG: ![[L3]] = !{!"baz"}
+// LLVM-DAG: !{i32 4, !"SkipRaxSetup", i32 1}
+// LLVM-DAG: !{i32 4, !"RegCallv4", i32 1}
+// LLVM-DAG: !{i32 4, !"Cross-DSO CFI", i32 1}
+// LLVM-DAG: !{i32 4, !"CFI Canonical Jump Tables", i32 1}
+// LLVM-DAG: !{i32 4, !"cfi-normalize-integers", i32 1}
+// LLVM-DAG: !{i32 4, !"kcfi", i32 1}
+// LLVM-DAG: !{i32 4, !"nvvm-reflect-ftz", i32 0}
+// LLVM-DAG: !{i32 4, !"tag-stack-memory-buildattr", i32 1}
+
+// ERR-FTZ: error: module attribute 'cir.nvvm_reflect_ftz'
+// ERR-DEP: error: module attribute 'cir.dependent_libraries'
+// ERR-UNIT: error: module attribute 'cir.skip_rax_setup'
+
+//--- mod_a.cir
+module attributes {
+  cir.triple = "x86_64-unknown-linux-gnu",
+  cir.dependent_libraries = ["foo", "bar"],
+  cir.skip_rax_setup,
+  cir.regcallv4,
+  cir.cross_dso_cfi,
+  cir.cfi_normalize_integers,
+  cir.kcfi,
+  cir.nvvm_reflect_ftz = 0 : i32,
+  cir.cfi_canonical_jump_tables = 1 : i32,
+  cir.tag_stack_memory_buildattr = 1 : i32
+} {
+  cir.func dso_local @f_a() {
+    cir.return
+  }
+}
+
+//--- mod_b.cir
+module attributes {
+  cir.triple = "x86_64-unknown-linux-gnu",
+  cir.dependent_libraries = ["bar", "baz"]
+} {
+  cir.func dso_local @f_b() {
+    cir.return
+  }
+}
+
+//--- absent.cir
+module attributes {
+  cir.triple = "x86_64-unknown-linux-gnu"
+} {
+  cir.func dso_local @f_abs() {
+    cir.return
+  }
+}
+
+//--- ftz_conflict.cir
+module attributes {
+  cir.triple = "x86_64-unknown-linux-gnu",
+  cir.nvvm_reflect_ftz = 1 : i32
+} {
+  cir.func dso_local @f_ftz() {
+    cir.return
+  }
+}
+
+//--- bad_dep_type.cir
+module attributes {
+  cir.triple = "x86_64-unknown-linux-gnu",
+  cir.dependent_libraries = [1 : i32]
+} {
+  cir.func dso_local @f_bad_dep() {
+    cir.return
+  }
+}
+
+//--- bad_unit_type.cir
+module attributes {
+  cir.triple = "x86_64-unknown-linux-gnu",
+  cir.skip_rax_setup = 1 : i32
+} {
+  cir.func dso_local @f_bad_unit() {
+    cir.return
+  }
+}

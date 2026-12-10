@@ -1,0 +1,98 @@
+// RUN: cir-translate %s -cir-to-llvmir --target aarch64-linux-android --disable-cc-lowering -o - | FileCheck %s --check-prefix=OFF
+// RUN: cir-translate %s -cir-to-llvmir --target aarch64-linux-android --disable-cc-lowering -cir-lower-fold-zero-offsets -o - | FileCheck %s --check-prefix=ON
+//
+// -cir-lower-fold-zero-offsets: an address op whose byte offset is a constant
+// zero lowers to its operand pointer, not to a getelementptr.
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!rec_S = !cir.record<struct "S" {!s32i, !s32i}>
+!rec_U = !cir.record<union "U" {!s32i, !s64i}>
+!arr = !cir.array<!s32i x 4>
+
+module {
+  cir.func private @use(!cir.ptr<!s32i>)
+  cir.func private @usel(!cir.ptr<!s64i>)
+  cir.func private @usef(!cir.ptr<!cir.double>)
+
+  // OFF-LABEL: define {{.*}}void @members(ptr {{.*}}%0)
+  // OFF:         getelementptr inbounds nuw %struct.S, ptr %0, i32 0, i32 0
+  // OFF:         getelementptr inbounds nuw %struct.S, ptr %0, i32 0, i32 1
+  // ON-LABEL:  define {{.*}}void @members(ptr {{.*}}%0)
+  // ON-NEXT:     call void @use(ptr %0)
+  // ON-NEXT:     %[[F1:.*]] = getelementptr inbounds nuw %struct.S, ptr %0, i32 0, i32 1
+  // ON-NEXT:     call void @use(ptr %[[F1]])
+  cir.func @members(%p: !cir.ptr<!rec_S>) {
+    %a = cir.get_member %p[0] {name = "a"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+    cir.call @use(%a) : (!cir.ptr<!s32i>) -> ()
+    %b = cir.get_member %p[1] {name = "b"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+    cir.call @use(%b) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+
+  // A union member is the union's address either way.
+  // OFF-LABEL: define {{.*}}void @union_member(
+  // OFF-NOT:     getelementptr
+  // ON-LABEL:  define {{.*}}void @union_member(
+  // ON-NOT:      getelementptr
+  cir.func @union_member(%p: !cir.ptr<!rec_U>) {
+    %l = cir.get_member %p[1] {name = "l"} : !cir.ptr<!rec_U> -> !cir.ptr<!s64i>
+    cir.call @usel(%l) : (!cir.ptr<!s64i>) -> ()
+    cir.return
+  }
+
+  // OFF-LABEL: define {{.*}}void @elements(ptr {{.*}}%0, i32 {{.*}}%1)
+  // OFF:         getelementptr inbounds nuw i32, ptr %0, i32 0
+  // OFF:         getelementptr inbounds [4 x i32], ptr %0, i32 0, i64 0
+  // OFF:         getelementptr inbounds [4 x i32], ptr %0, i32 0, i64 %
+  // ON-LABEL:  define {{.*}}void @elements(ptr {{.*}}%0, i32 {{.*}}%1)
+  // ON-NEXT:     call void @use(ptr %0)
+  // ON-NEXT:     call void @use(ptr %0)
+  // ON-NEXT:     %[[I:.*]] = sext i32 %1 to i64
+  // ON-NEXT:     %[[E:.*]] = getelementptr inbounds [4 x i32], ptr %0, i32 0, i64 %[[I]]
+  // ON-NEXT:     call void @use(ptr %[[E]])
+  cir.func @elements(%p: !cir.ptr<!arr>, %i: !s32i) {
+    %d = cir.cast array_to_ptrdecay %p : !cir.ptr<!arr> -> !cir.ptr<!s32i>
+    cir.call @use(%d) : (!cir.ptr<!s32i>) -> ()
+    %zero = cir.const #cir.int<0> : !s32i
+    %e0 = cir.get_element %p[%zero : !s32i] : !cir.ptr<!arr> -> !cir.ptr<!s32i>
+    cir.call @use(%e0) : (!cir.ptr<!s32i>) -> ()
+    %ei = cir.get_element %p[%i : !s32i] : !cir.ptr<!arr> -> !cir.ptr<!s32i>
+    cir.call @use(%ei) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+
+  // A dynamic stride stays, even when it is 0 at run time.
+  // OFF-LABEL: define {{.*}}void @strides(ptr {{.*}}%0, i32 {{.*}}%1)
+  // OFF:         getelementptr i32, ptr %0, i64 0
+  // OFF:         getelementptr i32, ptr %0, i64 %
+  // ON-LABEL:  define {{.*}}void @strides(ptr {{.*}}%0, i32 {{.*}}%1)
+  // ON-NEXT:     call void @use(ptr %0)
+  // ON-NEXT:     %[[I:.*]] = sext i32 %1 to i64
+  // ON-NEXT:     %[[S:.*]] = getelementptr i32, ptr %0, i64 %[[I]]
+  // ON-NEXT:     call void @use(ptr %[[S]])
+  cir.func @strides(%p: !cir.ptr<!s32i>, %i: !s32i) {
+    %zero = cir.const #cir.int<0> : !s32i
+    %s0 = cir.ptr_stride %p, %zero : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+    cir.call @use(%s0) : (!cir.ptr<!s32i>) -> ()
+    %si = cir.ptr_stride %p, %i : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+    cir.call @use(%si) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+
+  // The imaginary part is at a nonzero offset: its GEP stays.
+  // OFF-LABEL: define {{.*}}void @parts(
+  // OFF:         getelementptr inbounds nuw { double, double }, ptr %0, i32 0, i32 0
+  // OFF:         getelementptr inbounds nuw { double, double }, ptr %0, i32 0, i32 1
+  // ON-LABEL:  define {{.*}}void @parts(ptr {{.*}}%0)
+  // ON-NEXT:     call void @usef(ptr %0)
+  // ON-NEXT:     %[[I:.*]] = getelementptr inbounds nuw { double, double }, ptr %0, i32 0, i32 1
+  // ON-NEXT:     call void @usef(ptr %[[I]])
+  cir.func @parts(%p: !cir.ptr<!cir.complex<!cir.double>>) {
+    %r = cir.complex.real_ptr %p : !cir.ptr<!cir.complex<!cir.double>> -> !cir.ptr<!cir.double>
+    cir.call @usef(%r) : (!cir.ptr<!cir.double>) -> ()
+    %i = cir.complex.imag_ptr %p : !cir.ptr<!cir.complex<!cir.double>> -> !cir.ptr<!cir.double>
+    cir.call @usef(%i) : (!cir.ptr<!cir.double>) -> ()
+    cir.return
+  }
+}

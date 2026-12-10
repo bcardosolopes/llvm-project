@@ -44,7 +44,8 @@ static FileLineColLoc extractFileLoc(Location loc) {
 /// to the function. Does nothing when the function already has an attached
 /// subprogram.
 static void addScopeToFunction(LLVM::LLVMFuncOp llvmFunc,
-                               LLVM::DICompileUnitAttr compileUnitAttr) {
+                               LLVM::DICompileUnitAttr compileUnitAttr,
+                               bool keyInstructions = false) {
 
   Location loc = llvmFunc.getLoc();
   if (loc->findInstanceOf<FusedLocWith<LLVM::DISubprogramAttr>>())
@@ -74,7 +75,9 @@ static void addScopeToFunction(LLVM::LLVMFuncOp llvmFunc,
   // declarations only and are defined in a different compile unit, so mark
   // them appropriately in `subprogramFlags` and set an empty `compileUnitAttr`.
   DistinctAttr id;
-  auto subprogramFlags = LLVM::DISubprogramFlags::Optimized;
+  auto subprogramFlags = static_cast<LLVM::DISubprogramFlags>(0);
+  if (compileUnitAttr && compileUnitAttr.getIsOptimized())
+    subprogramFlags |= LLVM::DISubprogramFlags::Optimized;
   if (!llvmFunc.isExternal()) {
     id = DistinctAttr::create(UnitAttr::get(context));
     subprogramFlags |= LLVM::DISubprogramFlags::Definition;
@@ -85,12 +88,27 @@ static void addScopeToFunction(LLVM::LLVMFuncOp llvmFunc,
   auto subprogramAttr = LLVM::DISubprogramAttr::get(
       context, id, compileUnitAttr, fileAttr, funcNameAttr, funcNameAttr,
       fileAttr,
-      /*line=*/line, /*scopeLine=*/line, subprogramFlags, subroutineTypeAttr,
-      /*retainedNodes=*/{}, /*annotations=*/{});
+      /*line=*/line, /*scopeLine=*/line,
+      /*flags=*/LLVM::DIFlags::Zero, subprogramFlags, subroutineTypeAttr,
+      /*retainedNodes=*/{}, /*annotations=*/{}, keyInstructions);
   llvmFunc->setLoc(FusedLoc::get(context, {loc}, subprogramAttr));
 }
 
 // Get a nested loc for inlined functions.
+/// Whether `loc` carries a key-instructions atom group (the metadata the
+/// LLVM IR translation reads as a DILocation's atomGroup).
+static bool hasAtomGroup(Location loc) {
+  bool found = false;
+  loc->walk([&](Location nested) {
+    if (auto fused = dyn_cast<FusedLoc>(nested))
+      if (auto dict = dyn_cast_or_null<DictionaryAttr>(fused.getMetadata()))
+        if (dict.contains("llvm.di_atom_group"))
+          found = true;
+    return found ? WalkResult::interrupt() : WalkResult::advance();
+  });
+  return found;
+}
+
 static Location getNestedLoc(Operation *op, LLVM::DIScopeAttr scopeAttr,
                              Location calleeLoc) {
   auto calleeFileName = extractFileLoc(calleeLoc).getFilename();
@@ -117,6 +135,12 @@ static void setLexicalBlockFileAttr(Operation *op) {
   if (auto callSiteLoc = dyn_cast<CallSiteLoc>(opLoc)) {
     auto callerLoc = callSiteLoc.getCaller();
     auto calleeLoc = callSiteLoc.getCallee();
+    // An inliner that knew the callee has already given the frame the callee's
+    // scope; a lexical block of the caller would replace it with the wrong
+    // function.
+    if (auto scoped = dyn_cast<FusedLoc>(calleeLoc);
+        scoped && isa_and_present<LLVM::DILocalScopeAttr>(scoped.getMetadata()))
+      return;
     LLVM::DIScopeAttr scopeAttr;
     // We assemble the full inline stack so the parent of this loc must be a
     // function
@@ -183,6 +207,33 @@ struct DIScopeForLLVMFuncOpPass
     if (!context->getLoadedDialect<LLVM::LLVMDialect>()) {
       emitError(loc, "LLVM dialect is not loaded.");
       return signalPassFailure();
+    }
+
+    if (perFunctionCompileUnit) {
+      for (auto funcOp : module.getOps<LLVM::LLVMFuncOp>()) {
+        auto unitLoc =
+            dyn_cast<FusedLocWith<LLVM::DICompileUnitAttr>>(funcOp.getLoc());
+        if (!unitLoc)
+          continue;
+        Location inner = unitLoc.getLocations().size() == 1
+                             ? unitLoc.getLocations().front()
+                             : FusedLoc::get(context, unitLoc.getLocations());
+        funcOp->setLoc(inner);
+        // Locations with atom groups need a subprogram with key instructions.
+        bool keyInstructions = funcOp
+                                   .walk([](Operation *op) {
+                                     return hasAtomGroup(op->getLoc())
+                                                ? WalkResult::interrupt()
+                                                : WalkResult::advance();
+                                   })
+                                   .wasInterrupted();
+        addScopeToFunction(funcOp, unitLoc.getMetadata(), keyInstructions);
+        funcOp.walk([](Operation *op) {
+          if (!isa<LLVM::LLVMFuncOp>(op))
+            setLexicalBlockFileAttr(op);
+        });
+      }
+      return;
     }
 
     // Find a DICompileUnitAttr attached to a parent (the module for example),

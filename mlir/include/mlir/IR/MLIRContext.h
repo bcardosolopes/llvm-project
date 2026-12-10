@@ -129,6 +129,12 @@ public:
   /// Load all dialects available in the registry in this context.
   void loadAllAvailableDialects();
 
+  /// Promises that no dialect is loaded from now on; loading one is then a
+  /// fatal error. A new string attribute whose prefix before a '.' names no
+  /// loaded dialect is then not recorded for the dialect that could load
+  /// later, which takes a context-wide lock and an entry per prefix.
+  void disallowDialectLoading();
+
   /// Get (or create) a dialect for the given derived dialect name.
   /// The dialect will be loaded from the registry if no dialect is found.
   /// If no dialect is loaded for this name and none is available in the
@@ -148,10 +154,21 @@ public:
   /// Return true if multi-threading is enabled by the context.
   bool isMultithreadingEnabled();
 
+  /// Records the strings that may name a dialect not loaded yet in shards by
+  /// the namespace's hash, for contexts that make such strings on many
+  /// threads at once; off, in one list under one lock. Set while no other
+  /// thread uses the context.
+  void setShardedDialectStrings(bool sharded);
+
   /// Set the flag specifying if multi-threading is disabled by the context.
   /// The command line debugging flag `--mlir-disable-threading` is overriding
   /// this call and making it a no-op!
   void disableMultithreading(bool disable = true);
+
+  /// Free the caches each thread keeps of the attributes, types and affine
+  /// objects it has looked up, which otherwise live as long as the thread.
+  /// No other thread may use the context meanwhile.
+  void clearThreadLocalCaches();
   void enableMultithreading(bool enable = true) {
     disableMultithreading(!enable);
   }

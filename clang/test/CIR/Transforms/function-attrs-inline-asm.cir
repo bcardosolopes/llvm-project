@@ -1,0 +1,72 @@
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir-function-attrs)' \
+// RUN:   | FileCheck %s
+//
+// Verifies `FunctionAttrs::localMemory` recognizes non-side-effect `cir.asm`
+// carrying `cir.asm_readnone` (`memory = [0, 0, 0, 0]`, LLVM `memory(none)`)
+// or `cir.asm_readonly` (`memory = [1, 1, 1, 1]`, LLVM `memory(read)`), while:
+// - keeping `willreturn` / `nofree` / `nosync` / `norecurse` / `nocallback`
+//   off (`InlineAsmOp` is not in `callsNothing`);
+// - keeping `strictfp` functions at `inaccessible = readwrite` (`[0, 0, 3, 0]`);
+// - refusing `side_effects`, unannotated `cir.asm`, and synthetic non-empty
+//   indirect `out = [...]`.
+
+!s32i = !cir.int<s, 32>
+!u16i = !cir.int<u, 16>
+!f32 = !cir.float
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  // CHECK-DAG: #[[MEM_NONE:.*]] = #cir<extra({memory = array<i32: 0, 0, 0, 0>})>
+  // CHECK-DAG: #[[MEM_READ:.*]] = #cir<extra({memory = array<i32: 1, 1, 1, 1>})>
+  // CHECK-DAG: #[[MEM_STRICTFP:.*]] = #cir<extra({memory = array<i32: 0, 0, 3, 0>, strictfp})>
+
+  // 1. Positive (CUDA PTX convergent readnone asm): `memory(none)`, no `willreturn`.
+  // CHECK-LABEL: cir.func dso_local @pos_ptx_bf16_to_f32
+  // CHECK-SAME: extra(#[[MEM_NONE]])
+  cir.func dso_local @pos_ptx_bf16_to_f32(%x: !u16i) -> !f32 {
+    %r = cir.asm(x86_att, out = [], in = [%x : !u16i], in_out = [],
+        {"{ cvt.f32.bf16 $0, $1;}\0A" "=f,h"}) {cir.asm_readnone, convergent = #cir.convergent} -> !f32
+    cir.return %r : !f32
+  }
+
+  // 2. Positive (readonly asm): `memory(read)` on all four regions (other/arg/inaccessible/errno), no pointer `nocapture`/`readonly`.
+  // CHECK-LABEL: cir.func dso_local @pos_readonly_asm(%arg0: !cir.ptr<!s32i>) -> !s32i
+  // CHECK-SAME: extra(#[[MEM_READ]])
+  cir.func dso_local @pos_readonly_asm(%p: !cir.ptr<!s32i>) -> !s32i {
+    %r = cir.asm(x86_att, out = [], in = [%p : !cir.ptr<!s32i>], in_out = [],
+        {"movl ($1), $0" "=r,r"}) {cir.asm_readonly} -> !s32i
+    cir.return %r : !s32i
+  }
+
+  // 3. StrictFP: readnone asm inside `strictfp` function keeps inaccessible readwrite.
+  // CHECK-LABEL: cir.func dso_local @strictfp_readnone_asm
+  // CHECK-SAME: extra(#[[MEM_STRICTFP]])
+  cir.func dso_local @strictfp_readnone_asm(%x: !u16i) -> !f32 extra(#cir<extra({strictfp})>) {
+    %r = cir.asm(x86_att, out = [], in = [%x : !u16i], in_out = [],
+        {"{ cvt.f32.bf16 $0, $1;}\0A" "=f,h"}) {cir.asm_readnone} -> !f32
+    cir.return %r : !f32
+  }
+
+  // 4. Negative: `side_effects` (even with `cir.asm_readnone`) -> no `memory`.
+  // CHECK-LABEL: cir.func dso_local @neg_side_effects(%arg0: !s32i) -> !s32i {
+  cir.func dso_local @neg_side_effects(%x: !s32i) -> !s32i {
+    %r = cir.asm(x86_att, out = [], in = [%x : !s32i], in_out = [],
+        {"bswapl $0" "=r,0"}) side_effects {cir.asm_readnone} -> !s32i
+    cir.return %r : !s32i
+  }
+
+  // 5. Negative: unannotated `cir.asm` -> no `memory`.
+  // CHECK-LABEL: cir.func dso_local @neg_unannotated(%arg0: !s32i) -> !s32i {
+  cir.func dso_local @neg_unannotated(%x: !s32i) -> !s32i {
+    %r = cir.asm(x86_att, out = [], in = [%x : !s32i], in_out = [],
+        {"bswapl $0" "=r,0"}) -> !s32i
+    cir.return %r : !s32i
+  }
+
+  // 6. Negative: synthetic non-empty indirect `out = [%p]` -> no `memory`.
+  // CHECK-LABEL: cir.func dso_local @neg_indirect_out(%arg0: !cir.ptr<!s32i>) {
+  cir.func dso_local @neg_indirect_out(%p: !cir.ptr<!s32i>) {
+    cir.asm(x86_att, out = [%p : !cir.ptr<!s32i>], in = [], in_out = [],
+        {"movl $$7, $0" "=*m"}) {cir.asm_readnone}
+    cir.return
+  }
+}

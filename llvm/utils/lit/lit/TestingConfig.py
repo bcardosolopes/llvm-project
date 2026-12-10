@@ -44,6 +44,7 @@ class TestingConfig(object):
             "RTSAN_OPTIONS",
             "TSAN_OPTIONS",
             "UBSAN_OPTIONS",
+            "COPYPROF_OPTIONS",
             "ADB",
             "ADB_SERVER_SOCKET",
             "ANDROID_SERIAL",

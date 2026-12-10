@@ -1,0 +1,170 @@
+// LiveObjectAnalysis must seed its solver in an order that does not depend on
+// the points-to map's iteration order. That order follows the hashes of the
+// keys' pointers, so it changes with the heap layout, and the solver's
+// incomplete fixpoint does not reach the same answer from every seeding
+// order: seeded in map order, cir-move-opt kept or moved the copy below
+// depending on the run (reduced from an app translation unit whose build gave
+// two different outputs across allocator settings).
+//
+// The test varies the map's iteration order two ways: the input is parsed
+// under file names of different lengths, which shifts the heap layout through
+// the location strings, and -cir-live-object-test-rebucket-points-to rebuilds
+// the map with a larger bucket array. Every combination must keep the copy.
+// The copy is kept because the analysis treats leaving the cir.scope as
+// reaching the copy's own read again; if that becomes more precise, the
+// expected output here changes, but it must still be the same in every run.
+//
+// RUN: rm -rf %t && mkdir -p %t
+// RUN: cp %s %t/a.cir
+// RUN: cp %s %t/bb.cir
+// RUN: cp %s %t/cccc.cir
+// RUN: cp %s %t/dddddddd.cir
+// RUN: cp %s %t/eeeeeeeeeeeeeeee.cir
+// RUN: cd %t && cir-opt a.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=0 -o - | FileCheck %s
+// RUN: cd %t && cir-opt a.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=1 -o - | FileCheck %s
+// RUN: cd %t && cir-opt a.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=4 -o - | FileCheck %s
+// RUN: cd %t && cir-opt a.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=16 -o - | FileCheck %s
+// RUN: cd %t && cir-opt a.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=64 -o - | FileCheck %s
+// RUN: cd %t && cir-opt bb.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=0 -o - | FileCheck %s
+// RUN: cd %t && cir-opt bb.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=1 -o - | FileCheck %s
+// RUN: cd %t && cir-opt bb.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=4 -o - | FileCheck %s
+// RUN: cd %t && cir-opt bb.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=16 -o - | FileCheck %s
+// RUN: cd %t && cir-opt bb.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=64 -o - | FileCheck %s
+// RUN: cd %t && cir-opt cccc.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=0 -o - | FileCheck %s
+// RUN: cd %t && cir-opt cccc.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=1 -o - | FileCheck %s
+// RUN: cd %t && cir-opt cccc.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=4 -o - | FileCheck %s
+// RUN: cd %t && cir-opt cccc.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=16 -o - | FileCheck %s
+// RUN: cd %t && cir-opt cccc.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=64 -o - | FileCheck %s
+// RUN: cd %t && cir-opt dddddddd.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=0 -o - | FileCheck %s
+// RUN: cd %t && cir-opt dddddddd.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=1 -o - | FileCheck %s
+// RUN: cd %t && cir-opt dddddddd.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=4 -o - | FileCheck %s
+// RUN: cd %t && cir-opt dddddddd.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=16 -o - | FileCheck %s
+// RUN: cd %t && cir-opt dddddddd.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=64 -o - | FileCheck %s
+// RUN: cd %t && cir-opt eeeeeeeeeeeeeeee.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=0 -o - | FileCheck %s
+// RUN: cd %t && cir-opt eeeeeeeeeeeeeeee.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=1 -o - | FileCheck %s
+// RUN: cd %t && cir-opt eeeeeeeeeeeeeeee.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=4 -o - | FileCheck %s
+// RUN: cd %t && cir-opt eeeeeeeeeeeeeeee.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=16 -o - | FileCheck %s
+// RUN: cd %t && cir-opt eeeeeeeeeeeeeeee.cir --cir-move-opt='copy-to-move=true' \
+// RUN:   --cir-live-object-test-rebucket-points-to=64 -o - | FileCheck %s
+
+!s64i = !cir.int<s, 64>
+!u32i = !cir.int<u, 32>
+!rec_C = !cir.record<class "C" incomplete>
+!rec_E = !cir.record<class "E" incomplete>
+!rec_K = !cir.record<struct "K" incomplete>
+!rec_P = !cir.record<struct "P" incomplete>
+!rec_U = !cir.record<class "U" incomplete>
+!rec_SP = !cir.record<class "SP" {!cir.ptr<!rec_E>, !cir.ptr<!rec_C>}>
+
+module {
+  cir.func private @_ZN1KC1ERKS_(!cir.ptr<!rec_K>, !cir.ptr<!rec_K>)
+    special_member<#cir.cxx_ctor<!rec_K, copy, complete>>
+  cir.func private @_ZN1KC1EOS_(!cir.ptr<!rec_K>, !cir.ptr<!rec_K>)
+    special_member<#cir.cxx_ctor<!rec_K, move, complete>>
+  cir.func private @_ZN1KD1Ev(!cir.ptr<!rec_K>)
+    special_member<#cir.cxx_dtor<!rec_K, complete>>
+  cir.func private @_ZNK2SPptEv(!cir.ptr<!rec_SP>) -> !cir.ptr<!rec_E>
+  cir.func private @serverTime(!cir.ptr<!rec_P>) -> !s64i
+  cir.func private @storeIsValid(!s64i, !rec_K) -> !cir.bool
+
+  cir.func @_ZN2SPD2Ev(%arg0: !cir.ptr<!rec_SP>)
+      special_member<#cir.cxx_dtor<!rec_SP, base>> {
+    %0 = cir.alloca !cir.ptr<!rec_SP>, !cir.ptr<!cir.ptr<!rec_SP>>, ["this", init]
+    cir.store %arg0, %0 : !cir.ptr<!rec_SP>, !cir.ptr<!cir.ptr<!rec_SP>>
+    %1 = cir.load %0 : !cir.ptr<!cir.ptr<!rec_SP>>, !cir.ptr<!rec_SP>
+    %2 = cir.get_member %1[1] {name = "cntrl"} : !cir.ptr<!rec_SP> -> !cir.ptr<!cir.ptr<!rec_C>>
+    %3 = cir.load %2 : !cir.ptr<!cir.ptr<!rec_C>>, !cir.ptr<!rec_C>
+    %4 = cir.cast ptr_to_bool %3 : !cir.ptr<!rec_C> -> !cir.bool
+    cir.if %4 {
+    }
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @isKeyValid(
+  // CHECK:         cir.call @_ZN1KC1ERKS_(%{{.*}}, %{{.*}})
+  // CHECK-NOT:     cir.call @_ZN1KC1EOS_(
+  // CHECK:         cir.return
+  cir.func @isKeyValid(%arg0: !cir.ptr<!rec_U>, %arg1: !rec_SP, %arg2: !rec_K) -> !cir.bool {
+    %0 = cir.alloca !cir.ptr<!rec_U>, !cir.ptr<!cir.ptr<!rec_U>>, ["this", init]
+    %1 = cir.alloca !rec_SP, !cir.ptr<!rec_SP>, ["encryptor", init]
+    %2 = cir.alloca !rec_K, !cir.ptr<!rec_K>, ["key", init]
+    %3 = cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["__retval"]
+    cir.store %arg0, %0 : !cir.ptr<!rec_U>, !cir.ptr<!cir.ptr<!rec_U>>
+    cir.store %arg1, %1 : !rec_SP, !cir.ptr<!rec_SP>
+    cir.store %arg2, %2 : !rec_K, !cir.ptr<!rec_K>
+    cir.scope {
+      %6 = cir.alloca !cir.ptr<!rec_P>, !cir.ptr<!cir.ptr<!rec_P>>, ["provider"]
+      %7 = cir.alloca !s64i, !cir.ptr<!s64i>, ["time"]
+      %8 = cir.alloca !rec_K, !cir.ptr<!rec_K>, ["agg.tmp0"]
+      %9 = cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["valid"]
+      %10 = cir.call @_ZNK2SPptEv(%1) nothrow : (!cir.ptr<!rec_SP>) -> !cir.ptr<!rec_E>
+      %11 = cir.vtable.get_vptr %10 : !cir.ptr<!rec_E> -> !cir.ptr<!cir.vptr>
+      %12 = cir.load %11 : !cir.ptr<!cir.vptr>, !cir.vptr
+      %13 = cir.const #cir.int<84> : !u32i
+      %14 = cir.call_llvm_intrinsic "load.relative" %12, %13 : (!cir.vptr, !u32i) -> !cir.ptr<!cir.func<(!cir.ptr<!rec_E>) -> !cir.ptr<!rec_P>>>
+      cir.try synthetic cleanup {
+        %17 = cir.call exception %14(%10) : (!cir.ptr<!cir.func<(!cir.ptr<!rec_E>) -> !cir.ptr<!rec_P>>>, !cir.ptr<!rec_E>) -> !cir.ptr<!rec_P> cleanup {
+          cir.call @_ZN2SPD2Ev(%1) nothrow : (!cir.ptr<!rec_SP>) -> ()
+          cir.yield
+        }
+        cir.store %17, %6 : !cir.ptr<!rec_P>, !cir.ptr<!cir.ptr<!rec_P>>
+        cir.yield
+      } unwind {
+        cir.resume
+      }
+      %15 = cir.load %6 : !cir.ptr<!cir.ptr<!rec_P>>, !cir.ptr<!rec_P>
+      cir.try synthetic cleanup {
+        %17 = cir.call exception @serverTime(%15) : (!cir.ptr<!rec_P>) -> !s64i cleanup {
+          cir.call @_ZN2SPD2Ev(%1) nothrow : (!cir.ptr<!rec_SP>) -> ()
+          cir.yield
+        }
+        cir.store %17, %7 : !s64i, !cir.ptr<!s64i>
+        cir.yield
+      } unwind {
+        cir.resume
+      }
+      %16 = cir.load %7 : !cir.ptr<!s64i>, !s64i
+      cir.call @_ZN1KC1ERKS_(%8, %2) nothrow : (!cir.ptr<!rec_K>, !cir.ptr<!rec_K>) -> ()
+      cir.cleanup.scope {
+        %17 = cir.load %8 : !cir.ptr<!rec_K>, !rec_K
+        %18 = cir.call exception @storeIsValid(%16, %17) : (!s64i, !rec_K) -> !cir.bool
+        cir.store %18, %9 : !cir.bool, !cir.ptr<!cir.bool>
+        %19 = cir.load %9 : !cir.ptr<!cir.bool>, !cir.bool
+        cir.store %19, %3 : !cir.bool, !cir.ptr<!cir.bool>
+        cir.yield
+      } cleanup {
+        cir.call @_ZN1KD1Ev(%8) nothrow : (!cir.ptr<!rec_K>) -> ()
+        cir.call @_ZN2SPD2Ev(%1) nothrow : (!cir.ptr<!rec_SP>) -> ()
+        cir.yield
+      }
+      cir.call @_ZN1KD1Ev(%8) nothrow : (!cir.ptr<!rec_K>) -> ()
+    }
+    cir.call @_ZN2SPD2Ev(%1) nothrow : (!cir.ptr<!rec_SP>) -> ()
+    %5 = cir.load %3 : !cir.ptr<!cir.bool>, !cir.bool
+    cir.return %5 : !cir.bool
+  }
+}

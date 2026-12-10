@@ -1,0 +1,48 @@
+// RUN: cir-opt %s -cir-to-llvm -cir-lower-flat-cfg-cleanup -cir-lower-flat-cfg-cleanup-nothrow-calls -o - | FileCheck %s
+// RUN: cir-opt %s -cir-to-llvm -cir-lower-flat-cfg-cleanup -o - | FileCheck %s --check-prefix=OFF
+// RUN: cir-opt %s -cir-to-llvm -cir-lower-flat-cfg-cleanup-nothrow-calls -o - | FileCheck %s --check-prefix=CALLS
+
+// -cir-lower-flat-cfg-cleanup-nothrow-calls turns a cir.try_call whose callee
+// the conversion marks nounwind into a call before the conversion, so no
+// invoke and no landing pad reach the LLVM dialect. The callee here is defined
+// in the module, as in the run, where the conversion sees the definitions of
+// every unit of a library. Alone, the option changes no other block: the
+// normal destination stays a block of its own. With
+// -cir-lower-flat-cfg-cleanup, it joins the call's block.
+
+!s32i = !cir.int<s, 32>
+#nothrow = #cir<extra({nothrow = #cir.nothrow})>
+module attributes {cir.triple = "aarch64-none-linux-android29"} {
+  cir.func private @__gxx_personality_v0(...) -> !s32i
+  cir.func private @g()
+  cir.func @h(%arg0: !s32i) -> !s32i extra(#nothrow) {
+    cir.return %arg0 : !s32i
+  }
+
+  cir.func @caller(%arg0: !s32i) -> !s32i personality(@__gxx_personality_v0) {
+    %0 = cir.try_call @h(%arg0) ^bb1, ^bb3 : (!s32i) -> !s32i
+  ^bb1:
+    cir.try_call @g() ^bb2, ^bb3 : () -> ()
+  ^bb2:
+    cir.return %0 : !s32i
+  ^bb3:
+    %e, %t = cir.eh.inflight_exception cleanup
+    cir.resume.flat %e, %t
+  }
+  // CHECK-LABEL: llvm.func @caller(
+  // CHECK:         %[[R:.*]] = llvm.call @h(%arg0) : (i32) -> i32
+  // CHECK-NEXT:    llvm.invoke @g() to ^[[N:.*]] unwind ^[[U:.*]] : () -> ()
+  // CHECK-NEXT:  ^[[N]]:
+  // CHECK-NEXT:    llvm.return %[[R]] : i32
+  // CHECK-NEXT:  ^[[U]]:
+  // CHECK-NEXT:    llvm.landingpad cleanup
+  // OFF-LABEL: llvm.func @caller(
+  // OFF:         llvm.invoke @h(%arg0) to
+  // OFF:         llvm.invoke @g() to
+  // CALLS-LABEL: llvm.func @caller(
+  // CALLS:         %[[R:.*]] = llvm.call @h(%arg0) : (i32) -> i32
+  // CALLS-NEXT:    llvm.br ^[[B:.*]]
+  // CALLS-NEXT:  ^[[B]]:
+  // CALLS-NEXT:    llvm.invoke @g() to ^[[N:.*]] unwind ^[[U:.*]] : () -> ()
+  // CALLS-NOT:   llvm.invoke
+}

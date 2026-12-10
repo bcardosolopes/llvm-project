@@ -1,0 +1,94 @@
+// RUN: cir-opt %s --cir-function-attrs | FileCheck %s --check-prefix=NVPTX
+// RUN: sed 's/nvptx64-nvidia-cuda/x86_64-unknown-linux-gnu/' %s | cir-opt --cir-function-attrs | FileCheck %s --check-prefix=HOST
+
+// Verifies `cir-function-attrs`:
+// 1. Native CIR transcendental math ops (`cir.exp`, `cir.log`, `cir.sin`,
+//    `cir.cos`, `cir.tanh`, `cir.pow`, `cir.nearbyint`, `cir.rint`) in
+//    `callsNothing` allow inferring `memory = [0, 0, 0, 0]`, `nofree`,
+//    `nosync`, `norecurse`, `willreturn`, and `cir.readonly`/`cir.noescape`
+//    on callers on BOTH host and NVPTX targets.
+// 2. Audited pure scalar CUDA `libdevice` `__nv_*` declarations receive
+//    `memory = [0, 0, 0, 0]`, `nothrow`, `willreturn`, `nofree`, `nosync`,
+//    `norecurse`, and `nocallback` ONLY on NVPTX triples (NOT on x86_64 host
+//    triples), out-pointer `__nv_sincosf` receives `memory = [0, 2, 0, 0]` and
+//    `cir.noescape`/`cir.writeonly` on its out-pointers, while unmodeled
+//    `__nv_nanf` remains unstamped on NVPTX.
+
+// NVPTX-DAG: #[[NV_DECL:.*]] = #cir<extra({memory = array<i32: 0, 0, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+// NVPTX-DAG: #[[NV_ARGWR:.*]] = #cir<extra({memory = array<i32: 0, 2, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+// NVPTX-DAG: #[[PURE:.*]] = #cir<extra({memory = array<i32: 0, 0, 0, 0>, nofree, norecurse, nosync, willreturn})>
+// NVPTX-DAG: #[[ARG_RD:.*]] = #cir<extra({memory = array<i32: 0, 1, 0, 0>, nofree, norecurse, nosync, willreturn})>
+// NVPTX-DAG: #[[ARG_WR:.*]] = #cir<extra({memory = array<i32: 0, 2, 0, 0>, nofree, norecurse, nosync, willreturn})>
+
+// HOST: #[[H_PURE:.*]] = #cir<extra({memory = array<i32: 0, 0, 0, 0>, nofree, norecurse, nosync, willreturn})>
+// HOST-NOT: memory = array<i32: 0, 1, 0, 0>
+
+!f32 = !cir.float
+!void = !cir.void
+
+module attributes {cir.triple = "nvptx64-nvidia-cuda"} {
+  // NVPTX: cir.func private @__nv_expf(!cir.float) -> !cir.float extra(#[[NV_DECL]])
+  // NVPTX: cir.func private @__nv_rsqrtf(!cir.float) -> !cir.float extra(#[[NV_DECL]])
+  // NVPTX: cir.func private @__nv_sincosf(!cir.float, !cir.ptr<!cir.float> {cir.noescape, cir.writeonly}, !cir.ptr<!cir.float> {cir.noescape, cir.writeonly}) extra(#[[NV_ARGWR]])
+  // NVPTX: cir.func private @__nv_nanf(!cir.ptr<!s8i>) -> !cir.float{{$}}
+  // HOST: cir.func private @__nv_expf(!cir.float) -> !cir.float{{$}}
+  // HOST: cir.func private @__nv_rsqrtf(!cir.float) -> !cir.float{{$}}
+  // HOST: cir.func private @__nv_sincosf(!cir.float, !cir.ptr<!cir.float>, !cir.ptr<!cir.float>){{$}}
+  cir.func private @__nv_expf(!f32) -> !f32
+  cir.func private @__nv_rsqrtf(!f32) -> !f32
+  cir.func private @__nv_sincosf(!f32, !cir.ptr<!f32>, !cir.ptr<!f32>)
+  cir.func private @__nv_nanf(!cir.ptr<!cir.int<s, 8>>) -> !f32
+
+  // 1. Native CIR transcendental math ops infer `memory = [0, 0, 0, 0]` +
+  //    `willreturn` on BOTH host and NVPTX!
+  // NVPTX-LABEL: cir.func dso_local @native_math_pure
+  // NVPTX-SAME: extra(#[[PURE]])
+  // HOST-LABEL: cir.func dso_local @native_math_pure
+  // HOST-SAME: extra(#[[H_PURE]])
+  cir.func dso_local @native_math_pure(%x: !f32, %y: !f32) -> !f32 {
+    %0 = cir.exp %x : !f32
+    %1 = cir.tanh %0 : !f32
+    %2 = cir.sin %1 : !f32
+    %3 = cir.pow %2, %y : !f32
+    %4 = cir.nearbyint %3 : !f32
+    cir.return %4 : !f32
+  }
+
+  // 2. CUDA `libdevice` `__nv_expf`/`__nv_rsqrtf` caller infers `memory =
+  //    [0, 1, 0, 0]` + `cir.noescape` + `cir.readonly` on NVPTX, and stays
+  //    unattributed on x86_64 host!
+  // NVPTX-LABEL: cir.func dso_local @nv_libdevice_caller
+  // NVPTX-SAME: cir.noescape, cir.readonly
+  // NVPTX-SAME: extra(#[[ARG_RD]])
+  // HOST-LABEL: cir.func dso_local @nv_libdevice_caller
+  // HOST-NOT: extra(
+  // HOST: cir.call @__nv_expf
+  cir.func dso_local @nv_libdevice_caller(%p: !cir.ptr<!f32>) -> !f32 {
+    %v = cir.load %p : !cir.ptr<!f32>, !f32
+    %e = cir.call @__nv_expf(%v) : (!f32) -> !f32
+    %r = cir.call @__nv_rsqrtf(%e) : (!f32) -> !f32
+    cir.return %r : !f32
+  }
+
+  // 3. Out-pointer `__nv_sincosf` caller propagates `memory = [0, 2, 0, 0]` +
+  //    `cir.noescape`/`cir.writeonly` on NVPTX, while unmodeled `__nv_nanf`
+  //    stays unattributed.
+  // NVPTX-LABEL: cir.func dso_local @neg_nv_sincos
+  // NVPTX-SAME: cir.noescape, cir.writeonly
+  // NVPTX-SAME: extra(#[[ARG_WR]])
+  // HOST-LABEL: cir.func dso_local @neg_nv_sincos
+  // HOST-NOT: extra(
+  // HOST: cir.call @__nv_sincosf
+  cir.func dso_local @neg_nv_sincos(%x: !f32, %s: !cir.ptr<!f32>, %c: !cir.ptr<!f32>) {
+    cir.call @__nv_sincosf(%x, %s, %c) : (!f32, !cir.ptr<!f32>, !cir.ptr<!f32>) -> ()
+    cir.return
+  }
+
+  // NVPTX-LABEL: cir.func dso_local @neg_nv_nanf
+  // NVPTX-NOT: extra(
+  // NVPTX: cir.call @__nv_nanf
+  cir.func dso_local @neg_nv_nanf(%s: !cir.ptr<!cir.int<s, 8>>) -> !f32 {
+    %r = cir.call @__nv_nanf(%s) : (!cir.ptr<!cir.int<s, 8>>) -> !f32
+    cir.return %r : !f32
+  }
+}

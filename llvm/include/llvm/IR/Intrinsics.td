@@ -2613,6 +2613,19 @@ def int_icall_branch_funnel : DefaultAttrsIntrinsic<[], [llvm_vararg_ty], []>;
 def int_load_relative: DefaultAttrsIntrinsic<[llvm_ptr_ty], [llvm_ptr_ty, llvm_anyint_ty],
                                  [IntrReadMem, IntrArgMemOnly]>;
 
+// The read of `typeid` of a polymorphic object: the std::type_info address,
+// read from below the address point of the vtable pointer in operand 0. Operand
+// 1 is the mangled type name (_ZTS...) of the operand's static type. Operand 2
+// is true for the relative vtable layout, where the slot holds the 32-bit
+// offset of an RTTI proxy from the address point. Clang emits this instead of
+// the plain load under -fmark-polymorphic-typeid, so that whole-program passes
+// can tell a typeid from other loads; code generation lowers it to the plain
+// load.
+def int_typeid_load : DefaultAttrsIntrinsic<[llvm_ptr_ty],
+                                            [llvm_ptr_ty, llvm_metadata_ty,
+                                             llvm_i1_ty],
+                                            [IntrReadMem, ImmArg<ArgIndex<2>>]>;
+
 def int_asan_check_memaccess :
   Intrinsic<[],[llvm_ptr_ty, llvm_i32_ty], [ImmArg<ArgIndex<1>>]>;
 

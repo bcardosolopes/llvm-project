@@ -1,0 +1,265 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-peephole{fold-nots=true narrow-compares=true}))' -o %t.cir
+// RUN: FileCheck %s --input-file=%t.cir
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-peephole{fold-nots=true narrow-compares=true}))' -mlir-pass-statistics -o /dev/null 2>&1 | FileCheck %s --check-prefix=STATS
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-peephole{fold-nots=true narrow-compares=true}),cir-hoist-allocas,cir-flatten-cfg)' --verify-each -o /dev/null
+// RUN: cir-opt %s -cir-peephole -o %t.off.cir
+// RUN: FileCheck %s --input-file=%t.off.cir --check-prefix=OFF
+
+!s8i = !cir.int<s, 8>
+!s16i = !cir.int<s, 16>
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!u32i = !cir.int<u, 32>
+
+module {
+  cir.func private @f()
+  cir.func private @g()
+  cir.func private @useb(!cir.bool)
+
+  // A not of a compare with no other use becomes the inverse compare.
+  // CHECK-LABEL: cir.func @not_of_cmp(
+  // CHECK-NEXT:    %[[C:.*]] = cir.cmp(ge, %arg0, %arg1) : !s32i, !cir.bool
+  // CHECK-NEXT:    cir.return %[[C]]
+  // OFF-LABEL: cir.func @not_of_cmp(
+  // OFF:         cir.unary(not
+  cir.func @not_of_cmp(%a: !s32i, %b: !s32i) -> !cir.bool {
+    %c = cir.cmp(lt, %a, %b) : !s32i, !cir.bool
+    %n = cir.unary(not, %c) : !cir.bool, !cir.bool
+    cir.return %n : !cir.bool
+  }
+
+  // Pointers invert too; the other kinds pair up.
+  // CHECK-LABEL: cir.func @not_of_cmps(
+  // CHECK-NEXT:    %[[A:.*]] = cir.cmp(ne, %arg0, %arg1) : !cir.ptr<!s32i>, !cir.bool
+  // CHECK-NEXT:    cir.call @useb(%[[A]])
+  // CHECK-NEXT:    %[[B:.*]] = cir.cmp(le, %arg2, %arg3) : !u32i, !cir.bool
+  // CHECK-NEXT:    cir.call @useb(%[[B]])
+  // CHECK-NEXT:    %[[C:.*]] = cir.cmp(lt, %arg2, %arg3) : !u32i, !cir.bool
+  // CHECK-NEXT:    cir.call @useb(%[[C]])
+  cir.func @not_of_cmps(%p: !cir.ptr<!s32i>, %q: !cir.ptr<!s32i>, %a: !u32i,
+                        %b: !u32i) {
+    %0 = cir.cmp(eq, %p, %q) : !cir.ptr<!s32i>, !cir.bool
+    %1 = cir.unary(not, %0) : !cir.bool, !cir.bool
+    cir.call @useb(%1) : (!cir.bool) -> ()
+    %2 = cir.cmp(gt, %a, %b) : !u32i, !cir.bool
+    %3 = cir.unary(not, %2) : !cir.bool, !cir.bool
+    cir.call @useb(%3) : (!cir.bool) -> ()
+    %4 = cir.cmp(ge, %a, %b) : !u32i, !cir.bool
+    %5 = cir.unary(not, %4) : !cir.bool, !cir.bool
+    cir.call @useb(%5) : (!cir.bool) -> ()
+    cir.return
+  }
+
+  // A floating-point compare stays: both orders are false for NaN. So does
+  // a compare with another use.
+  // CHECK-LABEL: cir.func @not_kept(
+  // CHECK:         cir.cmp(lt, %arg0, %arg1) : !cir.double, !cir.bool
+  // CHECK:         cir.unary(not
+  // CHECK:         %[[C:.*]] = cir.cmp(eq, %arg2, %arg3) : !s32i, !cir.bool
+  // CHECK:         cir.unary(not, %[[C]])
+  // CHECK:         cir.call @useb(%[[C]])
+  cir.func @not_kept(%x: !cir.double, %y: !cir.double, %a: !s32i, %b: !s32i) {
+    %0 = cir.cmp(lt, %x, %y) : !cir.double, !cir.bool
+    %1 = cir.unary(not, %0) : !cir.bool, !cir.bool
+    cir.call @useb(%1) : (!cir.bool) -> ()
+    %2 = cir.cmp(eq, %a, %b) : !s32i, !cir.bool
+    %3 = cir.unary(not, %2) : !cir.bool, !cir.bool
+    cir.call @useb(%3) : (!cir.bool) -> ()
+    cir.call @useb(%2) : (!cir.bool) -> ()
+    cir.return
+  }
+
+  // An if on a not takes the not's operand and swaps its regions.
+  // CHECK-LABEL: cir.func @if_not(
+  // CHECK-NEXT:    cir.if %arg0 {
+  // CHECK-NEXT:      cir.call @g()
+  // CHECK-NEXT:    } else {
+  // CHECK-NEXT:      cir.call @f()
+  // CHECK-NEXT:    }
+  // CHECK-NEXT:    cir.return
+  cir.func @if_not(%c: !cir.bool) {
+    %n = cir.unary(not, %c) : !cir.bool, !cir.bool
+    cir.if %n {
+      cir.call @f() : () -> ()
+    } else {
+      cir.call @g() : () -> ()
+    }
+    cir.return
+  }
+
+  // Without an else, the then becomes empty.
+  // CHECK-LABEL: cir.func @if_not_no_else(
+  // CHECK-NEXT:    cir.if %arg0 {
+  // CHECK-NEXT:    } else {
+  // CHECK-NEXT:      cir.call @f()
+  // CHECK-NEXT:    }
+  // CHECK-NEXT:    cir.return
+  cir.func @if_not_no_else(%c: !cir.bool) {
+    %n = cir.unary(not, %c) : !cir.bool, !cir.bool
+    cir.if %n {
+      cir.call @f() : () -> ()
+    }
+    cir.return
+  }
+
+  // An if with results swaps its yields with its regions.
+  // CHECK-LABEL: cir.func @if_not_results(
+  // CHECK:         %[[R:.*]] = cir.if %arg0 -> !s32i {
+  // CHECK-NEXT:      cir.call @g()
+  // CHECK-NEXT:      cir.yield %arg2 : !s32i
+  // CHECK-NEXT:    } else {
+  // CHECK-NEXT:      cir.call @f()
+  // CHECK-NEXT:      cir.yield %arg1 : !s32i
+  // CHECK-NEXT:    }
+  cir.func @if_not_results(%c: !cir.bool, %a: !s32i, %b: !s32i) -> !s32i {
+    %n = cir.unary(not, %c) : !cir.bool, !cir.bool
+    %r = cir.if %n -> !s32i {
+      cir.call @f() : () -> ()
+      cir.yield %a : !s32i
+    } else {
+      cir.call @g() : () -> ()
+      cir.yield %b : !s32i
+    }
+    cir.return %r : !s32i
+  }
+
+  // A ternary and a select on a not swap too.
+  // CHECK-LABEL: cir.func @ternary_select_not(
+  // CHECK:         cir.ternary(%arg0, true {
+  // CHECK-NEXT:      cir.call @g()
+  // CHECK-NEXT:      cir.yield %arg2 : !s32i
+  // CHECK-NEXT:    }, false {
+  // CHECK-NEXT:      cir.call @f()
+  // CHECK-NEXT:      cir.yield %arg1 : !s32i
+  // CHECK:         cir.select if %arg0 then %arg2 else %arg1
+  cir.func @ternary_select_not(%c: !cir.bool, %a: !s32i, %b: !s32i) -> !s32i {
+    %n = cir.unary(not, %c) : !cir.bool, !cir.bool
+    %t = cir.ternary(%n, true {
+      cir.call @f() : () -> ()
+      cir.yield %a : !s32i
+    }, false {
+      cir.call @g() : () -> ()
+      cir.yield %b : !s32i
+    }) : (!cir.bool) -> !s32i
+    %s = cir.select if %n then %a else %b : (!cir.bool, !s32i, !s32i) -> !s32i
+    %r = cir.binop(add, %t, %s) : !s32i
+    cir.return %r : !s32i
+  }
+
+  // Two values widened from one type compare on it: a zero extension keeps
+  // both orders; a sign extension keeps the signed order.
+  // CHECK-LABEL: cir.func @narrow(
+  // CHECK-NEXT:    %[[A:.*]] = cir.cmp(lt, %arg0, %arg1) : !u8i, !cir.bool
+  // CHECK-NEXT:    cir.call @useb(%[[A]])
+  // CHECK-NEXT:    %[[B:.*]] = cir.cmp(gt, %arg2, %arg3) : !s8i, !cir.bool
+  // CHECK-NEXT:    cir.call @useb(%[[B]])
+  // CHECK-NEXT:    %[[C:.*]] = cir.cmp(eq, %arg2, %arg3) : !s8i, !cir.bool
+  // CHECK-NEXT:    cir.call @useb(%[[C]])
+  // OFF-LABEL: cir.func @narrow(
+  // OFF:         cir.cmp(lt, %{{.*}}, %{{.*}}) : !s32i, !cir.bool
+  cir.func @narrow(%a: !u8i, %b: !u8i, %c: !s8i, %d: !s8i) {
+    %0 = cir.cast integral %a : !u8i -> !s32i
+    %1 = cir.cast integral %b : !u8i -> !s32i
+    %2 = cir.cmp(lt, %0, %1) : !s32i, !cir.bool
+    cir.call @useb(%2) : (!cir.bool) -> ()
+    %3 = cir.cast integral %c : !s8i -> !s32i
+    %4 = cir.cast integral %d : !s8i -> !s32i
+    %5 = cir.cmp(gt, %3, %4) : !s32i, !cir.bool
+    cir.call @useb(%5) : (!cir.bool) -> ()
+    %6 = cir.cast integral %c : !s8i -> !u32i
+    %7 = cir.cast integral %d : !s8i -> !u32i
+    %8 = cir.cmp(eq, %6, %7) : !u32i, !cir.bool
+    cir.call @useb(%8) : (!cir.bool) -> ()
+    cir.return
+  }
+
+  // A sign extension to an unsigned type keeps only equality; different
+  // source types stay.
+  // CHECK-LABEL: cir.func @narrow_kept(
+  // CHECK:         cir.cmp(lt, %{{.*}}, %{{.*}}) : !u32i, !cir.bool
+  // CHECK:         cir.cmp(eq, %{{.*}}, %{{.*}}) : !s32i, !cir.bool
+  cir.func @narrow_kept(%c: !s8i, %d: !s8i, %e: !s16i) {
+    %0 = cir.cast integral %c : !s8i -> !u32i
+    %1 = cir.cast integral %d : !s8i -> !u32i
+    %2 = cir.cmp(lt, %0, %1) : !u32i, !cir.bool
+    cir.call @useb(%2) : (!cir.bool) -> ()
+    %3 = cir.cast integral %c : !s8i -> !s32i
+    %4 = cir.cast integral %e : !s16i -> !s32i
+    %5 = cir.cmp(eq, %3, %4) : !s32i, !cir.bool
+    cir.call @useb(%5) : (!cir.bool) -> ()
+    cir.return
+  }
+
+  // A constant the narrow type holds narrows with the value; one it does
+  // not hold stays.
+  // CHECK-LABEL: cir.func @narrow_constant(
+  // CHECK:         %[[K:.*]] = cir.const #cir.int<-3> : !s8i
+  // CHECK-NEXT:    cir.cmp(lt, %arg0, %[[K]]) : !s8i, !cir.bool
+  // CHECK:         %[[M:.*]] = cir.const #cir.int<200> : !u8i
+  // CHECK-NEXT:    cir.cmp(eq, %arg1, %[[M]]) : !u8i, !cir.bool
+  // CHECK:         cir.cmp(eq, %{{.*}}, %{{.*}}) : !s32i, !cir.bool
+  cir.func @narrow_constant(%c: !s8i, %u: !u8i) {
+    %k = cir.const #cir.int<-3> : !s32i
+    %m = cir.const #cir.int<200> : !s32i
+    %big = cir.const #cir.int<300> : !s32i
+    %0 = cir.cast integral %c : !s8i -> !s32i
+    %1 = cir.cmp(lt, %0, %k) : !s32i, !cir.bool
+    cir.call @useb(%1) : (!cir.bool) -> ()
+    %2 = cir.cast integral %u : !u8i -> !s32i
+    %3 = cir.cmp(eq, %2, %m) : !s32i, !cir.bool
+    cir.call @useb(%3) : (!cir.bool) -> ()
+    %4 = cir.cmp(eq, %2, %big) : !s32i, !cir.bool
+    cir.call @useb(%4) : (!cir.bool) -> ()
+    cir.return
+  }
+
+  // Equality of two bool_to_int casts is equality of the booleans.
+  // CHECK-LABEL: cir.func @bools(
+  // CHECK-NEXT:    %[[E:.*]] = cir.cmp(ne, %arg0, %arg1) : !cir.bool, !cir.bool
+  // CHECK-NEXT:    cir.return %[[E]]
+  cir.func @bools(%a: !cir.bool, %b: !cir.bool) -> !cir.bool {
+    %0 = cir.cast bool_to_int %a : !cir.bool -> !s32i
+    %1 = cir.cast bool_to_int %b : !cir.bool -> !s32i
+    %2 = cir.cmp(ne, %0, %1) : !s32i, !cir.bool
+    cir.return %2 : !cir.bool
+  }
+
+  // Branch weights follow the regions they belong to (UBSan's checks weight
+  // the handler's branch as unlikely), in both of the forms CIRGen writes.
+  // CHECK-LABEL: cir.func @not_weighted(
+  // CHECK:         cir.if %arg0 {
+  // CHECK-NEXT:      cir.call @g()
+  // CHECK:         } else {
+  // CHECK-NEXT:      cir.call @f()
+  // CHECK:         } {cir.branch_weights = [1 : i32, 1048575 : i32]}
+  // CHECK:         cir.if %arg0 {
+  // CHECK-NEXT:      cir.call @g()
+  // CHECK:         } else {
+  // CHECK-NEXT:      cir.call @f()
+  // CHECK:         } {cir.branch_weights = array<i32: 1, 1048575>}
+  // CHECK:         cir.if %arg0 {
+  // CHECK-NEXT:    } else {
+  // CHECK-NEXT:      cir.call @f()
+  // CHECK:         } {cir.branch_weights = [1 : i32, 1048575 : i32]}
+  cir.func @not_weighted(%b: !cir.bool) {
+    %n = cir.unary(not, %b) : !cir.bool, !cir.bool
+    cir.if %n {
+      cir.call @f() : () -> ()
+    } else {
+      cir.call @g() : () -> ()
+    } {cir.branch_weights = [1048575 : i32, 1 : i32]}
+    cir.if %n {
+      cir.call @f() : () -> ()
+    } else {
+      cir.call @g() : () -> ()
+    } {cir.branch_weights = array<i32: 1048575, 1>}
+    cir.if %n {
+      cir.call @f() : () -> ()
+    } {cir.branch_weights = [1048575 : i32, 1 : i32]}
+    cir.return
+  }
+
+}
+
+// STATS: 6 compares-narrowed
+// STATS: 12 nots-folded

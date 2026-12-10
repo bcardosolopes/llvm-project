@@ -26,6 +26,7 @@
 #include "mlir/Support/InterfaceSupport.h"
 #include "llvm/ADT/BitmaskEnum.h"
 #include "llvm/ADT/PointerUnion.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/PointerLikeTypeTraits.h"
@@ -522,6 +523,21 @@ inline llvm::hash_code hash_value(OperationName arg) {
 /// should only be used by things like the AsmPrinter and other things that need
 /// to be parameterized by generic operation hooks. Most user code should use
 /// the concrete operation types.
+/// Whether an operation's properties give its inherent attributes the names
+/// the registered operation keeps (OperationName::getAttributeNames) instead
+/// of a StringAttr made from each name on every call: the same attributes,
+/// without the uniquer. Off by default; a client sets it before any thread
+/// uses a context, and never changes it.
+extern bool cachedInherentAttrNames;
+namespace detail {
+template <typename ConcreteOp>
+using PopulateInherentAttrsByName =
+    decltype(ConcreteOp::populateInherentAttrsByName(
+        std::declval<OperationName>(),
+        std::declval<ConcreteOp>().getProperties(),
+        std::declval<NamedAttrList &>()));
+} // namespace detail
+
 class RegisteredOperationName : public OperationName {
 public:
   /// Implementation of the InterfaceConcept for operation APIs that forwarded
@@ -588,6 +604,13 @@ public:
     void populateInherentAttrs(Operation *op, NamedAttrList &attrs) final {
       if constexpr (hasProperties) {
         auto concreteOp = cast<ConcreteOp>(op);
+        if constexpr (llvm::is_detected<detail::PopulateInherentAttrsByName,
+                                        ConcreteOp>::value)
+          if (cachedInherentAttrNames) {
+            ConcreteOp::populateInherentAttrsByName(
+                concreteOp->getName(), concreteOp.getProperties(), attrs);
+            return;
+          }
         ConcreteOp::populateInherentAttrs(concreteOp->getContext(),
                                           concreteOp.getProperties(), attrs);
       }
@@ -1214,6 +1237,9 @@ public:
   /// Do not verify the operation when using custom operation printers.
   OpPrintingFlags &assumeVerified(bool enable = true);
 
+  /// Always use aliases even for non top-level ops.
+  OpPrintingFlags &alwaysUseAliases(bool enable = true);
+
   /// Use local scope when printing the operation. This allows for using the
   /// printer in a more localized and thread-safe setting, but may not
   /// necessarily be identical to what the IR will look like when dumping
@@ -1260,6 +1286,9 @@ public:
   /// Return if operation verification should be skipped.
   bool shouldAssumeVerified() const;
 
+  /// Return if aliases should always be used.
+  bool shouldAlwaysUseAliases() const;
+
   /// Return if the printer should use local scope when dumping the IR.
   bool shouldUseLocalScope() const;
 
@@ -1297,6 +1326,9 @@ private:
 
   /// Skip operation verification.
   bool assumeVerifiedFlag : 1;
+
+  /// Always use aliases even for non top-level ops.
+  bool alwaysUseAliasesFlag : 1;
 
   /// Print operations with numberings local to the current operation.
   bool printLocalScope : 1;

@@ -1,0 +1,33 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-generic-canonicalize))' -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: sed -e '/cir.debug/d' -e '/#cir.poison/d' %t.g.cir | cir-opt -o %t.g.stripped
+// RUN: sed -e '/cir.debug/d' %s \
+// RUN:   | cir-opt -pass-pipeline='builtin.module(cir.func(cir-generic-canonicalize))' -o %t.n.cir
+// RUN: diff %t.g.stripped %t.n.cir
+//
+// In a function with a label, cir-generic-canonicalize runs MLIR's driver on
+// a list of ops that leaves out the ops of a block only a goto reaches, so a
+// dead op there stays. With -g, an op there that only a debug value uses
+// stays too: erasing it would change the code (here, a global's last
+// reference), as in the Hermes interpreter.
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.global "private" internal @g = #cir.int<0> : !s32i
+
+  // CHECK-LABEL: cir.func @unlisted_debug_only(
+  // CHECK:         cir.label "L"
+  // CHECK-NEXT:    %[[P:.*]] = cir.get_global @g
+  // CHECK-NEXT:    cir.debug.value %[[P]] {varInfo = "p"}
+  cir.func @unlisted_debug_only(%c: !cir.bool) {
+    cir.if %c {
+      cir.goto "L"
+    }
+    cir.return
+  ^bb1:
+    cir.label "L"
+    %p = cir.get_global @g : !cir.ptr<!s32i>
+    cir.debug.value %p {varInfo = "p"} : !cir.ptr<!s32i>
+    cir.return
+  }
+}

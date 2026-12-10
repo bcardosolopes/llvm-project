@@ -1,0 +1,53 @@
+// The copy->move half of cir-move-opt resolves special members from the IR.
+//
+// It used to resolve them through cir::FuncOp::getAstAttr() -- an opaque
+// pointer into the clang AST that is never printed and never parsed, so it
+// exists only while the pass runs in-process with a live ASTContext. Fed the
+// *identical* module, `cir-opt --cir-move-opt` classified every call as "not a
+// copy", dropped the candidate before any counter or remark was reached, and
+// silently did nothing. Three consequences, all of which this test now pins
+// the fix for:
+//   1. copy->move had no IR-level test coverage and could not get any.
+//   2. Its silent-drop path emitted no missed remark and bumped no counter, so
+//      -fclangir-opt-evaluate-only and OpportunityScan under-reported it.
+//   3. It could not run in any pipeline not in-process with the AST.
+//
+// The facts it needs were already present in round-trippable form: the
+// `special_member<#cir.cxx_assign<!rec_P, copy|move>>` attributes below, which
+// the dead-moved-from-dtor half of this very pass has always used exclusively
+// (see isMoveConstructor / isSameRecordType). isCopy() and getMoveFuncFor()
+// now read the same attributes, so this file exercises the transform end to
+// end with no AST in sight.
+
+// RUN: cir-opt %s --cir-move-opt='copy-to-move=true' -cir-move-opt-require-equivalence=false -o - | FileCheck %s
+
+!s32i = !cir.int<s, 32>
+!rec_P = !cir.record<struct "P" {!s32i}>
+
+module {
+  // Defined: a copy with no body here could keep its source's address.
+  cir.func linkonce_odr @_ZN1PaSERKS_(%arg0: !cir.ptr<!rec_P>,
+                                      %arg1: !cir.ptr<!rec_P>)
+    -> !cir.ptr<!rec_P> special_member<#cir.cxx_assign<!rec_P, copy>> {
+    cir.return %arg0 : !cir.ptr<!rec_P>
+  }
+  cir.func private @_ZN1PaSEOS_(!cir.ptr<!rec_P>, !cir.ptr<!rec_P>)
+    -> !cir.ptr<!rec_P> special_member<#cir.cxx_assign<!rec_P, move>>
+
+  // This is the one shape the pass does fire on when it is driven from clang
+  // with an AST attached (see move-opt-escape-limits.cpp): no user
+  // constructor, no destructor, no method call, source dead after the copy.
+  cir.func @fires() {
+    // CHECK-LABEL: cir.func @fires()
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["a"] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["b"] {alignment = 4 : i64}
+    %2 = cir.const #cir.int<7> : !s32i
+    %3 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store align(4) %2, %3 : !s32i, !cir.ptr<!s32i>
+    // CHECK: cir.call @_ZN1PaSEOS_(
+    // CHECK-NOT: cir.call @_ZN1PaSERKS_(
+    %4 = cir.call @_ZN1PaSERKS_(%1, %0)
+      : (!cir.ptr<!rec_P>, !cir.ptr<!rec_P>) -> !cir.ptr<!rec_P>
+    cir.return
+  }
+}

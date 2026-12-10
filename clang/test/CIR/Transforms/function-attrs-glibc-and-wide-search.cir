@@ -1,0 +1,111 @@
+// RUN: split-file %s %t
+// RUN: cir-opt %t/pos.cir --cir-function-attrs -o %t/pos.out.cir
+// RUN: FileCheck %s --input-file=%t/pos.out.cir --check-prefix=CIR
+// RUN: cir-translate --cir-to-llvmir %t/pos.out.cir -o %t/pos.out.ll
+// RUN: FileCheck %s --input-file=%t/pos.out.ll --check-prefix=LLVM
+// RUN: cir-opt %t/neg.cir --cir-function-attrs -o %t/neg.out.cir
+// RUN: FileCheck %s --input-file=%t/neg.out.cir --check-prefix=NEG
+//
+// Verifies `FunctionAttrsPass` stamps `memory(argmem: read)`, `nothrow`,
+// `willreturn`, `nofree`, `nosync`, `norecurse`, `nocallback`, `cir.readonly`,
+// and non-returned `cir.noescape` on locale-independent C/POSIX/GNU byte and
+// wide-string search/compare helpers (`memmem`, `rawmemchr`, `strchrnul`,
+// `strverscmp`, `wcsnlen`, `wcscmp`, `wcsncmp`, `wmemcmp`, `wcsspn`, `wcscspn`,
+// `wcschr`, `wcsrchr`, `wmemchr`, `wcsstr`, `wcspbrk`), while preserving
+// `-fno-builtin-*` and never stamping `noescape` on returned pointer arg 0.
+
+//--- pos.cir
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!u64i = !cir.int<u, 64>
+!void = !cir.void
+
+// CIR-DAG: #[[RNONE:.*]] = #cir<extra({memory = array<i32: 0, 0, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+// CIR-DAG: #[[ARGRD:.*]] = #cir<extra({memory = array<i32: 0, 1, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+
+module {
+  // CIR: cir.func private @memmem(!cir.ptr<!void> {cir.readonly}, !u64i, !cir.ptr<!void> {cir.noescape, cir.readonly}, !u64i) -> !cir.ptr<!void> extra(#[[ARGRD]])
+  cir.func private @memmem(!cir.ptr<!void>, !u64i, !cir.ptr<!void>, !u64i) -> !cir.ptr<!void>
+
+  // CIR: cir.func private @rawmemchr(!cir.ptr<!void> {cir.readonly}, !s32i) -> !cir.ptr<!void> extra(#[[ARGRD]])
+  cir.func private @rawmemchr(!cir.ptr<!void>, !s32i) -> !cir.ptr<!void>
+
+  // CIR: cir.func private @strchrnul(!cir.ptr<!s8i> {cir.readonly}, !s32i) -> !cir.ptr<!s8i> extra(#[[ARGRD]])
+  cir.func private @strchrnul(!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+
+  // CIR: cir.func private @wcschr(!cir.ptr<!s32i> {cir.readonly}, !s32i) -> !cir.ptr<!s32i> extra(#[[ARGRD]])
+  cir.func private @wcschr(!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+
+  // CIR: cir.func private @wcsrchr(!cir.ptr<!s32i> {cir.readonly}, !s32i) -> !cir.ptr<!s32i> extra(#[[ARGRD]])
+  cir.func private @wcsrchr(!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+
+  // CIR: cir.func private @wmemchr(!cir.ptr<!s32i> {cir.readonly}, !s32i, !u64i) -> !cir.ptr<!s32i> extra(#[[ARGRD]])
+  cir.func private @wmemchr(!cir.ptr<!s32i>, !s32i, !u64i) -> !cir.ptr<!s32i>
+
+  // CIR: cir.func private @wcsstr(!cir.ptr<!s32i> {cir.readonly}, !cir.ptr<!s32i> {cir.noescape, cir.readonly}) -> !cir.ptr<!s32i> extra(#[[ARGRD]])
+  cir.func private @wcsstr(!cir.ptr<!s32i>, !cir.ptr<!s32i>) -> !cir.ptr<!s32i>
+
+  // CIR: cir.func private @wcspbrk(!cir.ptr<!s32i> {cir.readonly}, !cir.ptr<!s32i> {cir.noescape, cir.readonly}) -> !cir.ptr<!s32i> extra(#[[ARGRD]])
+  cir.func private @wcspbrk(!cir.ptr<!s32i>, !cir.ptr<!s32i>) -> !cir.ptr<!s32i>
+
+  // CIR: cir.func private @wcsnlen(!cir.ptr<!s32i> {cir.noescape, cir.readonly}, !u64i) -> !u64i extra(#[[ARGRD]])
+  cir.func private @wcsnlen(!cir.ptr<!s32i>, !u64i) -> !u64i
+
+  // CIR: cir.func private @wcscmp(!cir.ptr<!s32i> {cir.noescape, cir.readonly}, !cir.ptr<!s32i> {cir.noescape, cir.readonly}) -> !s32i extra(#[[ARGRD]])
+  cir.func private @wcscmp(!cir.ptr<!s32i>, !cir.ptr<!s32i>) -> !s32i
+
+  // CIR: cir.func private @strverscmp(!cir.ptr<!s8i> {cir.noescape, cir.readonly}, !cir.ptr<!s8i> {cir.noescape, cir.readonly}) -> !s32i extra(#[[ARGRD]])
+  cir.func private @strverscmp(!cir.ptr<!s8i>, !cir.ptr<!s8i>) -> !s32i
+
+  // CIR: cir.func private @wcsspn(!cir.ptr<!s32i> {cir.noescape, cir.readonly}, !cir.ptr<!s32i> {cir.noescape, cir.readonly}) -> !u64i extra(#[[ARGRD]])
+  cir.func private @wcsspn(!cir.ptr<!s32i>, !cir.ptr<!s32i>) -> !u64i
+
+  // CIR: cir.func private @wcscspn(!cir.ptr<!s32i> {cir.noescape, cir.readonly}, !cir.ptr<!s32i> {cir.noescape, cir.readonly}) -> !u64i extra(#[[ARGRD]])
+  cir.func private @wcscspn(!cir.ptr<!s32i>, !cir.ptr<!s32i>) -> !u64i
+
+  // CIR: cir.func private @wmemcmp(!cir.ptr<!s32i> {cir.noescape, cir.readonly}, !cir.ptr<!s32i> {cir.noescape, cir.readonly}, !u64i) -> !s32i extra(#[[ARGRD]])
+  cir.func private @wmemcmp(!cir.ptr<!s32i>, !cir.ptr<!s32i>, !u64i) -> !s32i
+
+  // CIR: cir.func private @wcsncmp(!cir.ptr<!s32i> {cir.noescape, cir.readonly}, !cir.ptr<!s32i> {cir.noescape, cir.readonly}, !u64i) -> !s32i extra(#[[ARGRD]])
+  cir.func private @wcsncmp(!cir.ptr<!s32i>, !cir.ptr<!s32i>, !u64i) -> !s32i
+
+  // CIR: cir.func private @index(!cir.ptr<!s8i> {cir.readonly}, !s32i) -> !cir.ptr<!s8i> extra(#[[ARGRD]])
+  cir.func private @index(!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+
+  // CIR: cir.func private @rindex(!cir.ptr<!s8i> {cir.readonly}, !s32i) -> !cir.ptr<!s8i> extra(#[[ARGRD]])
+  cir.func private @rindex(!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+
+  // CIR: cir.func private @wcschrnul(!cir.ptr<!s32i> {cir.readonly}, !s32i) -> !cir.ptr<!s32i> extra(#[[ARGRD]])
+  cir.func private @wcschrnul(!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+
+  // CIR: cir.func private @imaxabs(!s64i) -> !s64i extra(#[[RNONE]])
+  cir.func private @imaxabs(!s64i) -> !s64i
+}
+
+// LLVM: declare {{.*}}ptr @memmem(ptr readonly, i64, ptr readonly captures(none), i64) #[[ATTR:[0-9]+]]
+// LLVM: declare {{.*}}i32 @strverscmp(ptr readonly captures(none), ptr readonly captures(none)) #[[ATTR]]
+// LLVM: declare {{.*}}i32 @wmemcmp(ptr readonly captures(none), ptr readonly captures(none), i64) #[[ATTR]]
+// LLVM: attributes #[[ATTR]] = { {{.*}}nofree {{.*}}norecurse {{.*}}nosync {{.*}}nounwind {{.*}}willreturn memory(argmem: read) }
+
+//--- neg.cir
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!u64i = !cir.int<u, 64>
+!void = !cir.void
+#no_mm = #cir<extra({"no-builtin-memmem"})>
+
+module {
+  // `-fno-builtin-memmem` -> untouched.
+  // NEG: cir.func private @memmem(!cir.ptr<!void>, !u64i, !cir.ptr<!void>, !u64i) -> !cir.ptr<!void>{{$}}
+  cir.func private @memmem(!cir.ptr<!void>, !u64i, !cir.ptr<!void>, !u64i) -> !cir.ptr<!void>
+
+  // Mismatched length widths on `wcsnlen` -> untouched.
+  // NEG: cir.func private @wcsnlen(!cir.ptr<!s32i>, !u32i) -> !u64i{{$}}
+  cir.func private @wcsnlen(!cir.ptr<!s32i>, !u32i) -> !u64i
+
+  cir.func dso_local @disable_mm(%a: !cir.ptr<!void>, %n: !u64i) -> !cir.ptr<!void> extra(#no_mm) {
+    %r = cir.call @memmem(%a, %n, %a, %n) : (!cir.ptr<!void>, !u64i, !cir.ptr<!void>, !u64i) -> !cir.ptr<!void>
+    cir.return %r : !cir.ptr<!void>
+  }
+}

@@ -1,0 +1,88 @@
+// RUN: cir-translate --cir-to-llvmir %s -o - | FileCheck %s
+//
+// A record returned through memory and passed `byval`: the argument
+// temporary's lifetime starts before the first call writes into it.
+
+!s64i = !cir.int<s, 64>
+!rec_Big = !cir.record<struct "Big" {!s64i, !s64i, !s64i}>
+module attributes {cir.triple = "x86_64-unknown-linux-gnu", cir.opt_info = #cir.opt_info<level = 2, size = 0>, cir.lang = #cir.lang<c>, cir.stage = "cir-prepare"} {
+  cir.func private @cons(!rec_Big)
+  cir.func private @prod() -> !rec_Big
+
+  // CHECK-LABEL: define void @f()
+  // CHECK:         %[[T:.*]] = alloca %struct.Big
+  // CHECK-NEXT:    call void @llvm.lifetime.start.p0(ptr %[[T]])
+  // CHECK-NEXT:    call void @prod(ptr {{.*}}sret(%struct.Big) {{.*}}%[[T]])
+  // CHECK-NEXT:    call void @cons(ptr {{.*}}byval(%struct.Big) {{.*}}%[[T]])
+  // CHECK-NEXT:    call void @llvm.lifetime.end.p0(ptr %[[T]])
+  cir.func @f() {
+    %0 = cir.call @prod() : () -> !rec_Big
+    cir.call @cons(%0) : (!rec_Big) -> ()
+    cir.return
+  }
+
+  // Storage that is already live at the producing call keeps its earlier
+  // value: the second start is not moved before the scope that reads that
+  // value, and `prod` writes into its own temporary.
+  // CHECK-LABEL: define void @live_before(
+  // CHECK:         call void @llvm.lifetime.start.p0(ptr %[[X:[0-9]+]])
+  // CHECK-NEXT:    call void @llvm.memcpy{{.*}}(ptr %[[X]], ptr %0,
+  // CHECK-NEXT:    call void @cons(ptr {{.*}}%[[X]])
+  // CHECK-NEXT:    call void @prod(ptr {{.*}}sret(%struct.Big) align 8 %[[R:[0-9]+]])
+  // CHECK-NEXT:    %[[V:[0-9]+]] = load %struct.Big, ptr %[[R]]
+  // CHECK-NEXT:    store %struct.Big %[[V]], ptr %[[X]]
+  // CHECK-NEXT:    br label
+  // CHECK-EMPTY:
+  // CHECK-NEXT:  {{[0-9]+}}:
+  // CHECK-NEXT:    call void @llvm.lifetime.start.p0(ptr %[[X]])
+  cir.func @live_before(%p: !cir.ptr<!rec_Big>) {
+    %x = cir.alloca !rec_Big, !cir.ptr<!rec_Big>, ["x"] {alignment = 8 : i64}
+    cir.lifetime.start %x : !cir.ptr<!rec_Big>
+    cir.copy %p to %x : !cir.ptr<!rec_Big>
+    cir.scope {
+      %v = cir.load %x : !cir.ptr<!rec_Big>, !rec_Big
+      cir.call @cons(%v) : (!rec_Big) -> ()
+      %0 = cir.call @prod() : () -> !rec_Big
+      cir.store %0, %x : !rec_Big, !cir.ptr<!rec_Big>
+    }
+    cir.lifetime.start %x : !cir.ptr<!rec_Big>
+    cir.copy %p to %x : !cir.ptr<!rec_Big>
+    %w = cir.load %x : !cir.ptr<!rec_Big>, !rec_Big
+    cir.call @cons(%w) : (!rec_Big) -> ()
+    cir.lifetime.end %x : !cir.ptr<!rec_Big>
+    cir.return
+  }
+
+  // The same with the first range's end inside the scope: the second start
+  // stays after the scope.
+  // CHECK-LABEL: define void @end_inside(
+  // CHECK:         call void @llvm.lifetime.start.p0(ptr %[[X:[0-9]+]])
+  // CHECK-NEXT:    call void @llvm.memcpy{{.*}}(ptr %[[X]], ptr %0,
+  // CHECK-NEXT:    call void @cons(ptr {{.*}}%[[X]])
+  // CHECK-NEXT:    call void @prod(ptr {{.*}}sret(%struct.Big) align 8 %[[R:[0-9]+]])
+  // CHECK-NEXT:    %[[V:[0-9]+]] = load %struct.Big, ptr %[[R]]
+  // CHECK-NEXT:    store %struct.Big %[[V]], ptr %[[X]]
+  // CHECK-NEXT:    call void @llvm.lifetime.end.p0(ptr %[[X]])
+  // CHECK-NEXT:    br label
+  // CHECK-EMPTY:
+  // CHECK-NEXT:  {{[0-9]+}}:
+  // CHECK-NEXT:    call void @llvm.lifetime.start.p0(ptr %[[X]])
+  cir.func @end_inside(%p: !cir.ptr<!rec_Big>) {
+    %x = cir.alloca !rec_Big, !cir.ptr<!rec_Big>, ["x"] {alignment = 8 : i64}
+    cir.lifetime.start %x : !cir.ptr<!rec_Big>
+    cir.copy %p to %x : !cir.ptr<!rec_Big>
+    cir.scope {
+      %v = cir.load %x : !cir.ptr<!rec_Big>, !rec_Big
+      cir.call @cons(%v) : (!rec_Big) -> ()
+      %0 = cir.call @prod() : () -> !rec_Big
+      cir.store %0, %x : !rec_Big, !cir.ptr<!rec_Big>
+      cir.lifetime.end %x : !cir.ptr<!rec_Big>
+    }
+    cir.lifetime.start %x : !cir.ptr<!rec_Big>
+    cir.copy %p to %x : !cir.ptr<!rec_Big>
+    %w = cir.load %x : !cir.ptr<!rec_Big>, !rec_Big
+    cir.call @cons(%w) : (!rec_Big) -> ()
+    cir.lifetime.end %x : !cir.ptr<!rec_Big>
+    cir.return
+  }
+}

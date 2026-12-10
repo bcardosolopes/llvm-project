@@ -1,0 +1,123 @@
+// RUN: split-file %s %t
+// RUN: cir-translate --cir-to-llvmir %t/aarch64.cir -o %t/aarch64.ll
+// RUN: opt -passes=verify -disable-output %t/aarch64.ll
+// RUN: FileCheck %s --check-prefix=A64 < %t/aarch64.ll
+// RUN: cir-translate --cir-to-llvmir %t/armv7.cir -o %t/armv7.ll
+// RUN: opt -passes=verify -disable-output %t/armv7.ll
+// RUN: FileCheck %s --check-prefix=ARM < %t/armv7.ll
+// RUN: cir-translate --cir-to-llvmir -cir-call-conv-report-moved-loads \
+// RUN:   %t/aarch64.cir -o /dev/null 2>&1 | FileCheck %s --check-prefix=A64-REP
+// RUN: cir-translate --cir-to-llvmir -cir-call-conv-report-moved-loads \
+// RUN:   %t/armv7.cir -o /dev/null 2>&1 | FileCheck %s --check-prefix=ARM-REP
+
+// A local aligned beyond its type (`alignas(32) T u = t; u.a = 5;`) that
+// would take over a record parameter's slot. Its accesses claim 32. A slot
+// CallConvLowering made (a record passed in registers) is raised to 32.
+// Memory the caller passed (aarch64 Indirect, armv7 `byval`) cannot be, so
+// the local stays its own, filled from it. Both when the parameter has
+// another use (`sink(t);`) and when the local's store is its only one. The
+// callees are declared last, so their calls are lowered after the prolog.
+
+// Each local kept because of its alignment is reported, with its alignment
+// and the caller memory's. A slot this lowering raises is not.
+// A64-REP-NOT: CIROVERALIGN{{.*}}inRegisters
+// A64-REP-DAG: CIROVERALIGN	inMemory	!cir.record<struct "B" {{.*}}>	32	8{{$}}
+// A64-REP-DAG: CIROVERALIGN	inMemoryOnlyUse	!cir.record<struct "B" {{.*}}>	64	8{{$}}
+// ARM-REP: CIROVERALIGN	byval	!cir.record<struct "H" {{.*}}>	32	4{{$}}
+// ARM-REP: CIROVERALIGN	byvalOnlyUse	!cir.record<struct "H" {{.*}}>	64	4{{$}}
+
+// A64-LABEL: define void @inRegisters([2 x i64] %0)
+// A64: %[[S:[0-9]+]] = alloca %struct.Q, i64 1, align 32
+// A64-NEXT: store [2 x i64] %0, ptr %[[S]]
+// A64: %[[A:.*]] = getelementptr inbounds nuw %struct.Q, ptr %[[S]], i32 0, i32 0
+// A64-NEXT: store i32 5, ptr %[[A]], align 32
+
+// A64-LABEL: define void @inMemory(ptr dead_on_return noundef %0)
+// A64: %[[U:[0-9]+]] = alloca %struct.B, i64 1, align 32
+// A64: call void @llvm.memcpy.p0.p0.i64(ptr align 32 %[[U]], ptr align {{[0-9]+}} %{{[0-9]+}}, i64 24, i1 false)
+// A64: %[[A:.*]] = getelementptr inbounds nuw %struct.B, ptr %[[U]], i32 0, i32 0
+// A64-NEXT: store i64 5, ptr %[[A]], align 32
+
+// A64-LABEL: define void @inMemoryOnlyUse(ptr dead_on_return noundef %0)
+// A64: %[[U:[0-9]+]] = alloca %struct.B, i64 1, align 64
+// A64: call void @llvm.memcpy.p0.p0.i64(ptr align 64 %[[U]], ptr align {{[0-9]+}} %{{[0-9]+}}, i64 24, i1 false)
+// A64: %[[A:.*]] = getelementptr inbounds nuw %struct.B, ptr %[[U]], i32 0, i32 0
+// A64-NEXT: store i64 5, ptr %[[A]], align 64
+
+// ARM-LABEL: define void @byval(ptr noundef byval(%struct.H) align 4 %0)
+// ARM: %[[U:[0-9]+]] = alloca %struct.H, i64 1, align 32
+// ARM: call void @llvm.memcpy.p0.p0.i{{32|64}}(ptr align 32 %[[U]], ptr align 4 %0, i{{32|64}} 72, i1 false)
+// ARM: %[[A:.*]] = getelementptr inbounds nuw %struct.H, ptr %[[U]], i32 0, i32 0
+// ARM-NEXT: store i32 5, ptr %[[A]], align 32
+
+// ARM-LABEL: define void @byvalOnlyUse(ptr noundef byval(%struct.H) align 4 %0)
+// ARM: %[[U:[0-9]+]] = alloca %struct.H, i64 1, align 64
+// ARM: call void @llvm.memcpy.p0.p0.i{{32|64}}(ptr align 64 %[[U]], ptr align 4 %0, i{{32|64}} 72, i1 false)
+// ARM: %[[A:.*]] = getelementptr inbounds nuw %struct.H, ptr %[[U]], i32 0, i32 0
+// ARM-NEXT: store i32 5, ptr %[[A]], align 64
+
+//--- aarch64.cir
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!rec_Q = !cir.record<struct "Q" {!s32i, !s32i, !s32i, !s32i}>
+!rec_B = !cir.record<struct "B" {!s64i, !s64i, !s64i}>
+module attributes {cir.triple = "aarch64-unknown-linux-android26",
+                   cir.stage = "cir-prepare",
+                   cir.target_abi = "aapcs",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func @inRegisters(%arg0: !rec_Q) {
+    %0 = cir.alloca !rec_Q, !cir.ptr<!rec_Q>, ["u", init] {alignment = 32 : i64}
+    cir.store align(32) %arg0, %0 : !rec_Q, !cir.ptr<!rec_Q>
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_Q> -> !cir.ptr<!s32i>
+    %2 = cir.const #cir.int<5> : !s32i
+    cir.store align(32) %2, %1 : !s32i, !cir.ptr<!s32i>
+    cir.call @sinkQ(%arg0) : (!rec_Q) -> ()
+    cir.return
+  }
+  cir.func @inMemory(%arg0: !rec_B) {
+    %0 = cir.alloca !rec_B, !cir.ptr<!rec_B>, ["u", init] {alignment = 32 : i64}
+    cir.store align(32) %arg0, %0 : !rec_B, !cir.ptr<!rec_B>
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_B> -> !cir.ptr<!s64i>
+    %2 = cir.const #cir.int<5> : !s64i
+    cir.store align(32) %2, %1 : !s64i, !cir.ptr<!s64i>
+    cir.call @sinkB(%arg0) : (!rec_B) -> ()
+    cir.return
+  }
+  cir.func @inMemoryOnlyUse(%arg0: !rec_B) {
+    %0 = cir.alloca !rec_B, !cir.ptr<!rec_B>, ["u", init] {alignment = 64 : i64}
+    cir.store align(64) %arg0, %0 : !rec_B, !cir.ptr<!rec_B>
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_B> -> !cir.ptr<!s64i>
+    %2 = cir.const #cir.int<5> : !s64i
+    cir.store align(64) %2, %1 : !s64i, !cir.ptr<!s64i>
+    cir.return
+  }
+  cir.func private @sinkQ(!rec_Q)
+  cir.func private @sinkB(!rec_B)
+}
+
+//--- armv7.cir
+!s32i = !cir.int<s, 32>
+!rec_H = !cir.record<struct "H" {!s32i, !cir.array<!s32i x 17>}>
+module attributes {cir.triple = "armv7a-unknown-linux-android26",
+                   cir.stage = "cir-prepare",
+                   cir.target_abi = "aapcs-linux",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func @byval(%arg0: !rec_H) {
+    %0 = cir.alloca !rec_H, !cir.ptr<!rec_H>, ["u", init] {alignment = 32 : i64}
+    cir.store align(32) %arg0, %0 : !rec_H, !cir.ptr<!rec_H>
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_H> -> !cir.ptr<!s32i>
+    %2 = cir.const #cir.int<5> : !s32i
+    cir.store align(32) %2, %1 : !s32i, !cir.ptr<!s32i>
+    cir.call @sinkH(%arg0) : (!rec_H) -> ()
+    cir.return
+  }
+  cir.func @byvalOnlyUse(%arg0: !rec_H) {
+    %0 = cir.alloca !rec_H, !cir.ptr<!rec_H>, ["u", init] {alignment = 64 : i64}
+    cir.store align(64) %arg0, %0 : !rec_H, !cir.ptr<!rec_H>
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_H> -> !cir.ptr<!s32i>
+    %2 = cir.const #cir.int<5> : !s32i
+    cir.store align(64) %2, %1 : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+  cir.func private @sinkH(!rec_H)
+}

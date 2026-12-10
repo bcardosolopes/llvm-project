@@ -1,0 +1,159 @@
+// RUN: cir-opt %s -cir-tail-merge -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: sed -e '/cir.debug/d' -e '/#cir.poison/d' %t.g.cir | cir-opt -o %t.g.stripped
+// RUN: sed -e '/cir.debug/d' %s | cir-opt -cir-tail-merge -o %t.n.cir
+// RUN: diff %t.g.stripped %t.n.cir
+//
+// cir-tail-merge makes the same code with and without debug ops (-g). Debug
+// ops neither pair up nor stop the walk back from the exits, a block left
+// with debug ops and a branch is a forwarder, and a landing pad that differs
+// from another only in debug ops is a duplicate.
+
+!s32i = !cir.int<s, 32>
+!rec_S = !cir.record<struct "S" {!s32i}>
+module {
+  cir.func private @__gxx_personality_v0(...) -> !s32i
+  cir.func private @release(!cir.ptr<!s32i>)
+  cir.func private @make() -> !s32i
+  cir.func private @use(!s32i)
+  cir.func private @may_throw()
+  cir.func private @other()
+  cir.func private @_ZN1SD1Ev(!cir.ptr<!rec_S>)
+
+  // Both exits end with the same debug value and lifetime end. The debug
+  // values do not pair up, so the tail is only the marker and it merges.
+  // Before, the tail held a debug value too, and was not merged because it
+  // was not all markers. Each debug value stays in its exit.
+  // CHECK-LABEL: cir.func @markers(
+  // CHECK:       ^bb1:
+  // CHECK-NEXT:    cir.call @use(%arg1)
+  // CHECK-NEXT:    cir.debug.value %arg1 {varInfo = "x"} : !s32i
+  // CHECK-NEXT:    cir.br ^[[TAIL:bb[0-9]+]]
+  // CHECK-NEXT:  ^bb2:
+  // CHECK-NEXT:    cir.call @use(%arg2)
+  // CHECK-NEXT:    cir.debug.value %arg1 {varInfo = "x"} : !s32i
+  // CHECK-NEXT:    cir.br ^[[TAIL]]
+  // CHECK-NEXT:  ^[[TAIL]]:
+  // CHECK-NEXT:    cir.lifetime.end %0
+  cir.func @markers(%arg0: !cir.bool, %arg1: !s32i, %arg2: !s32i) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["a"] {alignment = 4 : i64}
+    cir.lifetime.start %0 : !cir.ptr<!s32i>
+    cir.brcond %arg0 ^bb1, ^bb2
+  ^bb1:
+    cir.call @use(%arg1) : (!s32i) -> ()
+    cir.debug.value %arg1 {varInfo = "x"} : !s32i
+    cir.lifetime.end %0 : !cir.ptr<!s32i>
+    cir.br ^bb3
+  ^bb2:
+    cir.call @use(%arg2) : (!s32i) -> ()
+    cir.debug.value %arg1 {varInfo = "x"} : !s32i
+    cir.lifetime.end %0 : !cir.ptr<!s32i>
+    cir.br ^bb3
+  ^bb3:
+    cir.return
+  }
+
+  // A debug value on one side only, between two calls of the tail, does not
+  // stop the walk: both calls merge. It moves in front of the tail.
+  // CHECK-LABEL: cir.func @one_sided(
+  // CHECK:       ^bb1:
+  // CHECK-NEXT:    cir.call @use(%arg1)
+  // CHECK-NEXT:    cir.debug.value %arg1 {varInfo = "y"} : !s32i
+  // CHECK-NEXT:    cir.br ^[[TAIL:bb[0-9]+]]
+  // CHECK-NEXT:  ^[[TAIL]]:
+  // CHECK-NEXT:    cir.call @release(%0)
+  // CHECK-NEXT:    cir.call @release(%1)
+  // CHECK-NEXT:    cir.return
+  cir.func @one_sided(%arg0: !cir.bool, %arg1: !s32i) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["a"] {alignment = 4 : i64}
+    %1 = cir.alloca !s32i, !cir.ptr<!s32i>, ["b"] {alignment = 4 : i64}
+    cir.brcond %arg0 ^bb1, ^bb2
+  ^bb1:
+    cir.call @use(%arg1) : (!s32i) -> ()
+    cir.call @release(%0) : (!cir.ptr<!s32i>) -> ()
+    cir.debug.value %arg1 {varInfo = "y"} : !s32i
+    cir.call @release(%1) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  ^bb2:
+    cir.call @other() : () -> ()
+    cir.call @release(%0) : (!cir.ptr<!s32i>) -> ()
+    cir.call @release(%1) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+
+  // A debug value of a value the tail computes stays with it in the merged
+  // block. The copy on the side whose tail goes goes with it.
+  // CHECK-LABEL: cir.func @tail_value(
+  // CHECK:         cir.br ^[[TAIL:bb[0-9]+]]
+  // CHECK-NEXT:  ^[[TAIL]]:
+  // CHECK-NEXT:    %[[V:.*]] = cir.call @make()
+  // CHECK-NEXT:    cir.debug.value %[[V]] {varInfo = "r"} : !s32i
+  // CHECK-NEXT:    cir.call @use(%[[V]])
+  // CHECK-NEXT:    cir.return
+  // CHECK-NOT:     cir.debug.value
+  cir.func @tail_value(%arg0: !cir.bool, %arg1: !s32i) {
+    cir.brcond %arg0 ^bb1, ^bb2
+  ^bb1:
+    cir.call @use(%arg1) : (!s32i) -> ()
+    %0 = cir.call @make() : () -> !s32i
+    cir.debug.value %0 {varInfo = "r"} : !s32i
+    cir.call @use(%0) : (!s32i) -> ()
+    cir.return
+  ^bb2:
+    cir.call @other() : () -> ()
+    %1 = cir.call @make() : () -> !s32i
+    cir.debug.value %1 {varInfo = "r"} : !s32i
+    cir.call @use(%1) : (!s32i) -> ()
+    cir.return
+  }
+
+  // Exits that are the whole tail and a debug value in front of it are left
+  // with the debug value and a branch. They are forwarders and fold away,
+  // with their debug values.
+  // CHECK-LABEL: cir.func @forwarders(
+  // CHECK-NEXT:    %0 = cir.alloca
+  // CHECK-NEXT:    cir.brcond %arg0 ^bb1, ^bb1
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    cir.call @release(%0)
+  // CHECK-NEXT:    cir.return
+  // CHECK-NEXT:  }
+  cir.func @forwarders(%arg0: !cir.bool, %arg1: !s32i) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["a"] {alignment = 4 : i64}
+    cir.brcond %arg0 ^bb1, ^bb2
+  ^bb1:
+    cir.debug.value %arg1 {varInfo = "z"} : !s32i
+    cir.call @release(%0) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  ^bb2:
+    cir.call @release(%0) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+
+  // Two landing pads that differ only in a debug value are duplicates: both
+  // unwind edges go to the first, and the second goes with its debug value.
+  // CHECK-LABEL: cir.func @pads(
+  // CHECK:         cir.try_call @may_throw() ^bb1, ^[[PAD:bb[0-9]+]]
+  // CHECK:         cir.try_call @may_throw() ^bb2, ^[[PAD]]
+  // CHECK:       ^[[PAD]]:
+  // CHECK-NEXT:    cir.eh.inflight_exception cleanup
+  // CHECK-NEXT:    cir.call @_ZN1SD1Ev(%arg0)
+  // CHECK-NEXT:    cir.resume.flat
+  // CHECK-NEXT:  }
+  cir.func @pads(%arg0: !cir.ptr<!rec_S>, %arg1: !s32i)
+      personality(@__gxx_personality_v0) {
+    cir.try_call @may_throw() ^bb1, ^bb3 : () -> ()
+  ^bb1:
+    cir.try_call @may_throw() ^bb2, ^bb4 : () -> ()
+  ^bb2:
+    cir.return
+  ^bb3:
+    %e0, %t0 = cir.eh.inflight_exception cleanup
+    cir.call @_ZN1SD1Ev(%arg0) : (!cir.ptr<!rec_S>) -> ()
+    cir.resume.flat %e0, %t0
+  ^bb4:
+    %e1, %t1 = cir.eh.inflight_exception cleanup
+    cir.debug.value %arg1 {varInfo = "w"} : !s32i
+    cir.call @_ZN1SD1Ev(%arg0) : (!cir.ptr<!rec_S>) -> ()
+    cir.resume.flat %e1, %t1
+  }
+}

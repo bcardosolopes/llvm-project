@@ -1,0 +1,81 @@
+// RUN: split-file %s %t
+// RUN: cir-opt %t/gnu.cir --cir-function-attrs | FileCheck %s --check-prefix=GNU
+// RUN: cir-opt %t/nobuiltin.cir --cir-function-attrs | FileCheck %s --check-prefix=NOBUILTIN
+// RUN: cir-opt %t/nvptx.cir --cir-function-attrs | FileCheck %s --check-prefix=NVPTX
+//
+// Verifies `--cir-function-attrs` annotates C99/POSIX/BSD wide-char copy, move,
+// set, and concat helpers (`wmemset`, `wmemcpy`, `wmemmove`, `wmempcpy`,
+// `wcscpy`, `wcsncpy`, `wcpcpy`, `wcpncpy`, `wcscat`, `wcsncat`, `wcslcpy`,
+// `wcslcat`) with exact `argmem` memory effects and parameter attributes,
+// while respecting `no-builtin-*` and skipping NVPTX.
+
+//--- gnu.cir
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!u64i = !cir.int<u, 64>
+
+// GNU-DAG: #[[MEM_W:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 2, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+// GNU-DAG: #[[MEM_RW:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 3, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  // GNU: cir.func private @wmemset(!cir.ptr<!s32i> {cir.writeonly}, !s32i, !u64i) -> !cir.ptr<!s32i> extra(#[[MEM_W]])
+  cir.func private @wmemset(!cir.ptr<!s32i>, !s32i, !u64i) -> !cir.ptr<!s32i>
+
+  // GNU: cir.func private @wmemcpy(!cir.ptr<!s32i> {cir.writeonly}, !cir.ptr<!s32i> {cir.noescape, cir.readonly}, !u64i) -> !cir.ptr<!s32i> extra(#[[MEM_RW]])
+  cir.func private @wmemcpy(!cir.ptr<!s32i>, !cir.ptr<!s32i>, !u64i) -> !cir.ptr<!s32i>
+
+  // GNU: cir.func private @wmemmove(!cir.ptr<!s32i> {cir.writeonly}, !cir.ptr<!s32i> {cir.noescape, cir.readonly}, !u64i) -> !cir.ptr<!s32i> extra(#[[MEM_RW]])
+  cir.func private @wmemmove(!cir.ptr<!s32i>, !cir.ptr<!s32i>, !u64i) -> !cir.ptr<!s32i>
+
+  // GNU: cir.func private @wmempcpy(!cir.ptr<!u32i> {cir.writeonly}, !cir.ptr<!u32i> {cir.noescape, cir.readonly}, !u64i) -> !cir.ptr<!u32i> extra(#[[MEM_RW]])
+  cir.func private @wmempcpy(!cir.ptr<!u32i>, !cir.ptr<!u32i>, !u64i) -> !cir.ptr<!u32i>
+
+  // GNU: cir.func private @wcscpy(!cir.ptr<!s32i> {cir.writeonly}, !cir.ptr<!s32i> {cir.noescape, cir.readonly}) -> !cir.ptr<!s32i> extra(#[[MEM_RW]])
+  cir.func private @wcscpy(!cir.ptr<!s32i>, !cir.ptr<!s32i>) -> !cir.ptr<!s32i>
+
+  // GNU: cir.func private @wcpncpy(!cir.ptr<!s32i> {cir.writeonly}, !cir.ptr<!s32i> {cir.noescape, cir.readonly}, !u64i) -> !cir.ptr<!s32i> extra(#[[MEM_RW]])
+  cir.func private @wcpncpy(!cir.ptr<!s32i>, !cir.ptr<!s32i>, !u64i) -> !cir.ptr<!s32i>
+
+  // `wcscat`/`wcsncat`: arg 0 is read+written and returned (neither writeonly nor noescape).
+  // GNU: cir.func private @wcscat(!cir.ptr<!s32i>, !cir.ptr<!s32i> {cir.noescape, cir.readonly}) -> !cir.ptr<!s32i> extra(#[[MEM_RW]])
+  cir.func private @wcscat(!cir.ptr<!s32i>, !cir.ptr<!s32i>) -> !cir.ptr<!s32i>
+
+  // GNU: cir.func private @wcsncat(!cir.ptr<!s32i>, !cir.ptr<!s32i> {cir.noescape, cir.readonly}, !u64i) -> !cir.ptr<!s32i> extra(#[[MEM_RW]])
+  cir.func private @wcsncat(!cir.ptr<!s32i>, !cir.ptr<!s32i>, !u64i) -> !cir.ptr<!s32i>
+
+  // `wcslcpy`: returns size_t, so arg 0 gets both writeonly and noescape.
+  // GNU: cir.func private @wcslcpy(!cir.ptr<!s32i> {cir.noescape, cir.writeonly}, !cir.ptr<!s32i> {cir.noescape, cir.readonly}, !u64i) -> !u64i extra(#[[MEM_RW]])
+  cir.func private @wcslcpy(!cir.ptr<!s32i>, !cir.ptr<!s32i>, !u64i) -> !u64i
+
+  // `wcslcat`: returns size_t and reads+writes arg 0 (noescape, NOT writeonly).
+  // GNU: cir.func private @wcslcat(!cir.ptr<!s32i> {cir.noescape}, !cir.ptr<!s32i> {cir.noescape, cir.readonly}, !u64i) -> !u64i extra(#[[MEM_RW]])
+  cir.func private @wcslcat(!cir.ptr<!s32i>, !cir.ptr<!s32i>, !u64i) -> !u64i
+}
+
+//--- nobuiltin.cir
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+
+#no_builtin_wmemcpy = #cir<extra({"no-builtin-wmemcpy"})>
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  // NOBUILTIN-NOT: memory =
+  // NOBUILTIN: cir.func private @wmemcpy(!cir.ptr<!s32i>, !cir.ptr<!s32i>, !u64i) -> !cir.ptr<!s32i>
+  cir.func private @wmemcpy(!cir.ptr<!s32i>, !cir.ptr<!s32i>, !u64i) -> !cir.ptr<!s32i>
+  cir.func dso_local @caller_no_builtin(%d: !cir.ptr<!s32i>, %s: !cir.ptr<!s32i>, %n: !u64i) -> !cir.ptr<!s32i> extra(#no_builtin_wmemcpy) {
+    %r = cir.call @wmemcpy(%d, %s, %n) : (!cir.ptr<!s32i>, !cir.ptr<!s32i>, !u64i) -> !cir.ptr<!s32i>
+    cir.return %r : !cir.ptr<!s32i>
+  }
+}
+
+//--- nvptx.cir
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+
+module attributes {cir.triple = "nvptx64-nvidia-cuda"} {
+  // NVPTX-NOT: memory =
+  // NVPTX: cir.func private @wmemcpy(!cir.ptr<!s32i>, !cir.ptr<!s32i>, !u64i) -> !cir.ptr<!s32i>
+  // NVPTX: cir.func private @wmemset(!cir.ptr<!s32i>, !s32i, !u64i) -> !cir.ptr<!s32i>
+  cir.func private @wmemcpy(!cir.ptr<!s32i>, !cir.ptr<!s32i>, !u64i) -> !cir.ptr<!s32i>
+  cir.func private @wmemset(!cir.ptr<!s32i>, !s32i, !u64i) -> !cir.ptr<!s32i>
+}

@@ -1,0 +1,42 @@
+// RUN: cir-opt %s --cir-call-conv-lowering -o - | FileCheck %s
+//
+// A musttail call that returns a record indirectly forwards the caller's
+// return slot as its sret pointer. A pass that finds the `__retval` slot
+// unused may erase it (`canonicalize` does), and call-conv lowering used to
+// assert "musttail sret requires enclosing function sret arg" when it then
+// lowered the call before the function. It now makes the slot again, and
+// the function's epilog replaces it with the sret parameter.
+
+!s64i = !cir.int<s, 64>
+!rec_Big = !cir.record<struct "Big" {!s64i, !s64i, !s64i, !s64i, !s64i}>
+
+module @"test" attributes {
+  cir.lang = #cir.lang<cxx>,
+  cir.sob = #cir.signed_overflow_behavior<undefined>,
+  cir.triple = "aarch64-unknown-linux-android29",
+  dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">
+} {
+  cir.func private @callee() -> !rec_Big
+
+  // Both functions lower the same way.
+  // CHECK-LABEL: cir.func @caller(
+  // CHECK-SAME:    %[[SRET:[a-z0-9]+]]: !cir.ptr<!rec_Big> {{.*}}cir.sret = !rec_Big
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.call must_tail @callee(%[[SRET]]) : (!cir.ptr<!rec_Big>) -> ()
+  // CHECK:         cir.return{{$}}
+  cir.func @caller() -> !rec_Big {
+    %0 = cir.call must_tail @callee() : () -> !rec_Big
+    cir.return %0 : !rec_Big
+  }
+
+  // CHECK-LABEL: cir.func @caller_with_slot(
+  // CHECK-SAME:    %[[SRET:[a-z0-9]+]]: !cir.ptr<!rec_Big> {{.*}}cir.sret = !rec_Big
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.call must_tail @callee(%[[SRET]]) : (!cir.ptr<!rec_Big>) -> ()
+  // CHECK:         cir.return{{$}}
+  cir.func @caller_with_slot() -> !rec_Big {
+    %r = cir.alloca !rec_Big, !cir.ptr<!rec_Big>, ["__retval", return_slot] {alignment = 8 : i64}
+    %0 = cir.call must_tail @callee() : () -> !rec_Big
+    cir.return %0 : !rec_Big
+  }
+}

@@ -1,0 +1,95 @@
+// RUN: cir-translate %s -cir-to-llvmir --target aarch64-linux-android --disable-cc-lowering -o - | FileCheck %s --check-prefix=OFF
+// RUN: cir-translate %s -cir-to-llvmir --target aarch64-linux-android --disable-cc-lowering -cir-lower-merge-member-chains -o - | FileCheck %s --check-prefix=ON
+// RUN: cir-translate %s -cir-to-llvmir --target aarch64-linux-android --disable-cc-lowering -cir-lower-merge-member-chains -cir-lower-fold-zero-offsets -o - | FileCheck %s --check-prefix=ZERO
+//
+// -cir-lower-merge-member-chains: a cir.get_member of a member address lowers
+// to one getelementptr from the outer base.
+
+!s32i = !cir.int<s, 32>
+!rec_In = !cir.record<struct "In" {!s32i, !s32i}>
+!rec_Mid = !cir.record<struct "Mid" {!rec_In, !rec_In}>
+!rec_Out = !cir.record<struct "Out" {!s32i, !rec_Mid}>
+
+module {
+  cir.func private @use(!cir.ptr<!s32i>)
+  cir.func private @usein(!cir.ptr<!rec_In>)
+
+  // OFF-LABEL: define {{.*}}void @chain(ptr {{.*}}%0)
+  // OFF-NEXT:    %[[M:.*]] = getelementptr inbounds nuw %struct.Out, ptr %0, i32 0, i32 1
+  // OFF-NEXT:    %[[I:.*]] = getelementptr inbounds nuw %struct.Mid, ptr %[[M]], i32 0, i32 1
+  // OFF-NEXT:    %[[F:.*]] = getelementptr inbounds nuw %struct.In, ptr %[[I]], i32 0, i32 1
+  // OFF-NEXT:    call void @use(ptr %[[F]])
+  // ON-LABEL:  define {{.*}}void @chain(ptr {{.*}}%0)
+  // ON-NEXT:     %[[F:.*]] = getelementptr inbounds nuw %struct.Out, ptr %0, i32 0, i32 1, i32 1, i32 1
+  // ON-NEXT:     call void @use(ptr %[[F]])
+  // ON-NEXT:     ret void
+  cir.func @chain(%p: !cir.ptr<!rec_Out>) {
+    %m = cir.get_member %p[1] {name = "m"} : !cir.ptr<!rec_Out> -> !cir.ptr<!rec_Mid>
+    %i = cir.get_member %m[1] {name = "j"} : !cir.ptr<!rec_Mid> -> !cir.ptr<!rec_In>
+    %f = cir.get_member %i[1] {name = "y"} : !cir.ptr<!rec_In> -> !cir.ptr<!s32i>
+    cir.call @use(%f) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+
+  // An inner address with another use stays; the outer one still starts
+  // from the outer base.
+  // ON-LABEL:  define {{.*}}void @shared(ptr {{.*}}%0)
+  // ON-NEXT:     %[[I:.*]] = getelementptr inbounds nuw %struct.Mid, ptr %0, i32 0, i32 1
+  // ON-NEXT:     %[[F:.*]] = getelementptr inbounds nuw %struct.Mid, ptr %0, i32 0, i32 1, i32 0
+  // ON-NEXT:     call void @use(ptr %[[F]])
+  // ON-NEXT:     call void @usein(ptr %[[I]])
+  cir.func @shared(%p: !cir.ptr<!rec_Mid>) {
+    %i = cir.get_member %p[1] {name = "j"} : !cir.ptr<!rec_Mid> -> !cir.ptr<!rec_In>
+    %f = cir.get_member %i[0] {name = "x"} : !cir.ptr<!rec_In> -> !cir.ptr<!s32i>
+    cir.call @use(%f) : (!cir.ptr<!s32i>) -> ()
+    cir.call @usein(%i) : (!cir.ptr<!rec_In>) -> ()
+    cir.return
+  }
+
+  // With zero offsets folded, a first member has no GEP of its own; the
+  // merged GEP walks into it with a zero index.
+  // ZERO-LABEL: define {{.*}}void @first_member(ptr {{.*}}%0)
+  // ZERO-NEXT:    %[[F:.*]] = getelementptr inbounds nuw %struct.Out, ptr %0, i32 0, i32 1, i32 0, i32 1
+  // ZERO-NEXT:    call void @use(ptr %[[F]])
+  cir.func @first_member(%p: !cir.ptr<!rec_Out>) {
+    %m = cir.get_member %p[1] {name = "m"} : !cir.ptr<!rec_Out> -> !cir.ptr<!rec_Mid>
+    %i = cir.get_member %m[0] {name = "i"} : !cir.ptr<!rec_Mid> -> !cir.ptr<!rec_In>
+    %f = cir.get_member %i[1] {name = "y"} : !cir.ptr<!rec_In> -> !cir.ptr<!s32i>
+    cir.call @use(%f) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+
+  // A GEP without inbounds (pointer overflow defined) does not merge with
+  // one that has it.
+  // ON-LABEL:  define {{.*}}void @flags(ptr {{.*}}%0)
+  // ON-NEXT:     %[[I:.*]] = getelementptr inbounds nuw %struct.Mid, ptr %0, i32 0, i32 1
+  // ON-NEXT:     %[[F:.*]] = getelementptr %struct.In, ptr %[[I]], i32 0, i32 1
+  cir.func @flags(%p: !cir.ptr<!rec_Mid>) {
+    %i = cir.get_member %p[1] {name = "j"} : !cir.ptr<!rec_Mid> -> !cir.ptr<!rec_In>
+    %f = cir.get_member %i[1] {name = "y", cir.pointer_overflow_defined} : !cir.ptr<!rec_In> -> !cir.ptr<!s32i>
+    cir.call @use(%f) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+
+  // A GEP marked `cir.nosanitize` does not merge with one that is not.
+  // ON-LABEL:  define {{.*}}void @nosanitize(ptr {{.*}}%0)
+  // ON-NEXT:     %[[I:.*]] = getelementptr inbounds nuw %struct.Mid, ptr %0, i32 0, i32 1
+  // ON-NEXT:     %[[F:.*]] = getelementptr inbounds nuw %struct.In, ptr %[[I]], i32 0, i32 1
+  cir.func @nosanitize(%p: !cir.ptr<!rec_Mid>) {
+    %i = cir.get_member %p[1] {name = "j", cir.nosanitize} : !cir.ptr<!rec_Mid> -> !cir.ptr<!rec_In>
+    %f = cir.get_member %i[1] {name = "y"} : !cir.ptr<!rec_In> -> !cir.ptr<!s32i>
+    cir.call @use(%f) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+
+  // A member of a stride stays two GEPs.
+  // ON-LABEL:  define {{.*}}void @stride(ptr {{.*}}%0, i64 {{.*}}%1)
+  // ON:          getelementptr %struct.In, ptr %0, i64 %1
+  // ON-NEXT:     getelementptr inbounds nuw %struct.In, ptr %{{.*}}, i32 0, i32 1
+  cir.func @stride(%p: !cir.ptr<!rec_In>, %n: !cir.int<s, 64>) {
+    %e = cir.ptr_stride %p, %n : (!cir.ptr<!rec_In>, !cir.int<s, 64>) -> !cir.ptr<!rec_In>
+    %f = cir.get_member %e[1] {name = "y"} : !cir.ptr<!rec_In> -> !cir.ptr<!s32i>
+    cir.call @use(%f) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+}

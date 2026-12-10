@@ -1,0 +1,79 @@
+// RUN: cir-opt %s --cir-mem-op-simplify -o - | FileCheck %s
+//
+// Verifies `--cir-mem-op-simplify` Step 3 respects real x86-64 `dlti.dl_spec`
+// struct padding (`struct { int32_t a; int64_t b; }` has `b` at byte offset 8,
+// total size 16): a 12-byte `memset` covers only `[0, 12)` so storing 0 to `b`
+// (`[8, 16)`) MUST be kept, whereas a 16-byte `memset` covers `[0, 16)` so
+// storing 0 to `b` is erased and loading `b` forwards 0.
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!u64i = !cir.int<u, 64>
+!void = !cir.void
+!rec_padded = !cir.record<struct "Padded" {!s32i, !s64i}>
+!rec_quad = !cir.record<struct "Quad" {!s32i, !s32i, !s32i, !s32i}>
+
+module attributes {dlti.dl_spec = #dlti.dl_spec<i128 = dense<128> : vector<2xi64>, f80 = dense<128> : vector<2xi64>, !llvm.ptr<271> = dense<32> : vector<4xi64>, !llvm.ptr<272> = dense<64> : vector<4xi64>, i64 = dense<64> : vector<2xi64>, f16 = dense<16> : vector<2xi64>, i32 = dense<32> : vector<2xi64>, f128 = dense<128> : vector<2xi64>, !llvm.ptr<270> = dense<32> : vector<4xi64>, f64 = dense<64> : vector<2xi64>, !llvm.ptr = dense<64> : vector<4xi64>, i1 = dense<8> : vector<2xi64>, i8 = dense<8> : vector<2xi64>, i16 = dense<16> : vector<2xi64>, "dlti.stack_alignment" = 128 : i64, "dlti.endianness" = "little">} {
+  // 12-byte memset covers [0, 12); `b` spans [8, 16) -> store & load MUST STAY!
+  // CHECK-LABEL: cir.func dso_local @padded_len12_kept
+  // CHECK: cir.libc.memset
+  // CHECK: cir.store
+  // CHECK: cir.load
+  cir.func dso_local @padded_len12_kept(%p: !cir.ptr<!rec_padded>) -> !s64i {
+    %vp = cir.cast bitcast %p : !cir.ptr<!rec_padded> -> !cir.ptr<!void>
+    %z = cir.const #cir.int<0> : !s32i
+    %len12 = cir.const #cir.int<12> : !u64i
+    cir.libc.memset %len12 bytes from %vp set to %z : !cir.ptr<!void>, !s32i, !u64i
+    %fb = cir.get_member %p[1] {name = "b"} : !cir.ptr<!rec_padded> -> !cir.ptr<!s64i>
+    %z64 = cir.const #cir.int<0> : !s64i
+    cir.store %z64, %fb : !s64i, !cir.ptr<!s64i>
+    %v = cir.load %fb : !cir.ptr<!s64i>, !s64i
+    cir.return %v : !s64i
+  }
+
+  // 16-byte memset covers [0, 16); `b` spans [8, 16) -> store erased & load -> 0!
+  // CHECK-LABEL: cir.func dso_local @padded_len16_erased
+  // CHECK: cir.libc.memset
+  // CHECK-NOT: cir.store
+  // CHECK-NOT: cir.load
+  // CHECK: cir.const #cir.int<0> : !s64i
+  // CHECK: %[[Z:.*]] = cir.const #cir.int<0> : !s64i
+  // CHECK: cir.return %[[Z]]
+  cir.func dso_local @padded_len16_erased(%p: !cir.ptr<!rec_padded>) -> !s64i {
+    %vp = cir.cast bitcast %p : !cir.ptr<!rec_padded> -> !cir.ptr<!void>
+    %z = cir.const #cir.int<0> : !s32i
+    %len16 = cir.const #cir.int<16> : !u64i
+    cir.libc.memset %len16 bytes from %vp set to %z : !cir.ptr<!void>, !s32i, !u64i
+    %fb = cir.get_member %p[1] {name = "b"} : !cir.ptr<!rec_padded> -> !cir.ptr<!s64i>
+    %z64 = cir.const #cir.int<0> : !s64i
+    cir.store %z64, %fb : !s64i, !cir.ptr<!s64i>
+    %v = cir.load %fb : !cir.ptr<!s64i>, !s64i
+    cir.return %v : !s64i
+  }
+
+  // Wave 41 V2 fail-first regression: `memset(&q.a, 0, 16)` writes all 16
+  // bytes starting at `q.a`, then a 4-byte store to `q.c` (offset 8 via a
+  // separate `get_member %q[2]` chain) writes `7`. Because the memset length
+  // (16) exceeds `sizeof(q.a)` (4), `q.c` is NOT disjoint from the memset
+  // range, so a subsequent load at offset 8 via `bitcast(%fa) -> [2]` MUST be
+  // preserved (V1 miscompiled this to `0`!).
+  // CHECK-LABEL: cir.func dso_local @wave41_v2_cross_field_memset_clobber_kept
+  // CHECK: cir.libc.memset
+  // CHECK: cir.store
+  // CHECK: %[[V:.*]] = cir.load
+  // CHECK: cir.return %[[V]]
+  cir.func dso_local @wave41_v2_cross_field_memset_clobber_kept(%q: !cir.ptr<!rec_quad>) -> !s32i {
+    %fa = cir.get_member %q[0] {name = "a"} : !cir.ptr<!rec_quad> -> !cir.ptr<!s32i>
+    %vp = cir.cast bitcast %fa : !cir.ptr<!s32i> -> !cir.ptr<!void>
+    %z = cir.const #cir.int<0> : !s32i
+    %len16 = cir.const #cir.int<16> : !u64i
+    cir.libc.memset %len16 bytes from %vp set to %z : !cir.ptr<!void>, !s32i, !u64i
+    %fc = cir.get_member %q[2] {name = "c"} : !cir.ptr<!rec_quad> -> !cir.ptr<!s32i>
+    %c7 = cir.const #cir.int<7> : !s32i
+    cir.store %c7, %fc : !s32i, !cir.ptr<!s32i>
+    %q2 = cir.cast bitcast %fa : !cir.ptr<!s32i> -> !cir.ptr<!rec_quad>
+    %fc2 = cir.get_member %q2[2] {name = "c"} : !cir.ptr<!rec_quad> -> !cir.ptr<!s32i>
+    %v = cir.load %fc2 : !cir.ptr<!s32i>, !s32i
+    cir.return %v : !s32i
+  }
+}

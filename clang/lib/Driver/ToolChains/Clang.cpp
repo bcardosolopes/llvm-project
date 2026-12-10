@@ -200,6 +200,8 @@ static bool addExceptionArgs(const ArgList &Args, types::ID InputType,
   // So we do not set EH to false.
   Args.AddLastArg(CmdArgs, options::OPT_fignore_exceptions);
 
+  Args.addOptInFlag(CmdArgs, options::OPT_fmark_polymorphic_typeid,
+                    options::OPT_fno_mark_polymorphic_typeid);
   Args.addOptInFlag(CmdArgs, options::OPT_fassume_nothrow_exception_dtor,
                     options::OPT_fno_assume_nothrow_exception_dtor);
 
@@ -5042,8 +5044,244 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
     }
   }
 
-  if (Args.hasArg(options::OPT_fclangir))
+  const bool ClangIREnabled =
+      Args.hasFlag(options::OPT_fclangir, options::OPT_fno_clangir, false);
+  const bool UsesClangIRPipeline =
+      ClangIREnabled || JA.getType() == types::TY_CIR;
+
+  if (ClangIREnabled)
     CmdArgs.push_back("-fclangir");
+
+  Args.addOptOutFlag(CmdArgs, options::OPT_fclangir_direct_lowering,
+                     options::OPT_fno_clangir_direct_lowering);
+
+  Args.addOptOutFlag(CmdArgs, options::OPT_fclangir_call_conv_lowering,
+                     options::OPT_fno_clangir_call_conv_lowering);
+  Args.addOptInFlag(CmdArgs, options::OPT_fclangir_call_conv_lowering,
+                    options::OPT_fno_clangir_call_conv_lowering);
+
+  if (Args.hasArg(options::OPT_clangir_disable_passes))
+    CmdArgs.push_back("-clangir-disable-passes");
+
+  Args.addOptInFlag(CmdArgs, options::OPT_fclangir_analysis_only,
+                    options::OPT_fno_clangir_analysis_only);
+
+  // Fat CIR objects carry the pre-lowering CIR alongside native code. Only
+  // meaningful when CIR is what produced that code in the first place.
+  if (Args.hasFlag(options::OPT_fclangir_fat_objects,
+                   options::OPT_fno_clangir_fat_objects, false)) {
+    if (!UsesClangIRPipeline)
+      D.Diag(diag::err_drv_argument_only_allowed_with)
+          << "-fclangir-fat-objects" << "-fclangir";
+    else
+      CmdArgs.push_back("-fclangir-fat-objects");
+  }
+
+  // An object without native code is a fat object with the native code left
+  // out, so it needs everything a fat object needs.
+  if (Args.hasFlag(options::OPT_fclangir_only_objects,
+                   options::OPT_fno_clangir_only_objects, false)) {
+    if (!UsesClangIRPipeline ||
+        !Args.hasFlag(options::OPT_fclangir_fat_objects,
+                      options::OPT_fno_clangir_fat_objects, false))
+      D.Diag(diag::err_drv_argument_only_allowed_with)
+          << "-fclangir-only-objects" << "-fclangir-fat-objects";
+    else
+      CmdArgs.push_back("-fclangir-only-objects");
+  }
+
+  if (Args.hasFlag(options::OPT_fclangir_symtab_objects,
+                   options::OPT_fno_clangir_symtab_objects, false)) {
+    if (!Args.hasFlag(options::OPT_fclangir_only_objects,
+                      options::OPT_fno_clangir_only_objects, false))
+      D.Diag(diag::err_drv_argument_only_allowed_with)
+          << "-fclangir-symtab-objects" << "-fclangir-only-objects";
+    else
+      CmdArgs.push_back("-fclangir-symtab-objects");
+  }
+
+  if (Args.hasFlag(options::OPT_fclangir_fat_objects_debug_info,
+                   options::OPT_fno_clangir_fat_objects_debug_info, false)) {
+    if (!UsesClangIRPipeline ||
+        !Args.hasFlag(options::OPT_fclangir_fat_objects,
+                      options::OPT_fno_clangir_fat_objects, false))
+      D.Diag(diag::err_drv_argument_only_allowed_with)
+          << "-fclangir-fat-objects-debug-info" << "-fclangir-fat-objects";
+    else
+      CmdArgs.push_back("-fclangir-fat-objects-debug-info");
+  }
+
+  if (Args.hasFlag(options::OPT_fclangir_debug_info_at_cirgen,
+                   options::OPT_fno_clangir_debug_info_at_cirgen, false)) {
+    // Without -fclangir-fat-objects, the object's own lowering takes it.
+    if (!UsesClangIRPipeline)
+      D.Diag(diag::err_drv_argument_only_allowed_with)
+          << "-fclangir-debug-info-at-cirgen" << "-fclangir";
+    else
+      CmdArgs.push_back("-fclangir-debug-info-at-cirgen");
+  }
+
+  if (Args.hasArg(options::OPT_fclangir_idiom_recognizer))
+    CmdArgs.push_back("-fclangir-idiom-recognizer");
+  if (const Arg *A =
+          Args.getLastArg(options::OPT_fclangir_idiom_recognizer_EQ)) {
+    CmdArgs.push_back(Args.MakeArgString("-fclangir-idiom-recognizer=" +
+                                         StringRef(A->getValue())));
+  }
+
+  if (Args.hasArg(options::OPT_fclangir_lib_opt)) {
+    CmdArgs.push_back("-fclangir-lib-opt");
+    // lib-opt implies idiom-recognizer
+    if (!Args.hasArg(options::OPT_fclangir_idiom_recognizer))
+      CmdArgs.push_back("-fclangir-idiom-recognizer");
+  }
+
+  // Per-pass tuning knobs. This has to be rendered explicitly: declaring the
+  // option CC1Option and giving it MarshallingInfo generates the -cc1 PARSER,
+  // not the driver-side renderer, so without these two lines the driver accepts
+  // the flag, never puts it on the -cc1 line, and the only trace is an
+  // "argument unused during compilation" warning -- which the test-suite's -w
+  // hides. That is exactly how -fno-clangir-call-conv-lowering silently did
+  // nothing through a 900-object survey. Verified here by a lit test that greps
+  // the -### output for the flag INSIDE the "-cc1" invocation; grepping the
+  // whole -### output is not enough, because it also echoes the original
+  // driver command line and so passes even when forwarding is broken.
+  if (const Arg *A = Args.getLastArg(options::OPT_fclangir_opt_knobs_EQ))
+    CmdArgs.push_back(
+        Args.MakeArgString("-fclangir-opt-knobs=" + StringRef(A->getValue())));
+
+  // Enable mem2reg by default for optimized jobs that will actually use the CIR
+  // pipeline. Keep forwarding an explicit user request even if the current job
+  // does not lower through CIR. At -O0 do not enable it by default: like
+  // classic CodeGen's lack of promotion at -O0, keeping the source allocas
+  // preserves a memory dbg_declare location for every local/parameter,
+  // including types the -O0 backend cannot express as dbg_value (x86 long
+  // double, __int128, _Complex), which would otherwise lose their debug
+  // location entirely.
+  if (const Arg *A = Args.getLastArg(options::OPT_fclangir_mem2reg,
+                                     options::OPT_fno_clangir_mem2reg)) {
+    if (A->getOption().matches(options::OPT_fclangir_mem2reg))
+      CmdArgs.push_back("-fclangir-mem2reg");
+  } else if (UsesClangIRPipeline &&
+             !Args.hasArg(options::OPT_fclangir_classic_fidelity)) {
+    // -fclangir-classic-fidelity leaves promotion to LLVM's SROA, as classic
+    // CodeGen does: LLVM's early SimplifyCFG is tuned for alloca-form input.
+    const Arg *OptLevel = Args.getLastArg(options::OPT_O_Group);
+    if (OptLevel && !OptLevel->getOption().matches(options::OPT_O0))
+      CmdArgs.push_back("-fclangir-mem2reg");
+  }
+
+  if (Args.hasArg(options::OPT_fclangir_function_devirt))
+    CmdArgs.push_back("-fclangir-function-devirt");
+
+  // Classic-fidelity options, each forwarded on its own or all of them from
+  // -fclangir-classic-fidelity. hasArg claims them, so a job that does not
+  // lower through CIR ignores them without a warning.
+  {
+    const bool AllClassic = Args.hasArg(options::OPT_fclangir_classic_fidelity);
+    for (auto [Opt, Spelling] :
+         {std::pair{options::OPT_fclangir_classic_loop_layout,
+                    "-fclangir-classic-loop-layout"},
+          std::pair{options::OPT_fclangir_classic_tail_merge,
+                    "-fclangir-classic-tail-merge"},
+          std::pair{options::OPT_fclangir_classic_pointer_sub,
+                    "-fclangir-classic-pointer-sub"},
+          std::pair{options::OPT_fclangir_classic_branches,
+                    "-fclangir-classic-branches"},
+          std::pair{options::OPT_fclangir_classic_eval_order,
+                    "-fclangir-classic-eval-order"},
+          std::pair{options::OPT_fclangir_classic_returns,
+                    "-fclangir-classic-returns"},
+          std::pair{options::OPT_fclangir_classic_cleanups,
+                    "-fclangir-classic-cleanups"},
+          std::pair{options::OPT_fclangir_classic_alloca_order,
+                    "-fclangir-classic-alloca-order"}}) {
+      const bool Requested = Args.hasArg(Opt);
+      if ((Requested || AllClassic) && UsesClangIRPipeline)
+        CmdArgs.push_back(Spelling);
+    }
+  }
+
+  if (Args.hasArg(options::OPT_fclangir_function_devirt_ipa))
+    CmdArgs.push_back("-fclangir-function-devirt-ipa");
+
+  if (const Arg *A = Args.getLastArg(
+          options::OPT_fclangir_function_devirt_ipa_clone_budget_EQ))
+    A->render(Args, CmdArgs);
+
+  if (const Arg *A = Args.getLastArg(
+          options::OPT_fclangir_function_devirt_ipa_module_clone_budget_EQ))
+    A->render(Args, CmdArgs);
+
+  // addOptInFlag, not a bare hasArg push: it honours the negative form, so
+  // `-fclangir-force-instantiation -fno-clangir-force-instantiation` really is
+  // off. The sibling optimization flags above are bare `hasArg` pushes and
+  // therefore have no working `-fno-`; keep new flags on the opt-in helper.
+  Args.addOptInFlag(CmdArgs, options::OPT_fclangir_force_instantiation,
+                    options::OPT_fno_clangir_force_instantiation);
+
+  Args.addOptInFlag(CmdArgs, options::OPT_fclangir_inline,
+                    options::OPT_fno_clangir_inline);
+  Args.AddLastArg(CmdArgs, options::OPT_fclangir_inline_threshold_EQ);
+
+  if (Args.hasArg(options::OPT_fclangir_move_opt))
+    CmdArgs.push_back("-fclangir-move-opt");
+
+  if (Args.hasArg(options::OPT_fclangir_refcount_opt))
+    CmdArgs.push_back("-fclangir-refcount-opt");
+
+  if (Args.hasArg(options::OPT_fclangir_refcount_opt_xfunc_clone))
+    CmdArgs.push_back("-fclangir-refcount-opt-xfunc-clone");
+
+  if (Args.hasArg(options::OPT_fclangir_refcount_opt_agg))
+    CmdArgs.push_back("-fclangir-refcount-opt-agg");
+
+  if (Args.hasArg(options::OPT_fclangir_vector_reserve_opt))
+    CmdArgs.push_back("-fclangir-vector-reserve-opt");
+
+  if (Args.hasArg(options::OPT_fclangir_make_shared_stack_promo))
+    CmdArgs.push_back("-fclangir-make-shared-stack-promo");
+
+  if (Args.hasArg(options::OPT_fclangir_dead_moved_from_dtor))
+    CmdArgs.push_back("-fclangir-dead-moved-from-dtor");
+
+  if (Args.hasArg(options::OPT_fclangir_dead_moved_from_dtor_ipa))
+    CmdArgs.push_back("-fclangir-dead-moved-from-dtor-ipa");
+
+  Args.AddLastArg(CmdArgs, options::OPT_fclangir_local_static_init_op);
+
+  // Forward -fclangir-emit-pass-remarks and its =<mode> variant. Render the
+  // arg as-is so the bare flag stays bare and =<mode> keeps its value; -fno-
+  // (when it wins) suppresses forwarding.
+  if (const Arg *A =
+          Args.getLastArg(options::OPT_fclangir_emit_pass_remarks,
+                          options::OPT_fclangir_emit_pass_remarks_EQ,
+                          options::OPT_fno_clangir_emit_pass_remarks)) {
+    if (!A->getOption().matches(options::OPT_fno_clangir_emit_pass_remarks))
+      A->render(Args, CmdArgs);
+  }
+
+  // Forward -fclangir-opt-evaluate-only (evaluate-only / dry-run mode for all
+  // CIR optimization passes).
+  if (Args.hasArg(options::OPT_fclangir_opt_evaluate_only))
+    CmdArgs.push_back("-fclangir-opt-evaluate-only");
+
+  if (Args.hasArg(options::OPT_fstd_lib_stats))
+    CmdArgs.push_back("-fstd-lib-stats");
+
+  Args.AddLastArg(CmdArgs, options::OPT_fstd_lib_stats_EQ);
+  Args.AddLastArg(CmdArgs, options::OPT_fstd_lib_stats_libs_EQ);
+
+  // Forward -fcir-output / -fcir-output=<file>
+  if (const Arg *A = Args.getLastArg(options::OPT_fcir_output_EQ)) {
+    CmdArgs.push_back(
+        Args.MakeArgString("-fcir-output=" + StringRef(A->getValue())));
+  } else if (Args.hasArg(options::OPT_fcir_output)) {
+    // Auto-compute CIR output path from the source file.
+    SmallString<128> CIROutputPath(Inputs[0].getBaseInput());
+    llvm::sys::path::replace_extension(CIROutputPath, "cir");
+    CmdArgs.push_back(Args.MakeArgString("-fcir-output=" + CIROutputPath));
+  }
 
   if (IsOpenMPDevice) {
     // We have to pass the triple of the host if compiling for an OpenMP device.
@@ -5217,7 +5455,19 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
       CmdArgs.push_back("-rewrite-objc");
       rewriteKind = RK_Fragile;
     } else if (JA.getType() == types::TY_CIR) {
-      CmdArgs.push_back("-emit-cir");
+      if (const Arg *A = Args.getLastArg(options::OPT_emit_mlir_EQ)) {
+        CmdArgs.push_back(
+            Args.MakeArgString(Twine("-emit-mlir=") + A->getValue()));
+      } else if (Args.hasArg(options::OPT_emit_mlir)) {
+        // -emit-mlir without = means emit MLIR LLVM dialect by default,
+        // or core if -fno-clangir-direct-lowering is set.
+        if (Args.hasArg(options::OPT_fno_clangir_direct_lowering))
+          CmdArgs.push_back("-emit-mlir=core");
+        else
+          CmdArgs.push_back("-emit-mlir=llvm");
+      } else {
+        CmdArgs.push_back("-emit-cir");
+      }
     } else if (JA.getType() == types::TY_Image && IsAMDSPIRVForHIPDevice) {
       CmdArgs.push_back("-emit-obj");
     } else {
@@ -5297,6 +5547,14 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
       D.Diag(diag::err_drv_argument_not_allowed_with)
           << MemProfUseArg->getAsString(Args) << PGOInstrArg->getAsString(Args);
     MemProfUseArg->render(Args, CmdArgs);
+  }
+
+  auto *CopyProfArg =
+      Args.getLastArg(options::OPT_fcopyprof, options::OPT_fno_copyprof);
+  if (CopyProfArg &&
+      !CopyProfArg->getOption().matches(options::OPT_fno_copyprof)) {
+    CopyProfArg->render(Args, CmdArgs);
+    Args.AddLastArg(CmdArgs, options::OPT_fcopyprof_static_size_threshold_EQ);
   }
 
   // Embed-bitcode option.

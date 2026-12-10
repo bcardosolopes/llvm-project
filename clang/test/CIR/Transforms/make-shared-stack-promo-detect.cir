@@ -1,0 +1,28 @@
+// RUN: cir-opt %s -cir-make-shared-stack-promo -o /dev/null 2>&1 | FileCheck %s
+//
+// Test Phase 1: Detection of make_shared calls via mangled name patterns.
+// The pass should detect the call and report findings via remarks.
+//
+// The constructor argument is passed by value, not as the reference that
+// make_shared takes, so the pass cannot tell what construction it is and
+// refuses.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+!shared_ptr_int = !cir.record<struct "std::shared_ptr<int>" {!cir.ptr<!s32i>, !cir.ptr<!u8i>}>
+
+module {
+  // A function whose name matches the make_shared mangling pattern.
+  cir.func private @_ZSt11make_sharedIiJiEESt10shared_ptrIT_EDpOT0_(
+    !cir.ptr<!shared_ptr_int>, !s32i) -> !void
+
+  cir.func @test_detect_make_shared() {
+    %0 = cir.alloca !shared_ptr_int, !cir.ptr<!shared_ptr_int>, ["p"] {alignment = 8 : i64}
+    %1 = cir.const #cir.int<42> : !s32i
+    cir.call @_ZSt11make_sharedIiJiEESt10shared_ptrIT_EDpOT0_(%0, %1) : (!cir.ptr<!shared_ptr_int>, !s32i) -> ()
+    cir.return
+  }
+}
+
+// CHECK: [CIR-PASS-MISSED:cir-make-shared-stack-promo] cannot promote, constructing the managed object needs its constructor or allocator

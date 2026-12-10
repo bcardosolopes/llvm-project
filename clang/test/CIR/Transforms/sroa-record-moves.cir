@@ -1,0 +1,99 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-sroa,cir-structured-mem2reg))' -o - | FileCheck %s
+//
+// cir-sroa splits whole-record loads and stores that only move a value
+// between memory, and keeps the slot whole when the value reaches a call, a
+// return or an argument.
+
+!s32i = !cir.int<s, 32>
+!rec_P = !cir.record<struct "P" {!s32i, !s32i}>
+module {
+  cir.func private @mk() -> !rec_P
+  cir.func private @take(!rec_P)
+  // A whole load whose value only goes to a store and to extract_member, and
+  // a whole store of a value loaded from other memory, split into one load
+  // and one store per member.
+  // CHECK-LABEL: cir.func @moves(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         %[[SX:.*]] = cir.get_member %arg0[0]
+  // CHECK-NEXT:    %[[X:.*]] = cir.load align(8) %[[SX]]
+  // CHECK-NEXT:    %[[SY:.*]] = cir.get_member %arg0[1]
+  // CHECK-NEXT:    %[[Y:.*]] = cir.load align(4) %[[SY]]
+  // CHECK:         %[[DX:.*]] = cir.get_member %arg1[0]
+  // CHECK-NEXT:    cir.store align(8) %[[X]], %[[DX]]
+  // CHECK-NEXT:    %[[DY:.*]] = cir.get_member %arg1[1]
+  // CHECK-NEXT:    cir.store align(4) %[[Y]], %[[DY]]
+  // CHECK-NEXT:    %[[S:.*]] = cir.binop(add, %[[Y]], %[[X]])
+  // CHECK-NEXT:    cir.return %[[S]]
+  cir.func @moves(%src: !cir.ptr<!rec_P>, %dst: !cir.ptr<!rec_P>) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 4 : i64}
+    %1 = cir.load align(8) %src : !cir.ptr<!rec_P>, !rec_P
+    cir.store %1, %0 : !rec_P, !cir.ptr<!rec_P>
+    %2 = cir.get_member %0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %3 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    %4 = cir.load %0 : !cir.ptr<!rec_P>, !rec_P
+    cir.store align(8) %4, %dst : !rec_P, !cir.ptr<!rec_P>
+    %5 = cir.extract_member %4[0] : !rec_P -> !s32i
+    %6 = cir.binop(add, %3, %5) : !s32i
+    cir.return %6 : !s32i
+  }
+  // A whole store of a constant splits into one constant per member.
+  // CHECK-LABEL: cir.func @zero_store(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.const #cir.int<0> : !s32i
+  // CHECK-NEXT:    %[[Z:.*]] = cir.const #cir.int<0> : !s32i
+  // CHECK-NEXT:    cir.return %[[Z]]
+  cir.func @zero_store() -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 4 : i64}
+    %z = cir.const #cir.zero : !rec_P
+    cir.store %z, %0 : !rec_P, !cir.ptr<!rec_P>
+    %2 = cir.get_member %0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %3 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    cir.return %3 : !s32i
+  }
+  // A call result, a value passed to a call and an argument keep the slot
+  // whole: CallConvLowering coerces them through it.
+  // CHECK-LABEL: cir.func @call_result(
+  // CHECK-NEXT:    cir.alloca !rec_P
+  cir.func @call_result() -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 4 : i64}
+    %r = cir.call @mk() : () -> !rec_P
+    cir.store %r, %0 : !rec_P, !cir.ptr<!rec_P>
+    %2 = cir.get_member %0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %3 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    cir.return %3 : !s32i
+  }
+  // CHECK-LABEL: cir.func @to_call(
+  // CHECK-NEXT:    cir.alloca !rec_P
+  cir.func @to_call(%src: !cir.ptr<!rec_P>) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 4 : i64}
+    cir.copy %src to %0 : !cir.ptr<!rec_P>
+    %1 = cir.load %0 : !cir.ptr<!rec_P>, !rec_P
+    cir.call @take(%1) : (!rec_P) -> ()
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @argument(
+  // CHECK-NEXT:    cir.alloca !rec_P
+  cir.func @argument(%a: !rec_P) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["a", init] {alignment = 4 : i64}
+    cir.store %a, %0 : !rec_P, !cir.ptr<!rec_P>
+    %2 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %3 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    cir.return %3 : !s32i
+  }
+  // A whole-record copy between two slots splits both.
+  // CHECK-LABEL: cir.func @two_slots(
+  // CHECK-NEXT:    cir.return %arg0
+  cir.func @two_slots(%x: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["q"] {alignment = 4 : i64}
+    %2 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %x, %2 : !s32i, !cir.ptr<!s32i>
+    %3 = cir.get_member %0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %x, %3 : !s32i, !cir.ptr<!s32i>
+    %4 = cir.load %0 : !cir.ptr<!rec_P>, !rec_P
+    cir.store %4, %1 : !rec_P, !cir.ptr<!rec_P>
+    %5 = cir.get_member %1[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %6 = cir.load %5 : !cir.ptr<!s32i>, !s32i
+    cir.return %6 : !s32i
+  }
+}

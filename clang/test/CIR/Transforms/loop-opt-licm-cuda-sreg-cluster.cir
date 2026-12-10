@@ -1,0 +1,104 @@
+// RUN: cir-opt %s --cir-loop-opt="transforms=licm" | FileCheck %s
+//
+// Verifies `LoopAnalysis::isPureLLVMIntrinsic` and `LoopOpt` expression-tree
+// LICM hoist SM90+ CUDA thread-block cluster special registers
+// (`nvvm.read.ptx.sreg.clusterid.*`, `nclusterid.*`, `cluster.ctaid.*`,
+// `cluster.nctaid.*`, `cluster.ctarank`, `cluster.nctarank`) and 0-operand
+// `nvvm.read.ptx.sreg.*` expressions together with dependent invariant
+// arithmetic chains out of `cir.for` loops, while keeping preemption- and
+// time-varying registers (`smid`, `warpid`, `clock64`, `globaltimer`) inside
+// the loop.
+
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!u64i = !cir.int<u, 64>
+!s64i = !cir.int<s, 64>
+
+module attributes {cir.triple = "nvptx64-nvidia-cuda"} {
+  // 1. Positive: Hopper/Blackwell SM90+ cluster special registers + dependent
+  //    multi-step addressing arithmetic all hoist out of `cir.for`!
+  // CHECK-LABEL: cir.func dso_local @pos_cuda_cluster_sreg_chain
+  // CHECK-DAG: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.clusterid.x"
+  // CHECK-DAG: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.cluster.nctaid.x"
+  // CHECK-DAG: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.cluster.ctaid.x"
+  // CHECK-DAG: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.cluster.ctarank"
+  // CHECK-DAG: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.cluster.nctarank"
+  // CHECK-DAG: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.nclusterid.x"
+  // CHECK: cir.binop(mul,
+  // CHECK: cir.binop(add,
+  // CHECK: cir.for : cond
+  // CHECK-NOT: nvvm.read.ptx.sreg.cluster
+  cir.func dso_local @pos_cuda_cluster_sreg_chain(%dst: !cir.ptr<!u32i>, %n: !s64i) {
+    %i = cir.alloca !s64i, !cir.ptr<!s64i>, ["i", init] {alignment = 8 : i64}
+    %c0 = cir.const #cir.int<0> : !s64i
+    cir.store %c0, %i : !s64i, !cir.ptr<!s64i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %cmp = cir.cmp(lt, %iv, %n) : !s64i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %cid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.clusterid.x" : () -> !u32i
+      %cncta = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.cluster.nctaid.x" : () -> !u32i
+      %ccta = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.cluster.ctaid.x" : () -> !u32i
+      %rank = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.cluster.ctarank" : () -> !u32i
+      %nrank = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.cluster.nctarank" : () -> !u32i
+      %ncid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.nclusterid.x" : () -> !u32i
+      %t0 = cir.binop(mul, %cid, %cncta) : !u32i
+      %t1 = cir.binop(add, %t0, %ccta) : !u32i
+      %t2 = cir.binop(add, %t1, %rank) : !u32i
+      %t3 = cir.binop(add, %t2, %nrank) : !u32i
+      %t4 = cir.binop(add, %t3, %ncid) : !u32i
+      %p = cir.ptr_stride %dst, %iv : (!cir.ptr<!u32i>, !s64i) -> !cir.ptr<!u32i>
+      cir.store %t4, %p : !u32i, !cir.ptr<!u32i>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %c1 = cir.const #cir.int<1> : !s64i
+      %next = cir.binop(add, %iv, %c1) : !s64i
+      cir.store %next, %i : !s64i, !cir.ptr<!s64i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 2. Negative: preemption-varying (`smid`, `warpid`) and time-varying
+  //    (`clock64`, `globaltimer`) PTX special registers MUST stay inside `cir.for`!
+  // CHECK-LABEL: cir.func dso_local @neg_cuda_volatile_sregs
+  // CHECK-NOT: nvvm.read.ptx.sreg.
+  // CHECK: cir.for : cond
+  // CHECK: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.smid"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.warpid"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.clock64"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.globaltimer"
+  cir.func dso_local @neg_cuda_volatile_sregs(%dst: !cir.ptr<!u32i>, %tdst: !cir.ptr<!u64i>, %n: !s64i) {
+    %i = cir.alloca !s64i, !cir.ptr<!s64i>, ["i", init] {alignment = 8 : i64}
+    %c0 = cir.const #cir.int<0> : !s64i
+    cir.store %c0, %i : !s64i, !cir.ptr<!s64i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %cmp = cir.cmp(lt, %iv, %n) : !s64i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %sm = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.smid" : () -> !u32i
+      %wp = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.warpid" : () -> !u32i
+      %s = cir.binop(add, %sm, %wp) : !u32i
+      %p = cir.ptr_stride %dst, %iv : (!cir.ptr<!u32i>, !s64i) -> !cir.ptr<!u32i>
+      cir.store %s, %p : !u32i, !cir.ptr<!u32i>
+      %clk = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.clock64" : () -> !u64i
+      %gt = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.globaltimer" : () -> !u64i
+      %ts = cir.binop(add, %clk, %gt) : !u64i
+      %tp = cir.ptr_stride %tdst, %iv : (!cir.ptr<!u64i>, !s64i) -> !cir.ptr<!u64i>
+      cir.store %ts, %tp : !u64i, !cir.ptr<!u64i>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %c1 = cir.const #cir.int<1> : !s64i
+      %next = cir.binop(add, %iv, %c1) : !s64i
+      cir.store %next, %i : !s64i, !cir.ptr<!s64i>
+      cir.yield
+    }
+    cir.return
+  }
+}

@@ -1,0 +1,97 @@
+// RUN: cir-opt %s --split-input-file --cir-function-attrs -o - | FileCheck %s
+//
+// Verifies `FunctionAttrs.cpp` annotates disassembly-verified non-blocking
+// zero-pointer POSIX/Linux fd/kernel syscalls (`dup`, `dup2`, `dup3`, `socket`,
+// `umask`, `epoll_create`, `epoll_create1`, `eventfd`, `timerfd_create`,
+// `inotify_init1`) with `inaccessiblemem: readwrite` and `errnomem: write`
+// (`errnomem: none` for never-failing `umask`), gating Linux-only syscalls on
+// Linux triples and keeping Windows, wrong-signature decoys, and `-fno-builtin`
+// bare.
+
+// 1. Positive (Linux): all 10 syscalls annotated cleanly.
+// CHECK-LABEL: module attributes {cir.triple = "x86_64-unknown-linux-gnu"}
+// CHECK: cir.func private @dup(!s32i) -> !s32i extra(
+// CHECK: cir.func private @dup2(!s32i, !s32i) -> !s32i extra(
+// CHECK: cir.func private @dup3(!s32i, !s32i, !s32i) -> !s32i extra(
+// CHECK: cir.func private @socket(!s32i, !s32i, !s32i) -> !s32i extra(
+// CHECK: cir.func private @umask(!u32i) -> !u32i extra(
+// CHECK: cir.func private @epoll_create(!s32i) -> !s32i extra(
+// CHECK: cir.func private @epoll_create1(!s32i) -> !s32i extra(
+// CHECK: cir.func private @eventfd(!u32i, !s32i) -> !s32i extra(
+// CHECK: cir.func private @timerfd_create(!s32i, !s32i) -> !s32i extra(
+// CHECK: cir.func private @inotify_init1(!s32i) -> !s32i extra(
+// CHECK: cir.func private @dup_wrong(!cir.ptr<!s32i>) -> !s32i{{$}}
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  cir.func private @dup(!s32i) -> !s32i
+  cir.func private @dup2(!s32i, !s32i) -> !s32i
+  cir.func private @dup3(!s32i, !s32i, !s32i) -> !s32i
+  cir.func private @socket(!s32i, !s32i, !s32i) -> !s32i
+  cir.func private @umask(!u32i) -> !u32i
+  cir.func private @epoll_create(!s32i) -> !s32i
+  cir.func private @epoll_create1(!s32i) -> !s32i
+  cir.func private @eventfd(!u32i, !s32i) -> !s32i
+  cir.func private @timerfd_create(!s32i, !s32i) -> !s32i
+  cir.func private @inotify_init1(!s32i) -> !s32i
+  cir.func private @dup_wrong(!cir.ptr<!s32i>) -> !s32i
+}
+
+// -----
+
+// 2. Darwin (POSIX non-Linux): POSIX `dup`, `dup2`, `socket`, `umask` annotate;
+//    Linux-only `dup3`, `epoll_create`, `epoll_create1`, `eventfd`,
+//    `timerfd_create`, `inotify_init1` stay bare!
+// CHECK-LABEL: module attributes {cir.triple = "arm64-apple-macosx14.0.0"}
+// CHECK: cir.func private @dup(!s32i) -> !s32i extra(
+// CHECK: cir.func private @dup2(!s32i, !s32i) -> !s32i extra(
+// CHECK: cir.func private @dup3(!s32i, !s32i, !s32i) -> !s32i{{$}}
+// CHECK: cir.func private @socket(!s32i, !s32i, !s32i) -> !s32i extra(
+// CHECK: cir.func private @umask(!u32i) -> !u32i extra(
+// CHECK: cir.func private @epoll_create1(!s32i) -> !s32i{{$}}
+// CHECK: cir.func private @eventfd(!u32i, !s32i) -> !s32i{{$}}
+// CHECK: cir.func private @timerfd_create(!s32i, !s32i) -> !s32i{{$}}
+// CHECK: cir.func private @inotify_init1(!s32i) -> !s32i{{$}}
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+
+module attributes {cir.triple = "arm64-apple-macosx14.0.0"} {
+  cir.func private @dup(!s32i) -> !s32i
+  cir.func private @dup2(!s32i, !s32i) -> !s32i
+  cir.func private @dup3(!s32i, !s32i, !s32i) -> !s32i
+  cir.func private @socket(!s32i, !s32i, !s32i) -> !s32i
+  cir.func private @umask(!u32i) -> !u32i
+  cir.func private @epoll_create1(!s32i) -> !s32i
+  cir.func private @eventfd(!u32i, !s32i) -> !s32i
+  cir.func private @timerfd_create(!s32i, !s32i) -> !s32i
+  cir.func private @inotify_init1(!s32i) -> !s32i
+}
+
+// -----
+
+// 3. Windows & `-fno-builtin`: stay bare!
+// CHECK-LABEL: module attributes {cir.triple = "x86_64-pc-windows-msvc"}
+// CHECK: cir.func private @dup(!s32i) -> !s32i{{$}}
+// CHECK: cir.func private @socket(!s32i, !s32i, !s32i) -> !s32i{{$}}
+!s32i = !cir.int<s, 32>
+
+module attributes {cir.triple = "x86_64-pc-windows-msvc"} {
+  cir.func private @dup(!s32i) -> !s32i
+  cir.func private @socket(!s32i, !s32i, !s32i) -> !s32i
+}
+
+// -----
+
+// 4. Blanket `-fno-builtin` suppresses on Linux too!
+// CHECK-LABEL: module attributes {cir.triple = "x86_64-unknown-linux-gnu"}
+// CHECK: cir.func private @epoll_create1(!s32i) -> !s32i{{$}}
+!s32i = !cir.int<s, 32>
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  cir.func private @epoll_create1(!s32i) -> !s32i
+  cir.func dso_local @caller(%f: !s32i) -> !s32i extra(#cir<extra({"no-builtins"})>) {
+    %r = cir.call @epoll_create1(%f) : (!s32i) -> !s32i
+    cir.return %r : !s32i
+  }
+}

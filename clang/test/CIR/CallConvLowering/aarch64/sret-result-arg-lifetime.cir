@@ -1,0 +1,46 @@
+// RUN: cir-translate --cir-to-llvmir %s -o - | FileCheck %s
+//
+// A record returned through memory and passed straight to a call that takes
+// it through memory, as passes that forward record values leave it. The
+// argument temporary's lifetime starts before the first call writes the
+// result into it; after the write, LLVM would delete the write as a store to
+// a dead object. `cons` comes first in the module, so its call is lowered
+// first and its argument temporary exists when `prod`'s call is lowered.
+
+!s64i = !cir.int<s, 64>
+!rec_Big = !cir.record<struct "Big" {!s64i, !s64i, !s64i}>
+module attributes {cir.triple = "aarch64-unknown-linux-android29", cir.opt_info = #cir.opt_info<level = 2, size = 0>, cir.lang = #cir.lang<c>, cir.stage = "cir-prepare"} {
+  cir.func private @cons(!rec_Big)
+  cir.func private @prod() -> !rec_Big
+
+  // CHECK-LABEL: define void @same_block()
+  // CHECK:         %[[T:.*]] = alloca %struct.Big
+  // CHECK-NEXT:    call void @llvm.lifetime.start.p0(ptr %[[T]])
+  // CHECK-NEXT:    call void @prod(ptr {{.*}}sret(%struct.Big) {{.*}}%[[T]])
+  // CHECK-NEXT:    call void @cons(ptr {{.*}}%[[T]])
+  // CHECK-NEXT:    call void @llvm.lifetime.end.p0(ptr %[[T]])
+  cir.func @same_block() {
+    %0 = cir.call @prod() : () -> !rec_Big
+    cir.call @cons(%0) : (!rec_Big) -> ()
+    cir.return
+  }
+
+  // When the call that takes the record is in another block, the result
+  // goes through the first call's own temporary and is copied after the
+  // argument temporary's lifetime starts.
+  // CHECK-LABEL: define void @other_block(
+  // CHECK:         call void @prod(ptr {{.*}}sret(%struct.Big) {{.*}}%[[R:[0-9]+]])
+  // CHECK:         call void @llvm.lifetime.start.p0(ptr %[[A:[0-9]+]])
+  // CHECK-NOT:     call
+  // CHECK:         store %struct.Big %{{.*}}, ptr %[[A]]
+  // CHECK-NEXT:    call void @cons(ptr {{.*}}%[[A]])
+  cir.func @other_block(%c: !cir.bool) {
+    %0 = cir.call @prod() : () -> !rec_Big
+    cir.brcond %c ^bb1, ^bb2
+  ^bb1:
+    cir.call @cons(%0) : (!rec_Big) -> ()
+    cir.br ^bb2
+  ^bb2:
+    cir.return
+  }
+}

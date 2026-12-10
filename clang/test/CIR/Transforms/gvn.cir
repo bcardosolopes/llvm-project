@@ -1,0 +1,180 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-gvn))' -o - | FileCheck %s
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-gvn{memory=false}))' -o - | FileCheck %s --check-prefix=NOMEM
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-gvn{abi-safe-types=false}))' -o - | FileCheck %s --check-prefix=ANYTYPE
+
+!s32i = !cir.int<s, 32>
+!rec_P = !cir.record<struct "P" {!s32i, !s32i}>
+!rec_Base = !cir.record<struct "Base" {!s32i}>
+!rec_Derived = !cir.record<struct "Derived" {!s32i, !rec_Base}>
+module {
+  // The join block may be reached after the store in ^bb1: its load stays.
+  // ^bb1 has the entry block as its only predecessor and reuses its load.
+  // CHECK-LABEL: cir.func @join
+  // CHECK: %[[V:.*]] = cir.load %arg0
+  // CHECK: ^bb1:
+  // CHECK-NEXT: cir.binop(add, %[[V]], %[[V]])
+  // CHECK: ^bb2:
+  // CHECK-NEXT: cir.load %arg0
+  cir.func @join(%arg0: !cir.ptr<!s32i>, %arg1: !cir.bool) -> !s32i {
+    %0 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+    cir.brcond %arg1 ^bb1, ^bb2
+  ^bb1:
+    %1 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+    %2 = cir.binop(add, %0, %1) : !s32i
+    cir.store %2, %arg0 : !s32i, !cir.ptr<!s32i>
+    cir.br ^bb2
+  ^bb2:
+    %3 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+    %4 = cir.binop(add, %0, %3) : !s32i
+    cir.return %4 : !s32i
+  }
+
+  // The cleanup region runs after the scope's body: the store in the body
+  // reaches it, so its load stays.
+  // CHECK-LABEL: cir.func @scopeCleanup
+  // CHECK: %[[V:.*]] = cir.load %arg0
+  // CHECK: cir.scope {
+  // CHECK-NEXT: cir.binop(add, %[[V]], %[[V]])
+  // CHECK: } cleanup {
+  // CHECK-NEXT: cir.load %arg0
+  // CHECK: }
+  // CHECK-NEXT: cir.load %arg0
+  cir.func @scopeCleanup(%arg0: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+    cir.scope {
+      %1 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+      %2 = cir.binop(add, %0, %1) : !s32i
+      cir.store %2, %arg0 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } cleanup {
+      %3 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+      cir.store %3, %arg0 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    %4 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+    cir.return %4 : !s32i
+  }
+
+  // Without `memory`, only ops without memory effects are numbered.
+  // NOMEM-LABEL: cir.func @noMemory
+  // NOMEM: %[[C:.*]] = cir.const #cir.int<4>
+  // NOMEM-NOT: cir.const
+  // NOMEM: cir.load %arg0
+  // NOMEM: cir.load %arg0
+  // NOMEM: cir.binop(add, %[[C]], %[[C]])
+  cir.func @noMemory(%arg0: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.const #cir.int<4> : !s32i
+    %1 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+    %2 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+    %3 = cir.const #cir.int<4> : !s32i
+    %4 = cir.binop(add, %0, %3) : !s32i
+    %5 = cir.binop(add, %1, %2) : !s32i
+    %6 = cir.binop(add, %4, %5) : !s32i
+    cir.return %6 : !s32i
+  }
+
+  // CallConvLowering coerces a record through memory: its load stays.
+  // CHECK-LABEL: cir.func @recordValue
+  // CHECK: %[[R:.*]] = cir.load %arg0
+  // CHECK: cir.return %[[R]]
+  // ANYTYPE-LABEL: cir.func @recordValue
+  // ANYTYPE-NOT: cir.load
+  // ANYTYPE: cir.return %arg1
+  cir.func @recordValue(%arg0: !cir.ptr<!rec_P>, %arg1: !rec_P) -> !rec_P {
+    cir.store %arg1, %arg0 : !rec_P, !cir.ptr<!rec_P>
+    %0 = cir.load %arg0 : !cir.ptr<!rec_P>, !rec_P
+    cir.return %0 : !rec_P
+  }
+
+  // The stored pointer would take findAlloca's walk from the record load to
+  // another alloca: the pointer load stays.
+  // CHECK-LABEL: cir.func @coercedAddress
+  // CHECK: %[[P:.*]] = cir.load %arg0
+  // CHECK: cir.load %[[P]]
+  // ANYTYPE-LABEL: cir.func @coercedAddress
+  // ANYTYPE: cir.load %arg1
+  cir.func @coercedAddress(%arg0: !cir.ptr<!cir.ptr<!rec_P>>,
+                           %arg1: !cir.ptr<!rec_P>) -> !rec_P {
+    cir.store %arg1, %arg0 : !cir.ptr<!rec_P>, !cir.ptr<!cir.ptr<!rec_P>>
+    %0 = cir.load %arg0 : !cir.ptr<!cir.ptr<!rec_P>>, !cir.ptr<!rec_P>
+    %1 = cir.load %0 : !cir.ptr<!rec_P>, !rec_P
+    cir.return %1 : !rec_P
+  }
+
+  // Through the pointer only a field is read: the stored pointer replaces
+  // the load.
+  // CHECK-LABEL: cir.func @scalarAddress
+  // CHECK-NOT: cir.load %arg0
+  // CHECK: cir.get_member %arg1[1]
+  cir.func @scalarAddress(%arg0: !cir.ptr<!cir.ptr<!rec_P>>,
+                          %arg1: !cir.ptr<!rec_P>) -> !s32i {
+    cir.store %arg1, %arg0 : !cir.ptr<!rec_P>, !cir.ptr<!cir.ptr<!rec_P>>
+    %0 = cir.load %arg0 : !cir.ptr<!cir.ptr<!rec_P>>, !cir.ptr<!rec_P>
+    %1 = cir.get_member %0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %2 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    cir.return %2 : !s32i
+  }
+
+  // A call's cleanup region is left as it is, and so are the values it uses:
+  // FlattenCFG copies cleanups and compares them.
+  // CHECK-LABEL: cir.func @callCleanup
+  // CHECK: %[[C:.*]] = cir.const #cir.int<1>
+  // CHECK: %[[L1:.*]] = cir.load %arg0
+  // CHECK: %[[L2:.*]] = cir.load %arg0
+  // CHECK: cir.call exception @mayThrow() : () -> () cleanup {
+  // CHECK-NEXT: %[[C2:.*]] = cir.const #cir.int<1>
+  // CHECK-NEXT: cir.call @use(%[[C2]])
+  // CHECK-NEXT: cir.call @use(%[[L2]])
+  // CHECK: cir.call @use(%[[C]])
+  // CHECK-NEXT: cir.call @use(%[[L1]])
+  cir.func private @mayThrow()
+  cir.func private @use(!s32i)
+  cir.func @callCleanup(%arg0: !cir.ptr<!s32i>) {
+    %0 = cir.const #cir.int<1> : !s32i
+    %1 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+    %2 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+    cir.call exception @mayThrow() : () -> () cleanup {
+      %3 = cir.const #cir.int<1> : !s32i
+      cir.call @use(%3) : (!s32i) -> ()
+      cir.call @use(%2) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.call @use(%0) : (!s32i) -> ()
+    cir.call @use(%1) : (!s32i) -> ()
+    cir.return
+  }
+
+  // A base or derived class address only adds an offset: equal ones number
+  // alike across a write. A null-checked one and a `nonnull` one with the
+  // same operands stay two values.
+  // CHECK-LABEL: cir.func @classAddresses
+  // CHECK: %[[B:.*]] = cir.base_class_addr %arg0 : !cir.ptr<!rec_Derived> nonnull [4]
+  // CHECK: %[[BC:.*]] = cir.base_class_addr %arg0 : !cir.ptr<!rec_Derived> [4]
+  // CHECK: %[[D:.*]] = cir.derived_class_addr %arg1 : !cir.ptr<!rec_Base> [4]
+  // CHECK: cir.store
+  // CHECK-NOT: cir.base_class_addr
+  // CHECK-NOT: cir.derived_class_addr
+  // CHECK: cir.call @useB(%[[B]])
+  // CHECK-NEXT: cir.call @useB(%[[BC]])
+  // CHECK-NEXT: cir.call @useD(%[[D]])
+  // CHECK-NEXT: cir.call @useB(%[[B]])
+  // CHECK-NEXT: cir.call @useD(%[[D]])
+  cir.func private @useB(!cir.ptr<!rec_Base>)
+  cir.func private @useD(!cir.ptr<!rec_Derived>)
+  cir.func @classAddresses(%arg0: !cir.ptr<!rec_Derived>,
+                           %arg1: !cir.ptr<!rec_Base>, %arg2: !cir.ptr<!s32i>) {
+    %0 = cir.base_class_addr %arg0 : !cir.ptr<!rec_Derived> nonnull [4] -> !cir.ptr<!rec_Base>
+    %1 = cir.base_class_addr %arg0 : !cir.ptr<!rec_Derived> [4] -> !cir.ptr<!rec_Base>
+    %2 = cir.derived_class_addr %arg1 : !cir.ptr<!rec_Base> [4] -> !cir.ptr<!rec_Derived>
+    %3 = cir.const #cir.int<1> : !s32i
+    cir.store %3, %arg2 : !s32i, !cir.ptr<!s32i>
+    %4 = cir.base_class_addr %arg0 : !cir.ptr<!rec_Derived> nonnull [4] -> !cir.ptr<!rec_Base>
+    %5 = cir.derived_class_addr %arg1 : !cir.ptr<!rec_Base> [4] -> !cir.ptr<!rec_Derived>
+    cir.call @useB(%0) : (!cir.ptr<!rec_Base>) -> ()
+    cir.call @useB(%1) : (!cir.ptr<!rec_Base>) -> ()
+    cir.call @useD(%2) : (!cir.ptr<!rec_Derived>) -> ()
+    cir.call @useB(%4) : (!cir.ptr<!rec_Base>) -> ()
+    cir.call @useD(%5) : (!cir.ptr<!rec_Derived>) -> ()
+    cir.return
+  }
+}

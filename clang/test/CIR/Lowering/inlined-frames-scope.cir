@@ -1,0 +1,31 @@
+// RUN: cir-translate --cir-to-llvmir %s -o - | FileCheck %s
+//
+// A module that says it holds inlined frames (`cir.inlined_frames`, which
+// cir-structured-inline's `slot-a` policy sets before lowering) has them
+// scoped as the CIR inliner of lowering scopes its own: the inlined code is in
+// its callee's subprogram, inlined at the call. The callee is gone, so its
+// subprogram comes from the name and location the frame records.
+
+!s32i = !cir.int<s, 32>
+#inl = #cir.inlined_function<@_Z6addOnei, loc("inlined-frames-scope.cpp":1:1)>
+
+module attributes {cir.inlined_frames, cir.debug_dwarf_version = 5 : i32, cir.debug_emission_kind = 2 : i32, cir.debug_is_optimized, cir.debug_lang = 33 : i32, cir.triple = "aarch64-unknown-linux-android26"} {
+  cir.func dso_local @_Z5twicei(%arg0: !s32i loc("inlined-frames-scope.cpp":2:11)) -> !s32i {
+    %0 = cir.const #cir.int<1> : !s32i loc(callsite(fused<#inl>["inlined-frames-scope.cpp":1:70] at "inlined-frames-scope.cpp":2:27))
+    %1 = cir.binop(add, %arg0, %0) nsw : !s32i loc(callsite(fused<#inl>["inlined-frames-scope.cpp":1:66] at "inlined-frames-scope.cpp":2:27))
+    cir.return %1 : !s32i loc("inlined-frames-scope.cpp":2:20)
+  } loc("inlined-frames-scope.cpp":2:1)
+
+  // FlattenCFG declares a runtime function (`__cxa_throw`) at the location of
+  // the first op that needs it, which can be inlined code. The function takes
+  // the location of the outermost call.
+  cir.func private @declaredInInlinedCode() loc(callsite(fused<#inl>["inlined-frames-scope.cpp":1:70] at "inlined-frames-scope.cpp":2:27))
+} loc("inlined-frames-scope.cpp":0:0)
+
+// CHECK: define {{.*}} @_Z5twicei({{.*}} !dbg ![[TWICE:[0-9]+]]
+// CHECK: add nsw i32 {{.*}}, !dbg ![[ADD:[0-9]+]]
+// CHECK: declare {{.*}}void @declaredInInlinedCode()
+// CHECK-DAG: ![[TWICE]] = distinct !DISubprogram(name: "twice"
+// CHECK-DAG: ![[ADD]] = !DILocation(line: 1, column: 66, scope: ![[CALLEE:[0-9]+]], inlinedAt: ![[AT:[0-9]+]])
+// CHECK-DAG: ![[CALLEE]] = distinct !DISubprogram(name: "addOne", linkageName: "_Z6addOnei"
+// CHECK-DAG: ![[AT]] = !DILocation(line: 2, column: 27, scope: ![[TWICE]])

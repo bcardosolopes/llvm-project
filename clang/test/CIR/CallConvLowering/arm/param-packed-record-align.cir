@@ -1,0 +1,42 @@
+// RUN: cir-translate --cir-to-llvmir %s -o %t.ll
+// RUN: opt -passes=verify -disable-output %t.ll
+// RUN: FileCheck %s < %t.ll
+
+// A 32-byte record that CIR lays out packed (alignment 1), passed on armv7
+// as `[8 x i32]` (webrtc's `Vp8FrameConfig`), whose parameter has no local
+// of its own. The slot the prolog fills takes at least the alignment of the
+// type the argument arrives as, 4, so the store of the incoming `[8 x i32]`
+// is aligned. A call that passes the parameter on reads it as `[8 x i32]`
+// from a temporary, which takes that alignment too: the load claims 4, and
+// a temporary aligned to 1 would make that claim false.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!rec_Vp8 = !cir.record<struct "Vp8FrameConfig" packed padded {!cir.bool, !cir.array<!u8i x 3>, !s32i, !s32i, !s32i, !s32i, !s32i, !cir.bool, !cir.bool, !u8i, !u8i, !cir.bool, !cir.array<!u8i x 3>}>
+!rec_Holder = !cir.record<struct "Holder" {!s32i, !rec_Vp8}>
+module attributes {cir.triple = "armv7a-unknown-linux-android26",
+                   cir.stage = "cir-prepare",
+                   cir.target_abi = "aapcs-linux",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func @callee(%arg0: !cir.ptr<!rec_Holder>, %arg1: !rec_Vp8) {
+    %0 = cir.get_member %arg0[1] {name = "config"} : !cir.ptr<!rec_Holder> -> !cir.ptr<!rec_Vp8>
+    cir.store align(4) %arg1, %0 : !rec_Vp8, !cir.ptr<!rec_Vp8>
+    cir.return
+  }
+
+  // CHECK-LABEL: define void @forward(ptr {{.*}}%0, [8 x i32] %1)
+  // CHECK: %[[S:[0-9]+]] = alloca %struct.Vp8FrameConfig, i64 1, align 4
+  // CHECK-NEXT: store [8 x i32] %1, ptr %[[S]], align 4
+  // CHECK-NEXT: %[[T:[0-9]+]] = alloca %struct.Vp8FrameConfig, i64 1, align 4
+  // CHECK: %[[M:.*]] = getelementptr inbounds nuw %struct.Holder, ptr %{{.*}}, i32 0, i32 1
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i{{32|64}}(ptr align 4 %[[M]], ptr align 4 %[[S]], i{{32|64}} 32, i1 false)
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i{{32|64}}(ptr align 4 %[[T]], ptr align 4 %[[S]], i{{32|64}} 32, i1 false)
+  // CHECK-NEXT: %[[V:[0-9]+]] = load [8 x i32], ptr %[[T]], align 4
+  // CHECK-NEXT: call void @callee(ptr {{.*}}%0, [8 x i32] %[[V]])
+  cir.func @forward(%arg0: !cir.ptr<!rec_Holder>, %arg1: !rec_Vp8) {
+    %0 = cir.get_member %arg0[1] {name = "config"} : !cir.ptr<!rec_Holder> -> !cir.ptr<!rec_Vp8>
+    cir.store align(4) %arg1, %0 : !rec_Vp8, !cir.ptr<!rec_Vp8>
+    cir.call @callee(%arg0, %arg1) : (!cir.ptr<!rec_Holder>, !rec_Vp8) -> ()
+    cir.return
+  }
+}

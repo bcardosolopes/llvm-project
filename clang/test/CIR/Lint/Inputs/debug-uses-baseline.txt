@@ -1,0 +1,51 @@
+# Unannotated use queries per file; see check_debug_uses.py.
+CIRCanonicalize.cpp 2
+CIRInliner.cpp 2
+# ContainerDataFlow.cpp: +1, the string-fold port walks a call
+# result's users; debug users count until debug uses are not uses (design D).
+ContainerDataFlow.cpp 2
+ContainerStateAnalysis.cpp 8
+DeadArgElim.cpp 1
+DeadMovedFromDtor.cpp 17
+DeadSlots.cpp 2
+FlattenCFG.cpp 24
+# FunctionAttrs.cpp: the slot scans keep stores or loads only, and isPrivateSlot
+# and the capture walk skip debug ops.
+FunctionAttrs.cpp 4
+FunctionDevirt.cpp 21
+GVN.cpp 7
+HierarchyDevirt.cpp 1
+HoistAllocas.cpp 1
+LibOpt.cpp 3
+# LibcxxRedundantChecks.cpp: +2, slot scans refuse a debug
+# declaration until debug uses are not uses (design D); then they are safe.
+LibcxxRedundantChecks.cpp 8
+LifetimeCheck.cpp 3
+LiveObjectAnalysis.cpp 1
+LoopAnalysis.cpp 18
+# LoopOpt.cpp: +1, the pure-math LICM port erases a call whose
+# result has no uses; a debug value keeps it until design D.
+LoopOpt.cpp 14
+LoweringPrepare.cpp 1
+LoweringPrepareAArch64CXXABI.cpp 10
+LoweringPrepareVAArgStack.h 4
+MakeSharedStackPromo.cpp 8
+MoveSemanticsUtils.cpp 1
+ObjectLifetimes.cpp 4
+PointsToAnalysis.cpp 8
+PointsToAnalysis.h 1
+RecordCopies.cpp 5
+RefcountOpt.cpp 38
+RefcountOptAggregates.cpp 9
+SCCP.cpp 1
+SCFPrepare.cpp 2
+SpecializeContext.cpp 1
+# StdContainerOpt.cpp: +4, the string-fold port checks and walks
+# a call result's users; debug users count until design D.
+StdContainerOpt.cpp 17
+StdQueries.cpp 5
+StdSpecialize.cpp 6
+TailMerge.cpp 3
+TargetLowering/LowerFunction.cpp 71
+TargetLowering/LoweringPrepareX86CXXABI.cpp 4
+VectorReserveOpt.cpp 3

@@ -15,7 +15,9 @@
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/Parser/Parser.h"
 
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Alignment.h"
 #include "llvm/Support/Endian.h"
@@ -264,4 +266,87 @@ TEST(Bytecode, DeepCallSiteLoc) {
 
   // Verify the location matches.
   EXPECT_EQ(module.get()->getLoc(), roundTripped->getLoc());
+}
+
+TEST(Bytecode, LazyLocations) {
+  MLIRContext context;
+  ParserConfig config(&context);
+  OwningOpRef<Operation *> module = parseSourceString(R"(
+    module {
+      module @lazy {
+        module @leaf {}
+      } loc("lazy-op")
+    }
+  )",
+                                                      config);
+  ASSERT_TRUE(module);
+  std::string bytecode;
+  llvm::raw_string_ostream os(bytecode);
+  ASSERT_TRUE(succeeded(writeBytecodeToFile(module.get(), os)));
+
+  // A deferred op's region is empty until it is materialized.
+  ParserConfig lazyConfig(&context, /*verifyAfterParse=*/false);
+  for (bool lazyLocations : {false, true}) {
+    Block block;
+    BytecodeReader reader(llvm::MemoryBufferRef(bytecode, "string-buffer"),
+                          lazyConfig, /*lazyLoad=*/true);
+    reader.setLazyLocations(lazyLocations);
+    auto isLazy = [](Operation *op) {
+      auto name = op->getAttrOfType<StringAttr>("sym_name");
+      return name && name.getValue() == "lazy";
+    };
+    ASSERT_TRUE(succeeded(reader.readTopLevel(
+        &block, [&](Operation *op) { return !isLazy(op); })));
+    Operation *lazy = &block.front().getRegion(0).front().front();
+    ASSERT_TRUE(isLazy(lazy));
+    ASSERT_TRUE(reader.isMaterializable(lazy));
+    EXPECT_EQ(isa<UnknownLoc>(lazy->getLoc()), lazyLocations);
+    ASSERT_TRUE(succeeded(reader.materialize(lazy)));
+    EXPECT_EQ(lazy->getLoc(),
+              Location(NameLoc::get(StringAttr::get(&context, "lazy-op"))));
+    ASSERT_TRUE(succeeded(reader.finalize()));
+  }
+}
+
+// An attribute and type section of 2 GiB or more. The reader indexes each
+// entry of the section by its offset, so an offset past 2 GiB must neither
+// overflow nor be refused. One dense attribute of 2 GiB plus 1 MiB of bytes,
+// written as one entry of the section, puts the section past that size.
+TEST(Bytecode, AttrTypeSectionOver2GiB) {
+  MLIRContext context;
+  constexpr int64_t kSize = (int64_t(1) << 31) + (int64_t(1) << 20);
+  Builder builder(&context);
+  auto type = RankedTensorType::get({kSize}, builder.getI8Type());
+  Attribute large;
+  {
+    // Not a splat: the reader must take every byte from the section.
+    std::vector<char> data(kSize, 0);
+    data[kSize / 2] = 1;
+    data.back() = 2;
+    large = DenseElementsAttr::getFromRawBuffer(type, data);
+  }
+  OwningOpRef<ModuleOp> module = ModuleOp::create(UnknownLoc::get(&context));
+  module->getOperation()->setAttr("bytecode.large", large);
+  // A second entry, which the section holds after the large one.
+  module->getOperation()->setAttr("bytecode.small",
+                                  builder.getI64ArrayAttr({7}));
+
+  std::string bytecode;
+  bytecode.reserve(kSize + (int64_t(1) << 20));
+  {
+    llvm::raw_string_ostream os(bytecode);
+    ASSERT_TRUE(succeeded(writeBytecodeToFile(module.get(), os)));
+  }
+  ASSERT_GT(bytecode.size(), size_t(1) << 31);
+
+  ParserConfig config(&context);
+  std::unique_ptr<Block> block = std::make_unique<Block>();
+  ASSERT_TRUE(succeeded(readBytecodeFile(
+      llvm::MemoryBufferRef(bytecode, "string-buffer"), block.get(), config)));
+  ASSERT_FALSE(block->empty());
+  Operation *roundTripped = &block->front();
+  // Attributes are uniqued in the context, so equal values are one attribute.
+  EXPECT_EQ(roundTripped->getAttr("bytecode.large"), large);
+  EXPECT_EQ(roundTripped->getAttr("bytecode.small"),
+            module->getOperation()->getAttr("bytecode.small"));
 }

@@ -1,0 +1,120 @@
+// RUN: cir-opt %s --cir-gvn | FileCheck %s
+
+// Verifies CIR GVN value-numbers and avoids clobbering loads across pure
+// register-only LLVM intrinsics (NVPTX architectural thread/block coordinate
+// registers & pure math, x86 SSE2/BMI/CRC32, AArch64 CRC32/NEON, and target-
+// independent bit/math intrinsics), and avoids clobbering or escaping locals
+// across `cir.prefetch` and `cir.assume`, while keeping time/preemption-varying
+// (`nvvm.read.ptx.sreg.clock`, `warpid`, `x86.rdtsc`), synchronizing
+// (`nvvm.barrier0`), and pointer-taking intrinsics conservatively unmodeled.
+
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+!s8i = !cir.int<s, 8>
+!v16s8 = !cir.vector<16 x !s8i>
+
+module {
+  // 1. CUDA thread/block coordinates + nvvm.fma: duplicate coordinate reads and
+  //    FMA CSE, and memory load %v1 is forwarded across both!
+  // CHECK-LABEL: cir.func dso_local @cuda_coord_fma_cse
+  // CHECK: %[[TID:.*]] = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x"
+  // CHECK: %[[CTA:.*]] = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ctaid.x"
+  // CHECK: %[[V1:.*]] = cir.load %arg0
+  // CHECK: %[[FMA:.*]] = cir.call_llvm_intrinsic "nvvm.fma.rn.f"
+  // CHECK-NOT: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x"
+  // CHECK-NOT: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ctaid.x"
+  // CHECK-NOT: cir.call_llvm_intrinsic "nvvm.fma.rn.f"
+  // CHECK-NOT: cir.load %arg0
+  // CHECK: cir.return
+  cir.func dso_local @cuda_coord_fma_cse(%p: !cir.ptr<!cir.float>, %k: !cir.float) -> !cir.float {
+    %t1 = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %c1 = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ctaid.x" : () -> !s32i
+    %v1 = cir.load %p : !cir.ptr<!cir.float>, !cir.float
+    %f1 = cir.call_llvm_intrinsic "nvvm.fma.rn.f" %v1, %k, %k : (!cir.float, !cir.float, !cir.float) -> !cir.float
+    %t2 = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %c2 = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ctaid.x" : () -> !s32i
+    %v2 = cir.load %p : !cir.ptr<!cir.float>, !cir.float
+    %f2 = cir.call_llvm_intrinsic "nvvm.fma.rn.f" %v2, %k, %k : (!cir.float, !cir.float, !cir.float) -> !cir.float
+    %s1 = cir.binop(add, %t1, %t2) : !s32i
+    %s2 = cir.binop(add, %c1, %c2) : !s32i
+    %s3 = cir.binop(add, %s1, %s2) : !s32i
+    %sf = cir.cast int_to_float %s3 : !s32i -> !cir.float
+    %r1 = cir.binop(add, %f1, %f2) : !cir.float
+    %r2 = cir.binop(add, %r1, %sf) : !cir.float
+    cir.return %r2 : !cir.float
+  }
+
+  // 2. x86 F14 / BMI / CRC32 + cir.prefetch + cir.assume: CSEs duplicate
+  //    intrinsics and forwards escaped load across prefetch, assume, crc32,
+  //    bzhi, and pmovmskb without erasing prefetch or assume!
+  // CHECK-LABEL: cir.func dso_local @x86_f14_prefetch_assume
+  // CHECK: %[[L1:.*]] = cir.load %arg0
+  // CHECK: cir.prefetch
+  // CHECK: cir.assume
+  // CHECK: %[[CRC:.*]] = cir.call_llvm_intrinsic "x86.sse42.crc32.64.64"
+  // CHECK: %[[BZ:.*]] = cir.call_llvm_intrinsic "x86.bmi.bzhi.64"
+  // CHECK: %[[PM:.*]] = cir.call_llvm_intrinsic "x86.sse2.pmovmskb.128"
+  // CHECK-NOT: cir.call_llvm_intrinsic "x86.sse42.crc32.64.64"
+  // CHECK-NOT: cir.call_llvm_intrinsic "x86.bmi.bzhi.64"
+  // CHECK-NOT: cir.call_llvm_intrinsic "x86.sse2.pmovmskb.128"
+  // CHECK-NOT: cir.load %arg0
+  // CHECK: cir.return
+  cir.func dso_local @x86_f14_prefetch_assume(%p: !cir.ptr<!u64i>, %v: !v16s8, %cond: !cir.bool) -> !u64i {
+    %x1 = cir.load %p : !cir.ptr<!u64i>, !u64i
+    %vp = cir.cast bitcast %p : !cir.ptr<!u64i> -> !cir.ptr<!cir.void>
+    cir.prefetch read locality(3) %vp : !cir.ptr<!cir.void>
+    cir.assume %cond : !cir.bool
+    %h1 = cir.call_llvm_intrinsic "x86.sse42.crc32.64.64" %x1, %x1 : (!u64i, !u64i) -> !u64i
+    %b1 = cir.call_llvm_intrinsic "x86.bmi.bzhi.64" %h1, %x1 : (!u64i, !u64i) -> !u64i
+    %m1 = cir.call_llvm_intrinsic "x86.sse2.pmovmskb.128" %v : (!v16s8) -> !s32i
+    %x2 = cir.load %p : !cir.ptr<!u64i>, !u64i
+    %h2 = cir.call_llvm_intrinsic "x86.sse42.crc32.64.64" %x2, %x2 : (!u64i, !u64i) -> !u64i
+    %b2 = cir.call_llvm_intrinsic "x86.bmi.bzhi.64" %h2, %x2 : (!u64i, !u64i) -> !u64i
+    %m2 = cir.call_llvm_intrinsic "x86.sse2.pmovmskb.128" %v : (!v16s8) -> !s32i
+    %ms = cir.binop(add, %m1, %m2) : !s32i
+    %mu = cir.cast integral %ms : !s32i -> !u64i
+    %s1 = cir.binop(add, %b1, %b2) : !u64i
+    %s2 = cir.binop(add, %s1, %mu) : !u64i
+    cir.return %s2 : !u64i
+  }
+
+  // 3. NEGATIVE: time-varying & preemption-varying registers (`clock`, `warpid`,
+  //    `x86.rdtsc`) MUST NOT CSE and MUST conservatively clobber escaped loads!
+  // CHECK-LABEL: cir.func dso_local @neg_clock_warpid_rdtsc
+  // CHECK: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.clock"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.clock"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.warpid"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.warpid"
+  // CHECK: cir.call_llvm_intrinsic "x86.rdtsc"
+  // CHECK: cir.call_llvm_intrinsic "x86.rdtsc"
+  // CHECK: cir.return
+  cir.func dso_local @neg_clock_warpid_rdtsc() -> !u64i {
+    %c1 = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.clock" : () -> !s32i
+    %c2 = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.clock" : () -> !s32i
+    %w1 = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.warpid" : () -> !s32i
+    %w2 = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.warpid" : () -> !s32i
+    %r1 = cir.call_llvm_intrinsic "x86.rdtsc" : () -> !u64i
+    %r2 = cir.call_llvm_intrinsic "x86.rdtsc" : () -> !u64i
+    %s1 = cir.binop(add, %c1, %c2) : !s32i
+    %s2 = cir.binop(add, %w1, %w2) : !s32i
+    %s3 = cir.binop(add, %s1, %s2) : !s32i
+    %su = cir.cast integral %s3 : !s32i -> !u64i
+    %u1 = cir.binop(add, %r1, %r2) : !u64i
+    %u2 = cir.binop(add, %u1, %su) : !u64i
+    cir.return %u2 : !u64i
+  }
+
+  // 4. NEGATIVE: barrier / synchronizing intrinsic MUST clobber escaped loads!
+  // CHECK-LABEL: cir.func dso_local @neg_barrier_clobbers
+  // CHECK: cir.load %arg0
+  // CHECK: cir.call_llvm_intrinsic "nvvm.barrier0"
+  // CHECK: cir.load %arg0
+  // CHECK: cir.return
+  cir.func dso_local @neg_barrier_clobbers(%p: !cir.ptr<!s32i>) -> !s32i {
+    %a = cir.load %p : !cir.ptr<!s32i>, !s32i
+    cir.call_llvm_intrinsic "nvvm.barrier0" : () -> ()
+    %b = cir.load %p : !cir.ptr<!s32i>, !s32i
+    %s = cir.binop(add, %a, %b) : !s32i
+    cir.return %s : !s32i
+  }
+}

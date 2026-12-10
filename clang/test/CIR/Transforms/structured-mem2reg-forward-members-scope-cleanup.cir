@@ -1,0 +1,73 @@
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir.func( \
+// RUN:   cir-structured-mem2reg{forward-members=true forward-copies=true}))' \
+// RUN:   -o - | FileCheck %s
+
+// A `cir.scope` may carry a cleanup region, which runs when the scope is
+// left. The member forwarding does not model it, so it skips a function
+// that has one. CIRGen leaves that region empty; these come from text.
+
+!s32i = !cir.int<s, 32>
+!rec_S = !cir.record<struct "S" {!s32i, !s32i}>
+module attributes {cir.triple = "aarch64-unknown-linux-android26",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @use(!s32i)
+
+  // The cleanup writes the member after the body's store: the load after the
+  // scope stays.
+  // CHECK-LABEL: cir.func @readAfterScope(
+  // CHECK: } cleanup {
+  // CHECK: %[[V:.*]] = cir.load %{{.*}} : !cir.ptr<!s32i>, !s32i
+  // CHECK-NEXT: cir.call @use(%[[V]])
+  cir.func @readAfterScope(%arg0: !s32i, %arg1: !s32i) {
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s"] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+    cir.scope {
+      cir.store %arg0, %1 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } cleanup {
+      cir.store %arg1, %1 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    %2 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    cir.call @use(%2) : (!s32i) -> ()
+    cir.return
+  }
+
+  // The cleanup reads the member after the body wrote it: the load in the
+  // cleanup stays.
+  // CHECK-LABEL: cir.func @readInCleanup(
+  // CHECK: } cleanup {
+  // CHECK-NEXT: %[[V:.*]] = cir.load %{{.*}} : !cir.ptr<!s32i>, !s32i
+  // CHECK-NEXT: cir.call @use(%[[V]])
+  cir.func @readInCleanup(%arg0: !s32i, %arg1: !s32i) {
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s"] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+    cir.store %arg0, %1 : !s32i, !cir.ptr<!s32i>
+    cir.scope {
+      cir.store %arg1, %1 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } cleanup {
+      %2 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+      cir.call @use(%2) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // Without a cleanup region the same function forwards.
+  // CHECK-LABEL: cir.func @control(
+  // CHECK-NOT: cir.load
+  // CHECK: cir.call @use(%arg1)
+  cir.func @control(%arg0: !s32i, %arg1: !s32i) {
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s"] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+    cir.scope {
+      cir.store %arg0, %1 : !s32i, !cir.ptr<!s32i>
+      cir.store %arg1, %1 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    %2 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    cir.call @use(%2) : (!s32i) -> ()
+    cir.return
+  }
+}

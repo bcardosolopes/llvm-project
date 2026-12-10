@@ -1,0 +1,54 @@
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+
+module {
+  cir.func @count(%arg0: !s32i) -> !s32i {
+    // expected-error@below {{branch has 0 operands for successor #1, but target block has 1}}
+    cir.asm.goto(x86_att,
+      out = [],
+      in = [%arg0 : !s32i],
+      in_out = [],
+      {"testl $0, $0; jne ${1:l}" "r,!i"}) side_effects labels ["lab"] targets [^bb1, ^bb2]
+  ^bb1:
+    cir.br ^bb2(%arg0 : !s32i)
+  ^bb2(%0: !s32i):
+    cir.return %0 : !s32i
+  }
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+
+module {
+  cir.func @type(%arg0: !s32i, %arg1: !s64i) -> !s32i {
+    // expected-error@below {{type mismatch for bb argument #0 of successor #1}}
+    cir.asm.goto(x86_att,
+      out = [],
+      in = [%arg0 : !s32i],
+      in_out = [],
+      {"testl $0, $0; jne ${1:l}" "r,!i"}) side_effects labels ["lab"] targets [^bb1, ^bb2(%arg1 : !s64i)]
+  ^bb1:
+    cir.br ^bb2(%arg0 : !s32i)
+  ^bb2(%0: !s32i):
+    cir.return %0 : !s32i
+  }
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+
+module {
+  cir.func @too_few_groups(%arg0: !s32i) -> !s32i {
+    // expected-error@below {{has 2 groups of target operands for 3 targets}}
+    "cir.asm.goto"(%arg0, %arg0)[^bb1, ^bb2, ^bb3] <{asm_flavor = 0 : i32, asm_string = "jne ${1:l}; jne ${2:l}", constraints = "r,!i,!i", dest_operands_segments = array<i32: 1, 0>, label_names = ["a", "b"], operandSegmentSizes = array<i32: 1, 1>, operand_attrs = [{}], operands_segments = array<i32: 0, 1, 0>, side_effects}> : (!s32i, !s32i) -> ()
+  ^bb1(%0: !s32i):
+    cir.return %0 : !s32i
+  ^bb2:
+    cir.return %arg0 : !s32i
+  ^bb3:
+    cir.return %arg0 : !s32i
+  }
+}

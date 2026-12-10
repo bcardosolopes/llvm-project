@@ -1,0 +1,46 @@
+// RUN: cir-opt --cir-points-to-diagnostics --verify-diagnostics %s -o /dev/null
+
+// Code the analysis does not see may write a location it reads with an
+// ordered or volatile load, and may read and write a location it stores to
+// that way. Such a load may return anything, and after such a store the
+// location may hold anything; a plain load and store keep their exact sets.
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func dso_local @plain() {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["local"] {alignment = 4 : i64}
+    %1 = cir.alloca !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, ["ptr_to_local"] {alignment = 8 : i64}
+    cir.store align(8) %0, %1 : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>> // expected-remark {{store { ptr_to_local }}}
+    %2 = cir.const #cir.int<1> : !s32i
+    %3 = cir.load align(8) %1 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i> // expected-remark {{load { ptr_to_local }}}
+    cir.store align(4) %2, %3 : !s32i, !cir.ptr<!s32i> // expected-remark {{store { local }}}
+    cir.return
+  }
+  cir.func dso_local @atomic_load() {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["local"] {alignment = 4 : i64}
+    %1 = cir.alloca !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, ["ptr_to_local"] {alignment = 8 : i64}
+    cir.store align(8) %0, %1 : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>> // expected-remark {{store { ptr_to_local }}}
+    %2 = cir.const #cir.int<1> : !s32i
+    %3 = cir.load align(8) atomic(acquire) %1 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i> // expected-remark {{load { ptr_to_local }}}
+    cir.store align(4) %2, %3 : !s32i, !cir.ptr<!s32i> // expected-remark {{store { :unknown:, local }}}
+    cir.return
+  }
+  cir.func dso_local @volatile_load() {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["local"] {alignment = 4 : i64}
+    %1 = cir.alloca !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, ["ptr_to_local"] {alignment = 8 : i64}
+    cir.store align(8) %0, %1 : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>> // expected-remark {{store { ptr_to_local }}}
+    %2 = cir.const #cir.int<1> : !s32i
+    %3 = cir.load volatile align(8) %1 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i> // expected-remark {{load { ptr_to_local }}}
+    cir.store align(4) %2, %3 : !s32i, !cir.ptr<!s32i> // expected-remark {{store { :unknown:, local }}}
+    cir.return
+  }
+  cir.func dso_local @atomic_store() {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["local"] {alignment = 4 : i64}
+    %1 = cir.alloca !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, ["ptr_to_local"] {alignment = 8 : i64}
+    cir.store align(8) atomic(release) %0, %1 : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>> // expected-remark {{store { ptr_to_local }}}
+    %2 = cir.const #cir.int<1> : !s32i
+    %3 = cir.load align(8) %1 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i> // expected-remark {{load { ptr_to_local }}}
+    cir.store align(4) %2, %3 : !s32i, !cir.ptr<!s32i> // expected-remark {{store { :unknown:, local }}}
+    cir.return
+  }
+}

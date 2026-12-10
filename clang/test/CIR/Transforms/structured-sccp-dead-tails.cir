@@ -1,0 +1,226 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp{erase-dead-tails=true}))' -o %t.cir
+// RUN: FileCheck %s --input-file=%t.cir
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp{erase-dead-tails=true solver-only=true}))' -o %t.solver.cir
+// RUN: diff %t.cir %t.solver.cir
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp))' -o - | FileCheck %s --check-prefix=OFF
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp{erase-dead-tails=true}))' -mlir-pass-statistics -o /dev/null 2>&1 | FileCheck %s --check-prefix=STATS
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp{erase-dead-tails=true}),cir-hoist-allocas,cir-flatten-cfg)' --verify-each -o /dev/null
+//
+// cir-structured-sccp with erase-dead-tails: the ops after an op that cannot
+// complete go, and cir.unreachable ends their block.
+
+!s32i = !cir.int<s, 32>
+
+module {
+  cir.func private @fail() attributes {noreturn}
+  cir.func private @use(!s32i)
+
+  // A failing check in do { } while (0), as TORCH_CHECK expands: the loop
+  // is its body, and nothing after it runs.
+  // CHECK-LABEL: cir.func @check_fails(
+  // CHECK-NOT:     cir.do
+  // CHECK:         cir.call @fail()
+  // CHECK-NEXT:    cir.unreachable
+  // CHECK-NOT:     cir.call @use
+  // CHECK:       }
+  // OFF-LABEL: cir.func @check_fails(
+  // OFF:         cir.do
+  // OFF:         cir.call @use
+  cir.func @check_fails(%x: !s32i) {
+    cir.scope {
+      cir.do {
+        cir.scope {
+          cir.call @fail() : () -> ()
+          cir.unreachable
+        }
+        cir.yield
+      } while {
+        %0 = cir.const #cir.int<0> : !s32i
+        %1 = cir.cast int_to_bool %0 : !s32i -> !cir.bool
+        cir.condition(%1)
+      }
+      cir.call @use(%x) : (!s32i) -> ()
+    }
+    cir.call @use(%x) : (!s32i) -> ()
+    cir.return
+  }
+
+  // Both branches end: what follows the if goes.
+  // CHECK-LABEL: cir.func @both_branches(
+  // CHECK:         cir.trap
+  // CHECK-NEXT:    }
+  // CHECK-NEXT:    cir.unreachable
+  cir.func @both_branches(%c: !cir.bool, %x: !s32i) {
+    cir.if %c {
+      cir.call @fail() : () -> ()
+      cir.unreachable
+    } else {
+      cir.trap
+    }
+    cir.call @use(%x) : (!s32i) -> ()
+    cir.return
+  }
+
+  // An if without else falls through when its condition is false.
+  // CHECK-LABEL: cir.func @then_only(
+  // CHECK:         cir.call @use
+  // CHECK-NEXT:    cir.return
+  cir.func @then_only(%c: !cir.bool, %x: !s32i) {
+    cir.if %c {
+      cir.call @fail() : () -> ()
+      cir.unreachable
+    }
+    cir.call @use(%x) : (!s32i) -> ()
+    cir.return
+  }
+
+  // A scope that returns does not reach what follows it.
+  // CHECK-LABEL: cir.func @returns(
+  // CHECK:         cir.return
+  // CHECK-NEXT:    }
+  // CHECK-NEXT:    cir.unreachable
+  cir.func @returns(%x: !s32i) {
+    cir.scope {
+      cir.call @use(%x) : (!s32i) -> ()
+      cir.return
+    }
+    cir.call @use(%x) : (!s32i) -> ()
+    cir.return
+  }
+
+  // A case that fails leaves the other cases, which the dispatch reaches,
+  // and what follows the switch.
+  // CHECK-LABEL: cir.func @cases(
+  // CHECK:         cir.case(default, []) {
+  // CHECK-NEXT:      cir.call @use
+  // CHECK:         cir.call @use
+  // CHECK-NEXT:    cir.return
+  cir.func @cases(%x: !s32i) {
+    cir.switch(%x : !s32i) {
+      cir.case(equal, [#cir.int<1> : !s32i]) {
+        cir.call @fail() : () -> ()
+        cir.unreachable
+      }
+      cir.case(default, []) {
+        cir.call @use(%x) : (!s32i) -> ()
+        cir.break
+      }
+      cir.yield
+    }
+    cir.call @use(%x) : (!s32i) -> ()
+    cir.return
+  }
+
+  // The cleanup of a scope that cannot complete stays.
+  // CHECK-LABEL: cir.func @keeps_cleanup(
+  // CHECK:         } cleanup {
+  // CHECK-NEXT:      cir.call @use
+  // CHECK:         cir.unreachable
+  // CHECK-NEXT:  }
+  cir.func @keeps_cleanup(%x: !s32i) {
+    cir.scope {
+      cir.call @fail() : () -> ()
+      cir.unreachable
+    } cleanup {
+      cir.call @use(%x) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.call @use(%x) : (!s32i) -> ()
+    cir.return
+  }
+
+  // A ternary whose two sides fail: its result and its users go.
+  // CHECK-LABEL: cir.func @ternary_fails(
+  // CHECK:         cir.ternary
+  // CHECK:         })
+  // CHECK-NEXT:    cir.unreachable
+  cir.func @ternary_fails(%c: !cir.bool) {
+    %r = cir.ternary(%c, true {
+      cir.call @fail() : () -> ()
+      cir.unreachable
+    }, false {
+      cir.call @fail() : () -> ()
+      cir.unreachable
+    }) : (!cir.bool) -> !s32i
+    cir.call @use(%r) : (!s32i) -> ()
+    cir.return
+  }
+
+  // A break leaves the loop body: the rest of the body goes, the loop
+  // stays, and so does what follows it.
+  // CHECK-LABEL: cir.func @breaks(
+  // CHECK:         cir.break
+  // CHECK-NEXT:    }
+  // CHECK-NEXT:    cir.unreachable
+  // CHECK:         cir.call @use
+  // CHECK-NEXT:    cir.return
+  cir.func @breaks(%c: !cir.bool, %x: !s32i) {
+    cir.while {
+      cir.condition(%c)
+    } do {
+      cir.scope {
+        cir.break
+      }
+      cir.call @use(%x) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.call @use(%x) : (!s32i) -> ()
+    cir.return
+  }
+
+  // A continue reaches the condition: the loop may end, so what follows it
+  // stays, and so does the loop.
+  // CHECK-LABEL: cir.func @continues(
+  // CHECK:         cir.do {
+  // CHECK:         cir.call @use
+  // CHECK-NEXT:    cir.return
+  cir.func @continues(%c: !cir.bool, %x: !s32i) {
+    cir.do {
+      cir.scope {
+        cir.continue
+      }
+      cir.yield
+    } while {
+      cir.condition(%c)
+    }
+    cir.call @use(%x) : (!s32i) -> ()
+    cir.return
+  }
+
+  // A value of the tail is used in another block: the tail stays.
+  // CHECK-LABEL: cir.func @used_elsewhere(
+  // CHECK:         cir.scope {
+  // CHECK:         %[[V:.*]] = cir.load
+  // CHECK-NEXT:    cir.br ^bb1
+  // CHECK:         cir.call @use(%[[V]])
+  cir.func @used_elsewhere(%p: !cir.ptr<!s32i>) {
+    cir.scope {
+      cir.call @fail() : () -> ()
+      cir.unreachable
+    }
+    %v = cir.load %p : !cir.ptr<!s32i>, !s32i
+    cir.br ^bb1
+  ^bb1:
+    cir.call @use(%v) : (!s32i) -> ()
+    cir.return
+  }
+  // A loop's condition region must end in cir.condition: it keeps its tail.
+  // CHECK-LABEL: cir.func @cond_fails(
+  // CHECK:         cir.condition
+  cir.func @cond_fails() {
+    cir.while {
+      cir.scope {
+        cir.call @fail() : () -> ()
+        cir.unreachable
+      }
+      %t = cir.const #cir.bool<true> : !cir.bool
+      cir.condition(%t)
+    } do {
+      cir.yield
+    }
+    cir.return
+  }
+}
+
+// STATS: StructuredSCCP
+// STATS-DAG: (S) 1 loops-unwrapped

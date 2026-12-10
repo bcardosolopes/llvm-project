@@ -118,6 +118,13 @@ static cl::opt<int> ColdCCRelFreq(
         "entry frequency, for a call site to be considered cold for enabling "
         "coldcc"));
 
+static cl::opt<bool> StaticInitUnits(
+    "globalopt-static-init-units", cl::Hidden, cl::init(false),
+    cl::desc("Try a constructor tagged !static_init_unit after a constructor "
+             "of an earlier priority could not be evaluated, if its own unit "
+             "has no earlier failure and it reads and writes only its unit's "
+             "variables"));
+
 /// Is this global variable possibly used by a leak checker as a root?  If so,
 /// we might not really want to eliminate the stores to it.
 static bool isLeakCheckerRoot(GlobalVariable *GV) {
@@ -522,6 +529,14 @@ static void transferSRADebugInfo(GlobalVariable *GV, GlobalVariable *NGV,
   }
 }
 
+/// A global that replaces part or all of \p From initializes as part of the
+/// same translation unit; see the static_init_unit comment in
+/// optimizeGlobalsInModule.
+static void copyStaticInitUnit(const GlobalVariable *From, GlobalVariable *To) {
+  if (MDNode *Unit = From->getMetadata("static_init_unit"))
+    To->setMetadata("static_init_unit", Unit);
+}
+
 /// Perform scalar replacement of aggregates on the specified global variable.
 /// This opens the door for other optimizations by exposing the behavior of the
 /// program in a more fine-grained way.  We have determined that this
@@ -587,6 +602,7 @@ static GlobalVariable *SRAGlobal(GlobalVariable *GV, const DataLayout &DL) {
         GV->getThreadLocalMode(), GV->getAddressSpace());
     // Start out by copying attributes from the original, including alignment.
     NGV->copyAttributesFrom(GV);
+    copyStaticInitUnit(GV, NGV);
     NewGlobals.insert({OffsetForTy, NGV});
 
     // Calculate the known alignment of the field.  If the original aggregate
@@ -1202,6 +1218,7 @@ static bool TryToShrinkGlobalToBoolean(GlobalVariable *GV, Constant *OtherVal) {
                                              GV->getThreadLocalMode(),
                                              GV->getType()->getAddressSpace());
   NewGV->copyAttributesFrom(GV);
+  copyStaticInitUnit(GV, NewGV);
   GV->getParent()->insertGlobalVariable(GV->getIterator(), NewGV);
 
   Constant *InitVal = GV->getInitializer();
@@ -1599,6 +1616,7 @@ processInternalGlobal(GlobalVariable *GV, const GlobalStatus &GS,
             GV->getAddressSpace());
         NGV->takeName(GV);
         NGV->copyAttributesFrom(GV);
+        copyStaticInitUnit(GV, NGV);
         GV->replaceAllUsesWith(NGV);
         GV->eraseFromParent();
         GV = NGV;
@@ -2085,13 +2103,16 @@ OptimizeGlobalVars(Module &M,
 
 /// Evaluate static constructors in the function, if we can.  Return true if we
 /// can, false otherwise.
-static bool EvaluateStaticConstructor(Function *F, const DataLayout &DL,
-                                      TargetLibraryInfo *TLI) {
+static bool EvaluateStaticConstructor(
+    Function *F, const DataLayout &DL, TargetLibraryInfo *TLI,
+    std::function<bool(const GlobalVariable &)> AccessFilter = nullptr) {
   // Skip external functions.
   if (F->isDeclaration())
     return false;
   // Call the function.
   Evaluator Eval(DL, TLI);
+  if (AccessFilter)
+    Eval.setGlobalAccessFilter(std::move(AccessFilter));
   Constant *RetValDummy;
   bool EvalSuccess = Eval.EvaluateFunction(F, RetValDummy,
                                            SmallVector<Constant*, 0>());
@@ -2759,6 +2780,18 @@ optimizeGlobalsInModule(Module &M, const DataLayout &DL,
   bool LocalChange = true;
   std::optional<uint32_t> FirstNotFullyEvaluatedPriority;
 
+  // A module linked from several translation units before any of them was
+  // optimized (cir-link's output) tags each constructor and the non-constant
+  // variables of the unit it came from with the same !static_init_unit node.
+  // With -globalopt-static-init-units, a tagged constructor is still tried
+  // after a constructor of an earlier priority failed, provided its own unit
+  // has no failure at an earlier priority and the evaluation reads and writes
+  // no variable of another unit. Off by default: a unit's constructor can
+  // succeed here where the unit optimized alone fails it, which leaves the
+  // unit's later constructors evaluable here but not there.
+  unsigned StaticInitUnitKind = M.getContext().getMDKindID("static_init_unit");
+  DenseMap<const MDNode *, uint32_t> UnitFirstNotFullyEvaluatedPriority;
+
   while (LocalChange) {
     LocalChange = false;
 
@@ -2784,12 +2817,30 @@ optimizeGlobalsInModule(Module &M, const DataLayout &DL,
     // Optimize global_ctors list.
     LocalChange |=
         optimizeGlobalCtorsList(M, [&](uint32_t Priority, Function *F) {
+          const MDNode *Unit =
+              StaticInitUnits ? F->getMetadata(StaticInitUnitKind) : nullptr;
           if (FirstNotFullyEvaluatedPriority &&
-              *FirstNotFullyEvaluatedPriority != Priority)
-            return false;
+              *FirstNotFullyEvaluatedPriority != Priority) {
+            if (!Unit)
+              return false;
+            auto It = UnitFirstNotFullyEvaluatedPriority.find(Unit);
+            if (It != UnitFirstNotFullyEvaluatedPriority.end() &&
+                It->second != Priority)
+              return false;
+            bool Evaluated = EvaluateStaticConstructor(
+                F, DL, &GetTLI(*F), [&](const GlobalVariable &GV) {
+                  return GV.getMetadata(StaticInitUnitKind) == Unit;
+                });
+            if (!Evaluated)
+              UnitFirstNotFullyEvaluatedPriority.try_emplace(Unit, Priority);
+            return Evaluated;
+          }
           bool Evaluated = EvaluateStaticConstructor(F, DL, &GetTLI(*F));
-          if (!Evaluated)
+          if (!Evaluated) {
             FirstNotFullyEvaluatedPriority = Priority;
+            if (Unit)
+              UnitFirstNotFullyEvaluatedPriority.try_emplace(Unit, Priority);
+          }
           return Evaluated;
         });
 
@@ -2819,6 +2870,16 @@ optimizeGlobalsInModule(Module &M, const DataLayout &DL,
     LocalChange |= DeleteDeadIFuncs(M, NotDiscardableComdats);
 
     Changed |= LocalChange;
+  }
+
+  // No evaluation writes a constant, so it needs no unit, and ConstantMerge
+  // leaves alone a global with any metadata but !dbg.
+  for (GlobalVariable &GV : M.globals()) {
+    if (GV.isConstant() && GV.hasMetadata() &&
+        GV.getMetadata(StaticInitUnitKind)) {
+      GV.setMetadata(StaticInitUnitKind, nullptr);
+      Changed = true;
+    }
   }
 
   // TODO: Move all global ctors functions to the end of the module for code

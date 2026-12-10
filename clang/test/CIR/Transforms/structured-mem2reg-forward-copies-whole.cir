@@ -1,0 +1,149 @@
+// RUN: cir-opt %s -split-input-file --pass-pipeline='builtin.module( \
+// RUN:   cir.func(cir-structured-mem2reg{forward-members=true \
+// RUN:   forward-copies=true forward-copies-whole=true}))' -o - \
+// RUN:   | FileCheck %s
+
+// `forward-copies-whole` cases CIRGen does not make from C++ in a test: a
+// volatile copy in, a volatile copy out, a source that points into the
+// local, a read in a loop the copy is outside of, a write to the source
+// between a record load and the call that takes it, and a module without
+// record facts.
+
+!s64i = !cir.int<s, 64>
+!rec_P = !cir.record<struct "P" {!s64i, !s64i}>
+!rec_W = !cir.record<struct "W" {!rec_P, !rec_P}>
+module attributes {cir.triple = "aarch64-unknown-linux-android26",
+                   cir.record_abi = {},
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @sink(!rec_P)
+
+  // The positive control: the whole load reads the source.
+  // CHECK-LABEL: cir.func @control(
+  // CHECK-NEXT: %[[V:.*]] = cir.load align(8) %arg0 : !cir.ptr<!rec_P>, !rec_P
+  // CHECK-NEXT: cir.call @sink(%[[V]])
+  cir.func @control(%arg0: !cir.ptr<!rec_P>) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 8 : i64}
+    cir.copy %arg0 to %0 {src_alignment = 8 : i64} : !cir.ptr<!rec_P>
+    %1 = cir.load align(8) %0 : !cir.ptr<!rec_P>, !rec_P
+    cir.call @sink(%1) : (!rec_P) -> ()
+    cir.return
+  }
+
+  // A volatile copy into the local: the local stays.
+  // CHECK-LABEL: cir.func @volatileIn(
+  // CHECK: cir.copy %arg0 to %[[P:.*]] volatile
+  // CHECK: cir.load align(8) %[[P]] : !cir.ptr<!rec_P>, !rec_P
+  cir.func @volatileIn(%arg0: !cir.ptr<!rec_P>) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 8 : i64}
+    cir.copy %arg0 to %0 volatile : !cir.ptr<!rec_P>
+    %1 = cir.load align(8) %0 : !cir.ptr<!rec_P>, !rec_P
+    cir.call @sink(%1) : (!rec_P) -> ()
+    cir.return
+  }
+
+  // A volatile copy out of the local stays a copy out of it.
+  // CHECK-LABEL: cir.func @volatileOut(
+  // CHECK: cir.copy %arg0 to %[[P:.*]] :
+  // CHECK: cir.copy %[[P]] to %arg1 volatile
+  cir.func @volatileOut(%arg0: !cir.ptr<!rec_P>, %arg1: !cir.ptr<!rec_P>) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 8 : i64}
+    cir.copy %arg0 to %0 : !cir.ptr<!rec_P>
+    cir.copy %0 to %arg1 volatile : !cir.ptr<!rec_P>
+    cir.return
+  }
+
+  // The copy's source is the local's other half: not forwarded.
+  // CHECK-LABEL: cir.func @sourceInLocal(
+  // CHECK: cir.copy %[[B:[0-9]+]] to %[[A:[0-9]+]] :
+  // CHECK: cir.load align(8) %[[A]] : !cir.ptr<!rec_P>, !rec_P
+  cir.func @sourceInLocal(%arg0: !cir.ptr<!rec_W>) {
+    %0 = cir.alloca !rec_W, !cir.ptr<!rec_W>, ["w"] {alignment = 8 : i64}
+    cir.copy %arg0 to %0 : !cir.ptr<!rec_W>
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_W> -> !cir.ptr<!rec_P>
+    %2 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_W> -> !cir.ptr<!rec_P>
+    cir.copy %2 to %1 : !cir.ptr<!rec_P>
+    %3 = cir.load align(8) %1 : !cir.ptr<!rec_P>, !rec_P
+    cir.call @sink(%3) : (!rec_P) -> ()
+    cir.return
+  }
+
+  // A loop the copy is outside of that writes no memory: the whole load in
+  // the loop reads the source.
+  // CHECK-LABEL: cir.func @loopReadOnly(
+  // CHECK: cir.while {
+  // CHECK: %[[V:.*]] = cir.load align(8) %arg0 : !cir.ptr<!rec_P>, !rec_P
+  // CHECK-NEXT: cir.extract_member %[[V]][0]
+  cir.func @loopReadOnly(%arg0: !cir.ptr<!rec_P>, %arg1: !cir.bool) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 8 : i64}
+    cir.copy %arg0 to %0 {src_alignment = 8 : i64} : !cir.ptr<!rec_P>
+    cir.while {
+      cir.condition(%arg1)
+    } do {
+      %1 = cir.load align(8) %0 : !cir.ptr<!rec_P>, !rec_P
+      %2 = cir.extract_member %1[0] {name = "a"} : !rec_P -> !s64i
+      cir.yield
+    }
+    cir.return
+  }
+
+  // The loop writes the source after the read, so on the next iteration the
+  // source no longer holds the copy's bytes: the local stays.
+  // CHECK-LABEL: cir.func @loopWritesSource(
+  // CHECK: cir.copy %arg0 to %[[P:.*]] :
+  // CHECK: cir.while {
+  // CHECK: cir.load align(8) %[[P]] : !cir.ptr<!rec_P>, !rec_P
+  cir.func @loopWritesSource(%arg0: !cir.ptr<!rec_P>, %arg1: !cir.bool,
+                             %arg2: !s64i) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 8 : i64}
+    cir.copy %arg0 to %0 : !cir.ptr<!rec_P>
+    cir.while {
+      cir.condition(%arg1)
+    } do {
+      %1 = cir.load align(8) %0 : !cir.ptr<!rec_P>, !rec_P
+      %2 = cir.extract_member %1[0] {name = "a"} : !rec_P -> !s64i
+      %3 = cir.get_member %arg0[0] {name = "a"}
+          : !cir.ptr<!rec_P> -> !cir.ptr<!s64i>
+      cir.store align(8) %arg2, %3 : !s64i, !cir.ptr<!s64i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // A write to the source between the record load and the call that takes
+  // it: CallConvLowering loads the argument again from the load's address at
+  // the call, so the local stays.
+  // CHECK-LABEL: cir.func @writeBeforeUse(
+  // CHECK: cir.copy %arg0 to %[[P:.*]] :
+  // CHECK: cir.load align(8) %[[P]] : !cir.ptr<!rec_P>, !rec_P
+  cir.func @writeBeforeUse(%arg0: !cir.ptr<!rec_P>, %arg1: !s64i) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 8 : i64}
+    cir.copy %arg0 to %0 : !cir.ptr<!rec_P>
+    %1 = cir.load align(8) %0 : !cir.ptr<!rec_P>, !rec_P
+    %2 = cir.get_member %arg0[0] {name = "a"}
+        : !cir.ptr<!rec_P> -> !cir.ptr<!s64i>
+    cir.store align(8) %arg1, %2 : !s64i, !cir.ptr<!s64i>
+    cir.call @sink(%1) : (!rec_P) -> ()
+    cir.return
+  }
+}
+
+// -----
+
+!s64i = !cir.int<s, 64>
+!rec_P = !cir.record<struct "P" {!s64i, !s64i}>
+
+// Without record facts, how a call passes the record is not known.
+// CHECK-LABEL: cir.func @noFacts(
+// CHECK: cir.copy %arg0 to %[[P:.*]] :
+// CHECK: cir.load align(8) %[[P]] : !cir.ptr<!rec_P>, !rec_P
+module attributes {cir.triple = "aarch64-unknown-linux-android26",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @sink(!rec_P)
+  cir.func @noFacts(%arg0: !cir.ptr<!rec_P>) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 8 : i64}
+    cir.copy %arg0 to %0 : !cir.ptr<!rec_P>
+    %1 = cir.load align(8) %0 : !cir.ptr<!rec_P>, !rec_P
+    cir.call @sink(%1) : (!rec_P) -> ()
+    cir.return
+  }
+}

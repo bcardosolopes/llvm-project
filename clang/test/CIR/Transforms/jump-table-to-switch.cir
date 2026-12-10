@@ -1,0 +1,140 @@
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir.func(cir-jump-table-to-switch))' -o - | FileCheck %s
+
+// Local-copy shapes no C++ input reaches in this form: the pass reads a
+// `const` local as its constant global only when one `cir.copy` of the whole
+// global, which dominates the load, is its only write, and the loads of the
+// table are simple.
+
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+module attributes {cir.emit_errno_tbaa, cir.ident = "clang version 22.1.0-rc3", cir.lang = #cir.lang<cxx>, cir.llvm_datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32", cir.module_asm = [], cir.opt_info = #cir.opt_info<level = 2, size = 0>, cir.sob = #cir.signed_overflow_behavior<undefined>, cir.stage = "cir-prepare", cir.target_abi = "aapcs", cir.triple = "aarch64-none-linux-android21", cir.type_size_info = #cir.type_size_info<char = 8, int = 32, size_t = 64>, cir.wchar_size = 4 : i64, dlti.dl_spec = #dlti.dl_spec<!llvm.ptr<270> = dense<32> : vector<4xi64>, !llvm.ptr<271> = dense<32> : vector<4xi64>, !llvm.ptr<272> = dense<64> : vector<4xi64>, i8 = dense<[8, 32]> : vector<2xi64>, i16 = dense<[16, 32]> : vector<2xi64>, i64 = dense<64> : vector<2xi64>, i128 = dense<128> : vector<2xi64>, !llvm.ptr = dense<64> : vector<4xi64>, i1 = dense<8> : vector<2xi64>, i32 = dense<32> : vector<2xi64>, f16 = dense<16> : vector<2xi64>, f64 = dense<64> : vector<2xi64>, f128 = dense<128> : vector<2xi64>, "dlti.endianness" = "little", "dlti.mangling_mode" = "e", "dlti.legal_int_widths" = array<i32: 32, 64>, "dlti.stack_alignment" = 128 : i64, "dlti.function_pointer_alignment" = #dlti.function_pointer_alignment<32, function_dependent = true>>} {
+  cir.global "private" constant cir_private @tbl = #cir.const_array<[#cir.global_view<@one> : !cir.ptr<!cir.func<(!s32i) -> !s32i>>, #cir.global_view<@two> : !cir.ptr<!cir.func<(!s32i) -> !s32i>>]> : !cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2> {alignment = 8 : i64}
+  cir.global "private" constant cir_private @tbl2 = #cir.const_array<[#cir.global_view<@two> : !cir.ptr<!cir.func<(!s32i) -> !s32i>>, #cir.global_view<@one> : !cir.ptr<!cir.func<(!s32i) -> !s32i>>]> : !cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2> {alignment = 8 : i64}
+  cir.global "private" constant cir_private @half = #cir.const_array<[#cir.global_view<@one> : !cir.ptr<!cir.func<(!s32i) -> !s32i>>], trailing_zeros> : !cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2> {alignment = 8 : i64}
+  cir.func dso_local @one(%arg0: !s32i) -> !s32i {
+    cir.return %arg0 : !s32i
+  }
+  cir.func dso_local @two(%arg0: !s32i) -> !s32i {
+    cir.return %arg0 : !s32i
+  }
+
+// The control: one dominating copy, then a read.
+// CHECK-LABEL: cir.func dso_local @copied(
+// CHECK: cir.switch(%arg0 : !u32i)
+// CHECK: cir.call @one(%arg1)
+// CHECK: cir.call @two(%arg1)
+// CHECK-NOT: cir.call %
+  cir.func dso_local @copied(%arg0: !u32i, %arg1: !s32i) -> !s32i {
+    %0 = cir.alloca !cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>, !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>, ["t", init, const] {alignment = 8 : i64}
+    %1 = cir.get_global @tbl : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>
+    cir.copy %1 to %0 : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>
+    %2 = cir.get_element %0[%arg0 : !u32i] : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>> -> !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>
+    %3 = cir.load align(8) %2 : !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>, !cir.ptr<!cir.func<(!s32i) -> !s32i>>
+    %4 = cir.call %3(%arg1) : (!cir.ptr<!cir.func<(!s32i) -> !s32i>>, !s32i) -> !s32i
+    cir.return %4 : !s32i
+  }
+
+// A copy that does not dominate the load.
+// CHECK-LABEL: cir.func dso_local @copy_in_if(
+// CHECK-NOT: cir.switch
+// CHECK: cir.call %
+  cir.func dso_local @copy_in_if(%arg0: !u32i, %arg1: !s32i, %arg2: !cir.bool) -> !s32i {
+    %0 = cir.alloca !cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>, !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>, ["t", init, const] {alignment = 8 : i64}
+    cir.if %arg2 {
+      %1 = cir.get_global @tbl : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>
+      cir.copy %1 to %0 : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>
+    }
+    %2 = cir.get_element %0[%arg0 : !u32i] : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>> -> !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>
+    %3 = cir.load align(8) %2 : !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>, !cir.ptr<!cir.func<(!s32i) -> !s32i>>
+    %4 = cir.call %3(%arg1) : (!cir.ptr<!cir.func<(!s32i) -> !s32i>>, !s32i) -> !s32i
+    cir.return %4 : !s32i
+  }
+
+// A second copy into the local.
+// CHECK-LABEL: cir.func dso_local @second_copy(
+// CHECK-NOT: cir.switch
+// CHECK: cir.call %
+  cir.func dso_local @second_copy(%arg0: !u32i, %arg1: !s32i) -> !s32i {
+    %0 = cir.alloca !cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>, !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>, ["t", init, const] {alignment = 8 : i64}
+    %1 = cir.get_global @tbl : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>
+    cir.copy %1 to %0 : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>
+    %5 = cir.get_global @tbl2 : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>
+    cir.copy %5 to %0 : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>
+    %2 = cir.get_element %0[%arg0 : !u32i] : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>> -> !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>
+    %3 = cir.load align(8) %2 : !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>, !cir.ptr<!cir.func<(!s32i) -> !s32i>>
+    %4 = cir.call %3(%arg1) : (!cir.ptr<!cir.func<(!s32i) -> !s32i>>, !s32i) -> !s32i
+    cir.return %4 : !s32i
+  }
+
+// A copy into one element of the local.
+// CHECK-LABEL: cir.func dso_local @element_copy(
+// CHECK-NOT: cir.switch
+// CHECK: cir.call %
+  cir.func dso_local @element_copy(%arg0: !u32i, %arg1: !s32i) -> !s32i {
+    %0 = cir.alloca !cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>, !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>, ["t", init, const] {alignment = 8 : i64}
+    %1 = cir.get_global @tbl : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>
+    cir.copy %1 to %0 : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>
+    %5 = cir.const #cir.int<0> : !u32i
+    %6 = cir.get_element %0[%5 : !u32i] : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>> -> !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>
+    %7 = cir.get_global @tbl2 : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>
+    %8 = cir.get_element %7[%5 : !u32i] : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>> -> !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>
+    cir.copy %8 to %6 : !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>
+    %2 = cir.get_element %0[%arg0 : !u32i] : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>> -> !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>
+    %3 = cir.load align(8) %2 : !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>, !cir.ptr<!cir.func<(!s32i) -> !s32i>>
+    %4 = cir.call %3(%arg1) : (!cir.ptr<!cir.func<(!s32i) -> !s32i>>, !s32i) -> !s32i
+    cir.return %4 : !s32i
+  }
+
+// A volatile copy into the local, and a volatile load from it.
+// CHECK-LABEL: cir.func dso_local @volatile_copy(
+// CHECK-NOT: cir.switch
+// CHECK: cir.call %
+  cir.func dso_local @volatile_copy(%arg0: !u32i, %arg1: !s32i) -> !s32i {
+    %0 = cir.alloca !cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>, !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>, ["t", init, const] {alignment = 8 : i64}
+    %1 = cir.get_global @tbl : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>
+    cir.copy %1 to %0 volatile : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>
+    %2 = cir.get_element %0[%arg0 : !u32i] : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>> -> !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>
+    %3 = cir.load align(8) %2 : !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>, !cir.ptr<!cir.func<(!s32i) -> !s32i>>
+    %4 = cir.call %3(%arg1) : (!cir.ptr<!cir.func<(!s32i) -> !s32i>>, !s32i) -> !s32i
+    cir.return %4 : !s32i
+  }
+
+// CHECK-LABEL: cir.func dso_local @volatile_load(
+// CHECK-NOT: cir.switch
+// CHECK: cir.call %
+  cir.func dso_local @volatile_load(%arg0: !u32i, %arg1: !s32i) -> !s32i {
+    %0 = cir.alloca !cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>, !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>, ["t", init, const] {alignment = 8 : i64}
+    %1 = cir.get_global @tbl : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>
+    cir.copy %1 to %0 : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>
+    %2 = cir.get_element %0[%arg0 : !u32i] : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>> -> !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>
+    %3 = cir.load volatile align(8) %2 : !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>, !cir.ptr<!cir.func<(!s32i) -> !s32i>>
+    %4 = cir.call %3(%arg1) : (!cir.ptr<!cir.func<(!s32i) -> !s32i>>, !s32i) -> !s32i
+    cir.return %4 : !s32i
+  }
+
+// A table whose initializer leaves its tail zero has a null entry.
+// CHECK-LABEL: cir.func dso_local @zero_tail(
+// CHECK-NOT: cir.switch
+// CHECK: cir.call %
+  cir.func dso_local @zero_tail(%arg0: !u32i, %arg1: !s32i) -> !s32i {
+    %0 = cir.alloca !cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>, !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>, ["t", init, const] {alignment = 8 : i64}
+    %1 = cir.get_global @half : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>
+    cir.copy %1 to %0 : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>
+    %2 = cir.get_element %0[%arg0 : !u32i] : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>> -> !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>
+    %3 = cir.load align(8) %2 : !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>, !cir.ptr<!cir.func<(!s32i) -> !s32i>>
+    %4 = cir.call %3(%arg1) : (!cir.ptr<!cir.func<(!s32i) -> !s32i>>, !s32i) -> !s32i
+    cir.return %4 : !s32i
+  }
+
+// A volatile load of an entry of the global itself.
+// CHECK-LABEL: cir.func dso_local @volatile_global(
+// CHECK-NOT: cir.switch
+// CHECK: cir.call %
+  cir.func dso_local @volatile_global(%arg0: !u32i, %arg1: !s32i) -> !s32i {
+    %0 = cir.get_global @tbl : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>>
+    %1 = cir.get_element %0[%arg0 : !u32i] : !cir.ptr<!cir.array<!cir.ptr<!cir.func<(!s32i) -> !s32i>> x 2>> -> !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>
+    %2 = cir.load volatile align(8) %1 : !cir.ptr<!cir.ptr<!cir.func<(!s32i) -> !s32i>>>, !cir.ptr<!cir.func<(!s32i) -> !s32i>>
+    %3 = cir.call %2(%arg1) : (!cir.ptr<!cir.func<(!s32i) -> !s32i>>, !s32i) -> !s32i
+    cir.return %3 : !s32i
+  }
+}

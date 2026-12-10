@@ -1,0 +1,82 @@
+// RUN: cir-opt %s -cir-flatten-cfg -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: sed -e '/cir.debug/d' -e '/#cir.poison/d' %t.g.cir | cir-opt -o %t.g.stripped
+// RUN: sed -e '/cir.debug/d' %s | cir-opt -cir-flatten-cfg -o %t.n.cir
+// RUN: diff %t.g.stripped %t.n.cir
+
+// cir-flatten-cfg shares the common end of cleanup-only landing pads. It cuts
+// each pad into units, and the last cut point must be the terminator of the
+// exit block, which the shared chain replaces. Here the exit block of each
+// pad holds a debug value and then its branch to the continuation. The debug
+// value must not move the last cut point, so with -g the pads are shared
+// exactly as they are without it. Before, the last cut point was the debug
+// value, and with -g the pads were not shared.
+
+// CHECK-LABEL: cir.func @exit_debug(
+// CHECK:         cir.try_call @may_throw() ^{{bb[0-9]+}}, ^[[PAD:bb[0-9]+]]
+// CHECK:         cir.try_call @may_throw() ^{{bb[0-9]+}}, ^[[PAD]]
+// CHECK:         cir.call @obj_dtor
+// CHECK-NOT:     cir.call @obj_dtor
+
+!u32i = !cir.int<u, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+!rec_V = !cir.record<struct "V" padded {!u8i}>
+
+module {
+  cir.func private @__gxx_personality_v0(...) -> !u32i
+  cir.func private @may_throw()
+  cir.func private @obj_dtor(!cir.ptr<!rec_V>)
+  cir.func private @other_dtor(!cir.ptr<!rec_V>)
+
+  // Only here so that the module has a cir.try, without which the pass does
+  // not share cleanups.
+  cir.func @has_try() personality(@__gxx_personality_v0) {
+    %0 = cir.alloca !rec_V, !cir.ptr<!rec_V>, ["obj"] {alignment = 1 : i64}
+    cir.try synthetic cleanup {
+      cir.call exception @may_throw() : () -> () cleanup {
+        cir.call @obj_dtor(%0) nothrow : (!cir.ptr<!rec_V>) -> ()
+        cir.yield
+      }
+      cir.yield
+    } unwind {
+      cir.resume
+    }
+    cir.return
+  }
+
+  cir.func @exit_debug(%f0: !cir.bool) personality(@__gxx_personality_v0) {
+    %obj = cir.alloca !rec_V, !cir.ptr<!rec_V>, ["obj"] {alignment = 1 : i64}
+    cir.try_call @may_throw() ^bb1, ^p1 : () -> ()
+  ^bb1:
+    cir.try_call @may_throw() ^bb2, ^p2 : () -> ()
+  ^bb2:
+    cir.return
+  ^p1:
+    %e, %t = cir.eh.inflight_exception cleanup
+    cir.brcond %f0 ^D1a, ^D1b
+  ^D1a:
+    cir.call @obj_dtor(%obj) nothrow : (!cir.ptr<!rec_V>) -> ()
+    cir.br ^X1
+  ^D1b:
+    cir.call @other_dtor(%obj) nothrow : (!cir.ptr<!rec_V>) -> ()
+    cir.br ^X1
+  ^X1:
+    cir.debug.value %f0 {varInfo = "f"} : !cir.bool
+    cir.br ^K(%e, %t : !cir.ptr<!void>, !u32i)
+  ^p2:
+    %e2, %t2 = cir.eh.inflight_exception cleanup
+    cir.brcond %f0 ^D2a, ^D2b
+  ^D2a:
+    cir.call @obj_dtor(%obj) nothrow : (!cir.ptr<!rec_V>) -> ()
+    cir.br ^X2
+  ^D2b:
+    cir.call @other_dtor(%obj) nothrow : (!cir.ptr<!rec_V>) -> ()
+    cir.br ^X2
+  ^X2:
+    cir.debug.value %f0 {varInfo = "f"} : !cir.bool
+    cir.br ^K(%e2, %t2 : !cir.ptr<!void>, !u32i)
+  ^K(%x: !cir.ptr<!void>, %y: !u32i):
+    cir.resume.flat %x, %y
+  }
+}

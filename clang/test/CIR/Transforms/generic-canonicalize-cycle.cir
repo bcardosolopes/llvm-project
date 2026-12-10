@@ -1,0 +1,161 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-generic-canonicalize))' --verify-each -o - | FileCheck %s
+//
+// The verifier checks dominance only in blocks that a block successor
+// reaches, so in a block that only a goto reaches an op may use its own
+// result through its operands, directly or through a region. Folders that
+// follow operands around such a cycle never stop, or make IR that is not
+// valid; cir-generic-canonicalize folds nothing in such a block or in an op
+// that holds one. (The inputs are not valid once GotoSolver makes the block
+// reachable.)
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+module {
+  // In a block that only a goto reaches, the verifier does not check
+  // dominance, so an op may use its own result through its operands. The
+  // pass folds nothing on such a cycle, or after it, and stops.
+  // CHECK-LABEL: cir.func @cycle_after_label(
+  // CHECK:         cir.label "N"
+  // CHECK-NEXT:    %[[A:.*]] = cir.cast integral %[[B:.*]] : !s64i -> !s32i
+  // CHECK-NEXT:    %[[B]] = cir.cast integral %[[A]] : !s32i -> !s64i
+  // CHECK-NEXT:    %[[C:.*]] = cir.cast integral %[[A]] : !s32i -> !s32i
+  // CHECK-NEXT:    cir.return %[[C]]
+  cir.func @cycle_after_label(%c: !cir.bool, %v: !s32i) -> !s32i {
+    cir.if %c {
+      cir.goto "N"
+    }
+    cir.return %v : !s32i
+  ^bb1:
+    cir.label "N"
+    %a = cir.cast integral %b : !s64i -> !s32i
+    %b = cir.cast integral %a : !s32i -> !s64i
+    %d = cir.cast integral %a : !s32i -> !s32i
+    cir.return %d : !s32i
+  }
+
+  // An op that uses its own result.
+  // CHECK-LABEL: cir.func @self_use(
+  // CHECK:         cir.label "S"
+  // CHECK-NEXT:    %[[A:.*]] = cir.cast integral %[[A]] : !s32i -> !s32i
+  cir.func @self_use(%c: !cir.bool, %v: !s32i) -> !s32i {
+    cir.if %c {
+      cir.goto "S"
+    }
+    cir.return %v : !s32i
+  ^bb1:
+    cir.label "S"
+    %a = cir.cast integral %a : !s32i -> !s32i
+    cir.return %a : !s32i
+  }
+
+  // A cycle of two `not` ops.
+  // CHECK-LABEL: cir.func @not_cycle(
+  // CHECK:         cir.label "T"
+  // CHECK-NEXT:    %[[A:.*]] = cir.unary(not, %[[B:.*]]) : !cir.bool, !cir.bool
+  // CHECK-NEXT:    %[[B]] = cir.unary(not, %[[A]]) : !cir.bool, !cir.bool
+  cir.func @not_cycle(%c: !cir.bool) -> !cir.bool {
+    cir.if %c {
+      cir.goto "T"
+    }
+    cir.return %c : !cir.bool
+  ^bb1:
+    cir.label "T"
+    %a = cir.unary(not, %b) : !cir.bool, !cir.bool
+    %b = cir.unary(not, %a) : !cir.bool, !cir.bool
+    cir.return %b : !cir.bool
+  }
+
+  // A cycle through a region: folding the scope would make the cast use
+  // itself.
+  // CHECK-LABEL: cir.func @scope_cycle(
+  // CHECK:         cir.label "U"
+  // CHECK-NEXT:    %[[X:.*]] = cir.cast integral %[[S:.*]] : !s32i -> !s32i
+  // CHECK-NEXT:    %[[S]] = cir.scope {
+  // CHECK-NEXT:      cir.yield %[[X]] : !s32i
+  cir.func @scope_cycle(%c: !cir.bool, %v: !s32i) -> !s32i {
+    cir.if %c {
+      cir.goto "U"
+    }
+    cir.return %v : !s32i
+  ^bb1:
+    cir.label "U"
+    %x = cir.cast integral %s : !s32i -> !s32i
+    %s = cir.scope {
+      cir.yield %x : !s32i
+    } : !s32i
+    cir.return %s : !s32i
+  }
+
+  // A cycle through a region whose fold would put the ternary's result in its
+  // own region, which does not verify.
+  // CHECK-LABEL: cir.func @ternary_cycle(
+  // CHECK:         cir.label "V"
+  // CHECK-NEXT:    %[[X:.*]] = cir.cast integral %[[T:.*]] : !s32i -> !s32i
+  // CHECK-NEXT:    %[[T]] = cir.ternary(
+  // CHECK-NEXT:      cir.yield %[[X]] : !s32i
+  cir.func @ternary_cycle(%c: !cir.bool, %v: !s32i) -> !s32i {
+    cir.if %c {
+      cir.goto "V"
+    }
+    cir.return %v : !s32i
+  ^bb1:
+    cir.label "V"
+    %x = cir.cast integral %t : !s32i -> !s32i
+    %t = cir.ternary(%c, true {
+      cir.yield %x : !s32i
+    }, false {
+      cir.yield %v : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.return %t : !s32i
+  }
+
+  // A scope in a label's block that also holds a block no successor reaches.
+  // Its entry block uses a value from outside it, which the verifier checks
+  // only against the label's block, so its same-type cast does not fold.
+  // CHECK-LABEL: cir.func @holder_in_label_block(
+  // CHECK:         cir.label "X"
+  // CHECK-NEXT:    %[[X:.*]] = cir.cast integral %[[S:.*]] : !s32i -> !s32i
+  // CHECK-NEXT:    %[[S]] = cir.scope {
+  // CHECK-NEXT:      %[[Y:.*]] = cir.cast integral %[[X]] : !s32i -> !s32i
+  // CHECK-NEXT:      cir.yield %[[Y]] : !s32i
+  cir.func @holder_in_label_block(%c: !cir.bool, %v: !s32i) -> !s32i {
+    cir.if %c {
+      cir.goto "X"
+    }
+    cir.return %v : !s32i
+  ^bb1:
+    cir.label "X"
+    %x = cir.cast integral %s : !s32i -> !s32i
+    %s = cir.scope {
+      %y = cir.cast integral %x : !s32i -> !s32i
+      cir.yield %y : !s32i
+    ^bb1:
+      %d = cir.cast integral %v : !s32i -> !s32i
+      cir.yield %d : !s32i
+    } : !s32i
+    cir.return %s : !s32i
+  }
+
+  // A cycle in a block of a scope that no successor reaches: the scope is
+  // not erased with the cycle inside it.
+  // CHECK-LABEL: cir.func @dead_scope_cycle(
+  // CHECK:         cir.scope {
+  // CHECK:           cir.cast integral
+  // CHECK-NEXT:      cir.cast integral
+  cir.func @dead_scope_cycle(%c: !cir.bool, %v: !s32i) -> !s32i {
+    cir.if %c {
+      cir.goto "W"
+    }
+    cir.return %v : !s32i
+  ^bb1:
+    cir.label "W"
+    cir.scope {
+      cir.yield
+    ^bb1:
+      %a = cir.cast integral %b : !s64i -> !s32i
+      %b = cir.cast integral %a : !s32i -> !s64i
+      cir.yield
+    }
+    cir.return %v : !s32i
+  }
+}

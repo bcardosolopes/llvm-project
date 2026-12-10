@@ -1,0 +1,63 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(mem2reg))' | FileCheck %s
+
+// mem2reg promotes a local that is live into a block a cir.try_call reaches:
+// the try_call passes the value that reaches it on that edge, as a branch
+// does. A landing pad that several calls unwind to takes the value as a
+// block argument in front of cir.eh.inflight_exception.
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func private @__gxx_personality_v0(...) -> !s32i
+  cir.func private @may_throw(!s32i)
+  cir.func private @use(!s32i)
+
+  // The value changes between two calls that share a landing pad.
+  // CHECK-LABEL: cir.func @shared_landing_pad
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.try_call @may_throw(%arg0) ^[[NEXT:bb[0-9]+]], ^[[LPAD:bb[0-9]+]](%arg0 : !s32i) : (!s32i) -> ()
+  // CHECK:       ^[[NEXT]]:
+  // CHECK-NEXT:    cir.try_call @may_throw(%arg1) ^{{bb[0-9]+}}, ^[[LPAD]](%arg1 : !s32i) : (!s32i) -> ()
+  // CHECK:       ^[[LPAD]](%[[X:.*]]: !s32i):
+  // CHECK-NEXT:    %{{.*}}, %{{.*}} = cir.eh.inflight_exception cleanup
+  // CHECK-NEXT:    cir.call @use(%[[X]]) : (!s32i) -> ()
+  cir.func @shared_landing_pad(%a: !s32i, %b: !s32i) personality(@__gxx_personality_v0) {
+    %x = cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init] {alignment = 4 : i64}
+    cir.store %a, %x : !s32i, !cir.ptr<!s32i>
+    cir.try_call @may_throw(%a) ^bb1, ^bb3 : (!s32i) -> ()
+  ^bb1:
+    cir.store %b, %x : !s32i, !cir.ptr<!s32i>
+    cir.try_call @may_throw(%b) ^bb2, ^bb3 : (!s32i) -> ()
+  ^bb2:
+    cir.return
+  ^bb3:
+    %exn, %sel = cir.eh.inflight_exception cleanup
+    %v = cir.load %x : !cir.ptr<!s32i>, !s32i
+    cir.call @use(%v) : (!s32i) -> ()
+    cir.resume.flat %exn, %sel
+  }
+
+  // The normal destination of a try_call is also reached by a branch.
+  // CHECK-LABEL: cir.func @normal_edge_merge
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.try_call @may_throw(%arg1) ^[[JOIN:bb[0-9]+]](%arg1 : !s32i), ^{{bb[0-9]+}} : (!s32i) -> ()
+  // CHECK:         cir.br ^[[JOIN]](%arg2 : !s32i)
+  // CHECK:       ^[[JOIN]](%[[Y:.*]]: !s32i):
+  // CHECK-NEXT:    cir.call @use(%[[Y]]) : (!s32i) -> ()
+  cir.func @normal_edge_merge(%c: !cir.bool, %a: !s32i, %b: !s32i) personality(@__gxx_personality_v0) {
+    %y = cir.alloca !s32i, !cir.ptr<!s32i>, ["y", init] {alignment = 4 : i64}
+    cir.brcond %c ^bb1, ^bb2
+  ^bb1:
+    cir.store %a, %y : !s32i, !cir.ptr<!s32i>
+    cir.try_call @may_throw(%a) ^bb3, ^bb4 : (!s32i) -> ()
+  ^bb2:
+    cir.store %b, %y : !s32i, !cir.ptr<!s32i>
+    cir.br ^bb3
+  ^bb3:
+    %v = cir.load %y : !cir.ptr<!s32i>, !s32i
+    cir.call @use(%v) : (!s32i) -> ()
+    cir.return
+  ^bb4:
+    %exn, %sel = cir.eh.inflight_exception cleanup
+    cir.resume.flat %exn, %sel
+  }
+}

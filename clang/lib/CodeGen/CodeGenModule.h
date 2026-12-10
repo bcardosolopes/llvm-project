@@ -30,6 +30,7 @@
 #include "clang/Basic/StackExhaustionHandler.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Basic/XRayLists.h"
+#include "clang/CodeGen/LocalDtorVPtrResets.h"
 #include "clang/Lex/PreprocessorOptions.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
@@ -458,6 +459,13 @@ private:
 
   /// A queue of (optional) vtables that may be emitted opportunistically.
   std::vector<const CXXRecordDecl *> OpportunisticVTables;
+
+  /// -skip-local-dtor-vptr-resets: the direct bases of the translation unit's
+  /// class definitions, and the destructors' vtable pointer resets that
+  /// Release() drops if no class derives from their class.
+  LocalDtorVPtrResetTracker LocalDtorVPtrResets;
+  std::vector<std::pair<llvm::WeakVH, const CXXRecordDecl *>>
+      LocalDtorVPtrResetStores;
 
   /// List of global values which are required to be present in the object file;
   /// bitcast to i8*. This is used for forcing visibility of symbols which may
@@ -1308,6 +1316,14 @@ public:
   /// Add a global to a list to be added to the llvm.compiler.used metadata.
   void addUsedOrCompilerUsedGlobal(llvm::GlobalValue *GV);
 
+  /// Materialize llvm.used / llvm.compiler.used from the currently queued
+  /// globals. This is used by direct-CIR's post-lowering coverage bridge.
+  ///
+  /// Used by CIR's `emitCIRCoverageMapping`, which
+  /// needs to flush the `llvm.used` queue at a CIR-pipeline-specific point
+  /// (after MLIR-to-LLVM lowering finishes adding coverage globals).
+  void emitQueuedLLVMUsed() { emitLLVMUsed(); }
+
   /// Add a destructor and object to add to the C++ global destructor function.
   void AddCXXDtorEntry(llvm::FunctionCallee DtorFn, llvm::Constant *Object) {
     CXXGlobalDtorsOrStermFinalizers.emplace_back(DtorFn.getFunctionType(),
@@ -1374,6 +1390,18 @@ public:
 
   // Make sure that this type is translated.
   void UpdateCompletedType(const TagDecl *TD);
+
+  /// Records a completed class definition for -skip-local-dtor-vptr-resets.
+  void noteDefinitionForLocalDtorVPtrResets(const TagDecl *TD) {
+    LocalDtorVPtrResets.noteDefinition(TD);
+  }
+
+  /// Records a store by which the destructor of RD resets a vtable pointer,
+  /// for Release() to drop if no class of the translation unit derives from
+  /// RD.
+  void addLocalDtorVPtrReset(llvm::StoreInst *Store, const CXXRecordDecl *RD) {
+    LocalDtorVPtrResetStores.emplace_back(Store, RD);
+  }
 
   llvm::Constant *getMemberPointerConstant(const UnaryOperator *e);
 
@@ -1629,6 +1657,11 @@ public:
   /// -lto-whole-program-visibility) and therefore may not participate in
   /// (single-module) CFI and whole-program vtable optimization.
   bool AlwaysHasLTOVisibilityPublic(const CXXRecordDecl *RD);
+
+  /// Returns whether every virtual call, including member function pointer
+  /// calls and calls on classes with forced public LTO visibility, keeps a
+  /// live type test (-mllvm -whole-program-vtables-test-all-calls).
+  bool shouldTestAllVirtualCalls() const;
 
   /// Returns the vcall visibility of the given type. This is the scope in which
   /// a virtual function call could be made which ends up being dispatched to a
@@ -1988,6 +2021,10 @@ private:
 
   /// Emit deferred multiversion function resolvers and associated variants.
   void emitMultiVersionFunctions();
+
+  /// Drops the stores recorded by addLocalDtorVPtrReset whose class no class
+  /// of the translation unit derives from.
+  void dropLocalDtorVPtrResets();
 
   /// Emit any vtables which we deferred and still have a use for.
   void EmitDeferredVTables();

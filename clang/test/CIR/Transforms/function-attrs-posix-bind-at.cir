@@ -1,0 +1,90 @@
+// RUN: cir-opt %s --split-input-file --cir-function-attrs -o - | FileCheck %s
+//
+// Verifies `FunctionAttrs.cpp` annotates 6 disassembly-verified bare POSIX /
+// Linux syscalls (`bind`, `memfd_create`, `fstatat`, `readlinkat`,
+// `gethostname`, `getdtablesize`) with precise pointer (`cir.readonly` /
+// `cir.writeonly` / `cir.noescape`) and `inaccessiblemem`/`errnomem` effects,
+// gating Linux-only `memfd_create` on Linux triples and keeping Windows,
+// wrong-signature decoys, and `-fno-builtin` bare.
+
+// 1. Positive (Linux): all 6 syscalls annotated cleanly.
+// CHECK-LABEL: module attributes {cir.triple = "x86_64-unknown-linux-gnu"}
+// CHECK: cir.func private @getdtablesize() -> !s32i extra(
+// CHECK: cir.func private @gethostname(!cir.ptr<!s8i> {cir.noescape, cir.writeonly}, !u64i) -> !s32i extra(
+// CHECK: cir.func private @bind(!s32i, !cir.ptr<!void> {cir.noescape, cir.readonly}, !u32i) -> !s32i extra(
+// CHECK: cir.func private @memfd_create(!cir.ptr<!s8i> {cir.noescape, cir.readonly}, !u32i) -> !s32i extra(
+// CHECK: cir.func private @fstatat(!s32i, !cir.ptr<!s8i> {cir.noescape, cir.readonly}, !cir.ptr<!void> {cir.noescape, cir.writeonly}, !s32i) -> !s32i extra(
+// CHECK: cir.func private @readlinkat(!s32i, !cir.ptr<!s8i> {cir.noescape, cir.readonly}, !cir.ptr<!s8i> {cir.noescape, cir.writeonly}, !u64i) -> !s64i extra(
+// CHECK: cir.func private @readlinkat_bad(!s32i, !cir.ptr<!s8i>, !cir.ptr<!s8i>, !u32i) -> !s64i{{$}}
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!u64i = !cir.int<u, 64>
+!s64i = !cir.int<s, 64>
+!s8i = !cir.int<s, 8>
+!void = !cir.void
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  cir.func private @getdtablesize() -> !s32i
+  cir.func private @gethostname(!cir.ptr<!s8i>, !u64i) -> !s32i
+  cir.func private @bind(!s32i, !cir.ptr<!void>, !u32i) -> !s32i
+  cir.func private @memfd_create(!cir.ptr<!s8i>, !u32i) -> !s32i
+  cir.func private @fstatat(!s32i, !cir.ptr<!s8i>, !cir.ptr<!void>, !s32i) -> !s32i
+  cir.func private @readlinkat(!s32i, !cir.ptr<!s8i>, !cir.ptr<!s8i>, !u64i) -> !s64i
+  cir.func private @readlinkat_bad(!s32i, !cir.ptr<!s8i>, !cir.ptr<!s8i>, !u32i) -> !s64i
+}
+
+// -----
+
+// 2. Darwin: POSIX `bind`, `fstatat`, `readlinkat`, `gethostname`,
+//    `getdtablesize` annotate; Linux-only `memfd_create` stays bare!
+// CHECK-LABEL: module attributes {cir.triple = "arm64-apple-macosx14.0.0"}
+// CHECK: cir.func private @bind(!s32i, !cir.ptr<!void> {cir.noescape, cir.readonly}, !u32i) -> !s32i extra(
+// CHECK: cir.func private @memfd_create(!cir.ptr<!s8i>, !u32i) -> !s32i{{$}}
+// CHECK: cir.func private @fstatat(!s32i, !cir.ptr<!s8i> {cir.noescape, cir.readonly}, !cir.ptr<!void> {cir.noescape, cir.writeonly}, !s32i) -> !s32i extra(
+// CHECK: cir.func private @readlinkat(!s32i, !cir.ptr<!s8i> {cir.noescape, cir.readonly}, !cir.ptr<!s8i> {cir.noescape, cir.writeonly}, !u64i) -> !s64i extra(
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!u64i = !cir.int<u, 64>
+!s64i = !cir.int<s, 64>
+!s8i = !cir.int<s, 8>
+!void = !cir.void
+
+module attributes {cir.triple = "arm64-apple-macosx14.0.0"} {
+  cir.func private @bind(!s32i, !cir.ptr<!void>, !u32i) -> !s32i
+  cir.func private @memfd_create(!cir.ptr<!s8i>, !u32i) -> !s32i
+  cir.func private @fstatat(!s32i, !cir.ptr<!s8i>, !cir.ptr<!void>, !s32i) -> !s32i
+  cir.func private @readlinkat(!s32i, !cir.ptr<!s8i>, !cir.ptr<!s8i>, !u64i) -> !s64i
+}
+
+// -----
+
+// 3. Windows & `-fno-builtin`: stay bare!
+// CHECK-LABEL: module attributes {cir.triple = "x86_64-pc-windows-msvc"}
+// CHECK: cir.func private @bind(!s32i, !cir.ptr<!void>, !u32i) -> !s32i{{$}}
+// CHECK: cir.func private @fstatat(!s32i, !cir.ptr<!s8i>, !cir.ptr<!void>, !s32i) -> !s32i{{$}}
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!s8i = !cir.int<s, 8>
+!void = !cir.void
+
+module attributes {cir.triple = "x86_64-pc-windows-msvc"} {
+  cir.func private @bind(!s32i, !cir.ptr<!void>, !u32i) -> !s32i
+  cir.func private @fstatat(!s32i, !cir.ptr<!s8i>, !cir.ptr<!void>, !s32i) -> !s32i
+}
+
+// -----
+
+// 4. Blanket `-fno-builtin` suppresses on Linux too!
+// CHECK-LABEL: module attributes {cir.triple = "x86_64-unknown-linux-gnu"}
+// CHECK: cir.func private @bind(!s32i, !cir.ptr<!void>, !u32i) -> !s32i{{$}}
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!void = !cir.void
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  cir.func private @bind(!s32i, !cir.ptr<!void>, !u32i) -> !s32i
+  cir.func dso_local @caller(%fd: !s32i, %p: !cir.ptr<!void>, %l: !u32i) -> !s32i extra(#cir<extra({"no-builtins"})>) {
+    %r = cir.call @bind(%fd, %p, %l) : (!s32i, !cir.ptr<!void>, !u32i) -> !s32i
+    cir.return %r : !s32i
+  }
+}

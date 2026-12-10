@@ -1,0 +1,74 @@
+// RUN: cir-opt -cir-tail-merge %s -o - | FileCheck %s
+
+// Under -fclangir-classic-cleanups, a scope can become shared in an early
+// round of the cleanup dispatch's fixed point and then lose every exit once a
+// later round finds another scope of those exits unusable. Such a scope gets
+// no cleanup block.
+
+!s32i = !cir.int<s, 32>
+
+module attributes {cir.classic_cleanups} {
+  cir.func private @use(!s32i)
+
+  // Scope 1 (`b`) is nested in scope 2 (`c`), which is nested in the function
+  // body, scope 0 (`a`). Two exits from scope 1 go on to scope 2 and one goes
+  // straight on to scope 0, so scope 1 has two next scopes and is unusable.
+  // Scopes 2 and 0 became shared through these three exits first, and no exit
+  // is left to reach them.
+  cir.func @stale_shared_scopes(%arg0: !s32i) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["a"] {alignment = 4 : i64, cir.classic_scope_path = array<i64: 0>}
+    %1 = cir.alloca !s32i, !cir.ptr<!s32i>, ["c"] {alignment = 4 : i64, cir.classic_scope_path = array<i64: 2, 0>}
+    %2 = cir.alloca !s32i, !cir.ptr<!s32i>, ["b"] {alignment = 4 : i64, cir.classic_scope_path = array<i64: 1, 2, 0>}
+    cir.switch.flat %arg0 : !s32i, ^bb3 [
+      0: ^bb1,
+      1: ^bb2
+    ]
+  ^bb1:
+    cir.lifetime.end %2 : !cir.ptr<!s32i>
+    cir.lifetime.end %1 : !cir.ptr<!s32i>
+    cir.br ^bb4
+  ^bb2:
+    cir.lifetime.end %2 : !cir.ptr<!s32i>
+    cir.lifetime.end %1 : !cir.ptr<!s32i>
+    cir.br ^bb5
+  ^bb3:
+    cir.lifetime.end %2 : !cir.ptr<!s32i>
+    cir.lifetime.end %0 : !cir.ptr<!s32i>
+    cir.br ^bb6
+  ^bb4:
+    %3 = cir.const #cir.int<4> : !s32i
+    cir.call @use(%3) : (!s32i) -> ()
+    cir.return
+  ^bb5:
+    %4 = cir.const #cir.int<5> : !s32i
+    cir.call @use(%4) : (!s32i) -> ()
+    cir.return
+  ^bb6:
+    %5 = cir.const #cir.int<6> : !s32i
+    cir.call @use(%5) : (!s32i) -> ()
+    cir.return
+  }
+
+  // Every exit keeps its own lifetime ends and successor, and no dispatch slot,
+  // cleanup block or unreachable block is added.
+  // CHECK-LABEL: cir.func @stale_shared_scopes
+  // CHECK-NOT:     cleanup.dest.slot
+  // CHECK:         cir.switch.flat %arg0 : !s32i, ^bb3 [
+  // CHECK:       ^bb1:
+  // CHECK-NEXT:    cir.lifetime.end %2
+  // CHECK-NEXT:    cir.lifetime.end %1
+  // CHECK-NEXT:    cir.br ^bb4
+  // CHECK:       ^bb2:
+  // CHECK-NEXT:    cir.lifetime.end %2
+  // CHECK-NEXT:    cir.lifetime.end %1
+  // CHECK-NEXT:    cir.br ^bb5
+  // CHECK:       ^bb3:
+  // CHECK-NEXT:    cir.lifetime.end %2
+  // CHECK-NEXT:    cir.lifetime.end %0
+  // CHECK-NEXT:    cir.br ^bb6
+  // CHECK:       ^bb6:
+  // CHECK-NEXT:    cir.const #cir.int<6>
+  // CHECK-NEXT:    cir.call @use
+  // CHECK-NEXT:    cir.return
+  // CHECK-NEXT:  }
+}

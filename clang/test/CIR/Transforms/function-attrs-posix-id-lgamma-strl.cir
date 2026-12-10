@@ -1,0 +1,100 @@
+// RUN: cir-opt %s --cir-function-attrs | FileCheck %s
+// RUN: sed 's/x86_64-unknown-linux-gnu/arm64-apple-darwin/' %s | cir-opt --cir-function-attrs | FileCheck %s --check-prefix=DARWIN
+// RUN: sed 's/x86_64-unknown-linux-gnu/x86_64-pc-windows-msvc/' %s | cir-opt --cir-function-attrs | FileCheck %s --check-prefix=WIN
+// RUN: sed 's/x86_64-unknown-linux-gnu/nvptx64-nvidia-cuda/' %s | cir-opt --cir-function-attrs | FileCheck %s --check-prefix=NVPTX
+// RUN: sed 's/cir.func private @lgamma_r(!f64, !p32) -> !f64/cir.func private @lgamma_r(!f64, !p32) -> !f64 extra(#cir<extra({strictfp})>)/' %s | cir-opt --cir-function-attrs | FileCheck %s --check-prefix=STRICTFP
+//
+// Verifies `--cir-function-attrs` annotates:
+//   - 9 POSIX zero-arg process/thread identity & page-size queries
+//     (`pthread_self`, `getpid`, `getppid`, `gettid` [Linux-only], `getuid`,
+//     `geteuid`, `getgid`, `getegid`, `getpagesize`) with
+//     `memory(inaccessiblemem: read)` (`[0, 0, 1, 0]`)
+//   - Reentrant `libm` `lgamma_r`, `lgammaf_r`, `lgammal_r` with
+//     `memory(argmem: write, errnomem: write)` (`[0, 2, 0, 2]`) and arg 1
+//     `cir.writeonly` + `cir.noescape` (skipped under `strictfp`)
+//   - `strlcpy` and `strlcat` with `memory(argmem: readwrite)` (`[0, 3, 0, 0]`),
+//     matching `wcslcpy`/`wcslcat`
+// and respects `strictfp`, Darwin (`gettid` excluded), Windows, and NVPTX.
+
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!u64i = !cir.int<u, 64>
+!f32 = !cir.float
+!f64 = !cir.double
+!p8 = !cir.ptr<!s8i>
+!p32 = !cir.ptr<!s32i>
+
+// CHECK-DAG: #[[INACC_READ:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 0, 1, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+// CHECK-DAG: #[[LGAMMA:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 2, 0, 2>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+// CHECK-DAG: #[[ARGMEM_RW:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 3, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+// CHECK-DAG: #[[CALLER_ID:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 0, 1, 0>, nofree, norecurse, nosync, willreturn})>
+// STRICTFP-DAG: #[[SFP:fn_attr[0-9]*]] = #cir<extra({strictfp})>
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  // CHECK: cir.func private @pthread_self() -> !u64i extra(#[[INACC_READ]])
+  // WIN: cir.func private @pthread_self() -> !u64i{{$}}
+  // NVPTX: cir.func private @pthread_self() -> !u64i{{$}}
+  cir.func private @pthread_self() -> !u64i
+
+  // CHECK: cir.func private @getpid() -> !s32i extra(#[[INACC_READ]])
+  // DARWIN: cir.func private @getpid() -> !s32i extra(#
+  // WIN: cir.func private @getpid() -> !s32i{{$}}
+  // NVPTX: cir.func private @getpid() -> !s32i{{$}}
+  cir.func private @getpid() -> !s32i
+
+  // CHECK: cir.func private @getppid() -> !s32i extra(#[[INACC_READ]])
+  cir.func private @getppid() -> !s32i
+
+  // CHECK: cir.func private @gettid() -> !s32i extra(#[[INACC_READ]])
+  // DARWIN: cir.func private @gettid() -> !s32i{{$}}
+  // WIN: cir.func private @gettid() -> !s32i{{$}}
+  cir.func private @gettid() -> !s32i
+
+  // CHECK: cir.func private @getuid() -> !u32i extra(#[[INACC_READ]])
+  cir.func private @getuid() -> !u32i
+
+  // CHECK: cir.func private @geteuid() -> !u32i extra(#[[INACC_READ]])
+  cir.func private @geteuid() -> !u32i
+
+  // CHECK: cir.func private @getgid() -> !u32i extra(#[[INACC_READ]])
+  cir.func private @getgid() -> !u32i
+
+  // CHECK: cir.func private @getegid() -> !u32i extra(#[[INACC_READ]])
+  cir.func private @getegid() -> !u32i
+
+  // CHECK: cir.func private @getpagesize() -> !s32i extra(#[[INACC_READ]])
+  cir.func private @getpagesize() -> !s32i
+
+  // CHECK: cir.func private @lgamma_r(!cir.double, !cir.ptr<!s32i> {cir.noescape, cir.writeonly}) -> !cir.double extra(#[[LGAMMA]])
+  // WIN: cir.func private @lgamma_r(!cir.double, !cir.ptr<!s32i>) -> !cir.double{{$}}
+  // NVPTX: cir.func private @lgamma_r(!cir.double, !cir.ptr<!s32i>) -> !cir.double{{$}}
+  // STRICTFP: cir.func private @lgamma_r(!cir.double, !cir.ptr<!s32i>) -> !cir.double extra(#[[SFP]])
+  cir.func private @lgamma_r(!f64, !p32) -> !f64
+
+  // CHECK: cir.func private @lgammaf_r(!cir.float, !cir.ptr<!s32i> {cir.noescape, cir.writeonly}) -> !cir.float extra(#[[LGAMMA]])
+  // STRICTFP: cir.func private @lgammaf_r(!cir.float, !cir.ptr<!s32i>) -> !cir.float{{$}}
+  cir.func private @lgammaf_r(!f32, !p32) -> !f32
+
+  // CHECK: cir.func private @lgammal_r(!cir.long_double<!cir.double>, !cir.ptr<!s32i> {cir.noescape, cir.writeonly}) -> !cir.long_double<!cir.double> extra(#[[LGAMMA]])
+  cir.func private @lgammal_r(!cir.long_double<!cir.double>, !p32) -> !cir.long_double<!cir.double>
+
+  // CHECK: cir.func private @strlcpy(!cir.ptr<!s8i> {cir.noescape, cir.writeonly}, !cir.ptr<!s8i> {cir.noescape, cir.readonly}, !u64i) -> !u64i extra(#[[ARGMEM_RW]])
+  // NVPTX: cir.func private @strlcpy(!cir.ptr<!s8i>, !cir.ptr<!s8i>, !u64i) -> !u64i{{$}}
+  cir.func private @strlcpy(!p8, !p8, !u64i) -> !u64i
+
+  // CHECK: cir.func private @strlcat(!cir.ptr<!s8i> {cir.noescape}, !cir.ptr<!s8i> {cir.noescape, cir.readonly}, !u64i) -> !u64i extra(#[[ARGMEM_RW]])
+  cir.func private @strlcat(!p8, !p8, !u64i) -> !u64i
+
+  // Caller calling `getpid` + `pthread_self` inherits `memory(inaccessiblemem: read)`
+  // and `nofree`/`nosync`/`nocallback`/`willreturn`/`norecurse`/`nothrow`.
+  // CHECK-LABEL: cir.func dso_local @caller_id()
+  // CHECK-SAME: extra(#[[CALLER_ID]])
+  cir.func dso_local @caller_id() -> !u64i {
+    %p = cir.call @getpid() : () -> !s32i
+    %t = cir.call @pthread_self() : () -> !u64i
+    %pe = cir.cast integral %p : !s32i -> !u64i
+    %r = cir.binop(add, %pe, %t) : !u64i
+    cir.return %r : !u64i
+  }
+}

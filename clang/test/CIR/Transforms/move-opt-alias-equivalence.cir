@@ -1,0 +1,99 @@
+// RUN: cir-opt %s --cir-move-opt='copy-to-move=true' -o - 2>/dev/null \
+// RUN:   | FileCheck %s
+// RUN: cir-opt %s --cir-move-opt='copy-to-move=true' -o /dev/null 2>&1 \
+// RUN:   | FileCheck --check-prefix=REMARK %s
+//
+// A complete-object constructor that is an alias of the base-object one has
+// no body of its own. The copy/move equivalence check compares the bodies the
+// calls run, so it follows each alias to its target: before, an alias was a
+// definition with an empty body, and a copy alias and a move alias compared
+// equal without comparing anything.
+//
+// The C1 aliases carry `cir.keeps_no_address`, CIRGen's library role, so the
+// escape check does not need their bodies.
+
+!s32i = !cir.int<s, 32>
+!rec_A = !cir.record<struct "A" {!s32i}>
+!rec_B = !cir.record<struct "B" {!s32i}>
+
+module {
+  // A: the copy leaves the source alone, the move zeroes it.
+  cir.func @_ZN1AC2ERKS_(%arg0: !cir.ptr<!rec_A>, %arg1: !cir.ptr<!rec_A>)
+    special_member<#cir.cxx_ctor<!rec_A, copy, base>> {
+    %0 = cir.get_member %arg1[0] {name = "v"} : !cir.ptr<!rec_A> -> !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    %2 = cir.get_member %arg0[0] {name = "v"} : !cir.ptr<!rec_A> -> !cir.ptr<!s32i>
+    cir.store %1, %2 : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+  cir.func @_ZN1AC1ERKS_(!cir.ptr<!rec_A>, !cir.ptr<!rec_A>) alias(@_ZN1AC2ERKS_)
+    special_member<#cir.cxx_ctor<!rec_A, copy, complete>>
+    attributes {cir.keeps_no_address}
+  cir.func @_ZN1AC2EOS_(%arg0: !cir.ptr<!rec_A>, %arg1: !cir.ptr<!rec_A>)
+    special_member<#cir.cxx_ctor<!rec_A, move, base>> {
+    %0 = cir.get_member %arg1[0] {name = "v"} : !cir.ptr<!rec_A> -> !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    %2 = cir.get_member %arg0[0] {name = "v"} : !cir.ptr<!rec_A> -> !cir.ptr<!s32i>
+    cir.store %1, %2 : !s32i, !cir.ptr<!s32i>
+    %3 = cir.const #cir.int<0> : !s32i
+    cir.store %3, %0 : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+  cir.func @_ZN1AC1EOS_(!cir.ptr<!rec_A>, !cir.ptr<!rec_A>) alias(@_ZN1AC2EOS_)
+    special_member<#cir.cxx_ctor<!rec_A, move, complete>>
+    attributes {cir.keeps_no_address}
+
+  // B: the copy and the move are the same code.
+  cir.func @_ZN1BC2ERKS_(%arg0: !cir.ptr<!rec_B>, %arg1: !cir.ptr<!rec_B>)
+    special_member<#cir.cxx_ctor<!rec_B, copy, base>> {
+    %0 = cir.get_member %arg1[0] {name = "v"} : !cir.ptr<!rec_B> -> !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    %2 = cir.get_member %arg0[0] {name = "v"} : !cir.ptr<!rec_B> -> !cir.ptr<!s32i>
+    cir.store %1, %2 : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+  cir.func @_ZN1BC1ERKS_(!cir.ptr<!rec_B>, !cir.ptr<!rec_B>) alias(@_ZN1BC2ERKS_)
+    special_member<#cir.cxx_ctor<!rec_B, copy, complete>>
+    attributes {cir.keeps_no_address}
+  cir.func @_ZN1BC2EOS_(%arg0: !cir.ptr<!rec_B>, %arg1: !cir.ptr<!rec_B>)
+    special_member<#cir.cxx_ctor<!rec_B, move, base>> {
+    %0 = cir.get_member %arg1[0] {name = "v"} : !cir.ptr<!rec_B> -> !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    %2 = cir.get_member %arg0[0] {name = "v"} : !cir.ptr<!rec_B> -> !cir.ptr<!s32i>
+    cir.store %1, %2 : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+  cir.func @_ZN1BC1EOS_(!cir.ptr<!rec_B>, !cir.ptr<!rec_B>) alias(@_ZN1BC2EOS_)
+    special_member<#cir.cxx_ctor<!rec_B, move, complete>>
+    attributes {cir.keeps_no_address}
+
+  // The aliases' targets differ: the copy stays.
+  // CHECK-LABEL: cir.func @differ_site()
+  // CHECK: cir.call @_ZN1AC1ERKS_(
+  // CHECK-NOT: cir.call @_ZN1AC1EOS_(
+  // REMARK: remark: {{.*}}not proven to behave the same
+  cir.func @differ_site() {
+    %0 = cir.alloca !rec_A, !cir.ptr<!rec_A>, ["a"] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_A, !cir.ptr<!rec_A>, ["b"] {alignment = 4 : i64}
+    %2 = cir.const #cir.int<7> : !s32i
+    %3 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_A> -> !cir.ptr<!s32i>
+    cir.store align(4) %2, %3 : !s32i, !cir.ptr<!s32i>
+    cir.call @_ZN1AC1ERKS_(%1, %0) : (!cir.ptr<!rec_A>, !cir.ptr<!rec_A>) -> ()
+    cir.return
+  }
+
+  // The aliases' targets are the same code: the copy becomes the move.
+  // CHECK-LABEL: cir.func @same_site()
+  // CHECK: cir.call @_ZN1BC1EOS_(
+  // CHECK-NOT: cir.call @_ZN1BC1ERKS_(
+  // REMARK: remark: {{.*}}transformed copy into move
+  cir.func @same_site() {
+    %0 = cir.alloca !rec_B, !cir.ptr<!rec_B>, ["a"] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_B, !cir.ptr<!rec_B>, ["b"] {alignment = 4 : i64}
+    %2 = cir.const #cir.int<7> : !s32i
+    %3 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_B> -> !cir.ptr<!s32i>
+    cir.store align(4) %2, %3 : !s32i, !cir.ptr<!s32i>
+    cir.call @_ZN1BC1ERKS_(%1, %0) : (!cir.ptr<!rec_B>, !cir.ptr<!rec_B>) -> ()
+    cir.return
+  }
+}

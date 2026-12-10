@@ -1,0 +1,38 @@
+// RUN: cir-opt %s -o - | FileCheck %s
+// RUN: cir-opt %s -o - | cir-opt -o - | FileCheck %s
+// RUN: cir-opt -emit-bytecode %s | cir-opt | FileCheck %s
+
+// A record may carry the Itanium mangling of its C or C++ type
+// (-cir-record-mangled-names), with its scope: none for a C++ type visible
+// outside its unit, `c` for a C type, `local` for a type only its unit can
+// name. The text form and the bytecode keep it, self-referential and
+// incomplete records included, and a record without one prints as before.
+
+!s32i = !cir.int<s, 32>
+!rec_Foo = !cir.record<struct "ns::Foo" mangled "N2ns3FooE" {!s32i}>
+!rec_node = !cir.record<struct "node" mangled c "4node" {!s32i, !cir.ptr<!cir.record<struct "node">>}>
+!rec_H = !cir.record<struct "(anonymous namespace)::H" mangled local "N12_GLOBAL__N_11HE" {!s32i}>
+!rec_Fwd = !cir.record<class "Fwd" mangled "3Fwd" incomplete>
+!rec_Bbase = !cir.record<struct "B.base" mangled "1B.base" packed {!s32i}>
+!rec_U = !cir.record<union "U" mangled "1U" {!s32i, !cir.float}>
+!rec_Plain = !cir.record<struct "Plain" {!s32i}>
+
+module {
+  cir.global external @foo = #cir.zero : !rec_Foo
+  cir.global external @node = #cir.zero : !rec_node
+  cir.global external @h = #cir.zero : !rec_H
+  cir.global external @fwd = #cir.ptr<null> : !cir.ptr<!rec_Fwd>
+  cir.global external @b = #cir.zero : !rec_Bbase
+  cir.global external @u = #cir.zero : !rec_U
+  cir.global external @plain = #cir.zero : !rec_Plain
+  // A C struct a C++ unit also names: the first scope stays.
+  cir.global external @node_cxx = #cir.zero : !cir.record<struct "node" mangled "4node" {!s32i, !cir.ptr<!cir.record<struct "node">>}>
+}
+
+// CHECK-DAG: !cir.record<struct "ns::Foo" mangled "N2ns3FooE" {!s32i}>
+// CHECK-DAG: !cir.record<struct "node" mangled c "4node" {!s32i, !cir.ptr<!cir.record<struct "node">>}>
+// CHECK-DAG: !cir.record<struct "(anonymous namespace)::H" mangled local "N12_GLOBAL__N_11HE" {!s32i}>
+// CHECK-DAG: !cir.record<class "Fwd" mangled "3Fwd" incomplete>
+// CHECK-DAG: !cir.record<struct "B.base" mangled "1B.base" packed {!s32i}>
+// CHECK-DAG: !cir.record<union "U" mangled "1U" {!s32i, !cir.float}>
+// CHECK-DAG: !cir.record<struct "Plain" {!s32i}>

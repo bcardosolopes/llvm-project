@@ -659,6 +659,10 @@ def warn_target_unsupported_compact_branches : Warning<
 def warn_target_unsupported_extension : Warning<
   "ignoring extension '%0' because the '%1' architecture does not support it">,
    InGroup<InvalidCommandLineArgument>;
+def warn_drv_clangir_lto_reloc_model_unsupported : Warning<
+  "the relocation model of this link has no equivalent for the merged ClangIR "
+  "module; it will be compiled position independent">,
+  InGroup<DiagGroup<"clangir-lto">>;
 def warn_drv_unsupported_gpopt : Warning<
   "ignoring '-mgpopt' option as it cannot be used with %select{|the implicit"
   " usage of }0-mabicalls">,
@@ -916,4 +920,7 @@ def warn_drv_gcc_install_dir_libstdcxx : Warning<
     "future releases of the clang compiler will prefer GCC installations "
     "containing libstdc++ include directories; '%0' would be chosen over '%1'">,
     InGroup<DiagGroup<"gcc-install-dir-libstdcxx">>;
+
+def err_drv_no_output_filename : Error<
+  "option '%0' requires an output file name">;
 }

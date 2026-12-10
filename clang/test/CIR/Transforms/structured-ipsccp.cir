@@ -1,0 +1,236 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir-structured-ipsccp)' -o %t.cir
+// RUN: FileCheck %s --input-file=%t.cir
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir-structured-ipsccp{max-rounds=1})' -o - | FileCheck %s --check-prefix=ONE
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir-structured-ipsccp)' -mlir-pass-statistics -o /dev/null 2>&1 | FileCheck %s --check-prefix=STATS
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir-structured-ipsccp,cir-hoist-allocas,cir-flatten-cfg)' --verify-each -o /dev/null
+//
+// cir-structured-ipsccp: constant arguments go into local functions whose
+// every direct call passes them, constant returns come out of local
+// functions, and the per-function folds then run again.
+
+!s32i = !cir.int<s, 32>
+!ptrS32 = !cir.ptr<!s32i>
+#false = #cir.bool<false> : !cir.bool
+#true = #cir.bool<true> : !cir.bool
+
+module attributes {cir.global_ctors = [#cir.global_ctor<"named_by_string", 65535>]} {
+  cir.func private @use(!s32i)
+  cir.func private @ext() -> !s32i
+  cir.func private @usefp(!cir.ptr<!cir.func<(!s32i)>>)
+  cir.func private @usep(!ptrS32)
+  cir.global external tls_dyn @tls_var = #cir.int<0> : !s32i
+  cir.global external @plain_var = #cir.int<0> : !s32i
+
+  // Every call passes the address of a thread-local variable. A coroutine
+  // resumed on another thread would read that thread's copy, so the
+  // address does not cross the call.
+  // CHECK-LABEL: cir.func internal private @tls_arg(
+  // CHECK-NEXT:    cir.call @usep(%arg0)
+  cir.func internal private @tls_arg(%p: !ptrS32) {
+    cir.call @usep(%p) : (!ptrS32) -> ()
+    cir.return
+  }
+
+  // The address of an ordinary global crosses the call.
+  // CHECK-LABEL: cir.func internal private @global_arg(
+  // CHECK-NEXT:    %[[G:.*]] = cir.const #cir.global_view<@plain_var> : !cir.ptr<!s32i>
+  // CHECK-NEXT:    cir.call @usep(%[[G]])
+  cir.func internal private @global_arg(%p: !ptrS32) {
+    cir.call @usep(%p) : (!ptrS32) -> ()
+    cir.return
+  }
+
+  // A coroutine takes part in neither direction.
+  // CHECK-LABEL: cir.func coroutine internal private @coro(
+  // CHECK:         cir.cmp(eq, %arg0,
+  cir.func coroutine internal private @coro(%x: !s32i) -> !s32i {
+    %five = cir.const #cir.int<5> : !s32i
+    %eq = cir.cmp(eq, %x, %five) : !s32i, !cir.bool
+    cir.if %eq {
+      cir.call @use(%x) : (!s32i) -> ()
+    }
+    %one = cir.const #cir.int<1> : !s32i
+    cir.return %one : !s32i
+  }
+
+  // An optnone function keeps its argument, and an optnone caller keeps
+  // the call's result.
+  // CHECK-LABEL: cir.func no_inline optnone internal private @frozen(
+  // CHECK:         cir.cmp(eq, %arg0,
+  cir.func no_inline optnone internal private @frozen(%x: !s32i) {
+    %five = cir.const #cir.int<5> : !s32i
+    %eq = cir.cmp(eq, %x, %five) : !s32i, !cir.bool
+    cir.if %eq {
+      cir.call @use(%x) : (!s32i) -> ()
+    }
+    cir.return
+  }
+  // CHECK-LABEL: cir.func no_inline optnone @frozen_caller(
+  // CHECK:         %[[R:.*]] = cir.call @three()
+  // CHECK-NEXT:    cir.call @use(%[[R]])
+  cir.func no_inline optnone @frozen_caller() {
+    %r = cir.call @three() : () -> !s32i
+    cir.call @use(%r) : (!s32i) -> ()
+    cir.return
+  }
+
+  // Both calls pass 5: x is 5, so the test folds and the else goes.
+  // CHECK-LABEL: cir.func internal private @mode(
+  // CHECK-NOT:     cir.if
+  // CHECK:         cir.call @use(%arg1)
+  // CHECK-NEXT:    cir.return
+  cir.func internal private @mode(%x: !s32i, %y: !s32i) {
+    %five = cir.const #cir.int<5> : !s32i
+    %eq = cir.cmp(eq, %x, %five) : !s32i, !cir.bool
+    cir.if %eq {
+      cir.call @use(%y) : (!s32i) -> ()
+    } else {
+      cir.call @use(%x) : (!s32i) -> ()
+    }
+    cir.return
+  }
+
+  // The calls disagree on the argument: nothing changes.
+  // CHECK-LABEL: cir.func internal private @differs(
+  // CHECK:         cir.if
+  cir.func internal private @differs(%x: !s32i) {
+    %five = cir.const #cir.int<5> : !s32i
+    %eq = cir.cmp(eq, %x, %five) : !s32i, !cir.bool
+    cir.if %eq {
+      cir.call @use(%x) : (!s32i) -> ()
+    }
+    cir.return
+  }
+
+  // A one-definition function may lose to another unit's copy, optimized
+  // differently: neither its argument nor its return crosses the call.
+  // CHECK-LABEL: cir.func linkonce_odr hidden @odr(
+  // CHECK:         cir.cmp(eq, %arg0,
+  cir.func linkonce_odr hidden @odr(%x: !s32i) -> !s32i {
+    %five = cir.const #cir.int<5> : !s32i
+    %eq = cir.cmp(eq, %x, %five) : !s32i, !cir.bool
+    cir.if %eq {
+      cir.call @use(%x) : (!s32i) -> ()
+    }
+    %seven = cir.const #cir.int<7> : !s32i
+    cir.return %seven : !s32i
+  }
+
+  // An external function may be another definition at run time: its
+  // return does not reach the calls.
+  cir.func @external_seven() -> !s32i {
+    %seven = cir.const #cir.int<7> : !s32i
+    cir.return %seven : !s32i
+  }
+
+  // An available_externally body (a C99 or gnu_inline inline function)
+  // stands for an external definition that may differ from it.
+  cir.func available_externally @inline_seven() -> !s32i {
+    %seven = cir.const #cir.int<7> : !s32i
+    cir.return %seven : !s32i
+  }
+
+  // A call in a global's initializer region has no function around it; the
+  // pass leaves it alone.
+  // CHECK-LABEL: cir.global external @init_by_call =
+  // CHECK:         %[[R:.*]] = cir.call @three()
+  // CHECK:         cir.store %[[R]]
+  cir.global external @init_by_call = ctor : !s32i {
+    %a = cir.get_global @init_by_call : !ptrS32
+    %r = cir.call @three() : () -> !s32i
+    cir.store %r, %a : !s32i, !ptrS32
+  }
+
+  // Its address is taken and escapes, so not every call is known.
+  // CHECK-LABEL: cir.func internal private @taken(
+  // CHECK:         cir.cmp(eq, %arg0,
+  cir.func internal private @taken(%x: !s32i) {
+    %five = cir.const #cir.int<5> : !s32i
+    %eq = cir.cmp(eq, %x, %five) : !s32i, !cir.bool
+    cir.if %eq {
+      cir.call @use(%x) : (!s32i) -> ()
+    }
+    cir.return
+  }
+
+  // A string names it (global_ctors), so not every call is known.
+  // CHECK-LABEL: cir.func internal private @named_by_string(
+  // CHECK:         cir.cmp(eq, %arg0,
+  cir.func internal private @named_by_string(%x: !s32i) {
+    %five = cir.const #cir.int<5> : !s32i
+    %eq = cir.cmp(eq, %x, %five) : !s32i, !cir.bool
+    cir.if %eq {
+      cir.call @use(%x) : (!s32i) -> ()
+    }
+    cir.return
+  }
+
+  // three returns 3; plus_one returns three() + 1, which is 4 once the
+  // first round has given the call its constant; the second round then
+  // gives 4 to plus_one's caller.
+  // CHECK-LABEL: cir.func internal private @three(
+  cir.func internal private @three() -> !s32i {
+    %three = cir.const #cir.int<3> : !s32i
+    cir.return %three : !s32i
+  }
+  // CHECK-LABEL: cir.func internal private @plus_one(
+  // CHECK-NEXT:    %[[FOUR:.*]] = cir.const #cir.int<4> : !s32i
+  // CHECK-NEXT:    cir.call @three()
+  // CHECK-NEXT:    cir.return %[[FOUR]]
+  cir.func internal private @plus_one() -> !s32i {
+    %r = cir.call @three() : () -> !s32i
+    %one = cir.const #cir.int<1> : !s32i
+    %s = cir.binop(add, %r, %one) : !s32i
+    cir.return %s : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @caller(
+  // CHECK:         cir.call @mode(
+  // CHECK:         %[[O:.*]] = cir.call @odr(
+  // CHECK-NEXT:    cir.call @use(%[[O]])
+  // CHECK-NEXT:    %[[EXT:.*]] = cir.call @external_seven()
+  // CHECK-NEXT:    cir.call @use(%[[EXT]])
+  // CHECK-NEXT:    %[[INL:.*]] = cir.call @inline_seven()
+  // CHECK-NEXT:    cir.call @use(%[[INL]])
+  // CHECK:         %[[FOUR:.*]] = cir.const #cir.int<4> : !s32i
+  // CHECK-NEXT:    cir.call @plus_one()
+  // CHECK-NEXT:    cir.call @use(%[[FOUR]])
+  // ONE-LABEL: cir.func @caller(
+  // ONE:         %[[P:.*]] = cir.call @plus_one()
+  // ONE:         cir.call @use(%[[P]])
+  cir.func @caller(%a: !s32i, %b: !s32i) {
+    %five = cir.const #cir.int<5> : !s32i
+    %six = cir.const #cir.int<6> : !s32i
+    cir.call @mode(%five, %a) : (!s32i, !s32i) -> ()
+    cir.call @mode(%five, %b) : (!s32i, !s32i) -> ()
+    cir.call @differs(%five) : (!s32i) -> ()
+    cir.call @differs(%six) : (!s32i) -> ()
+    %o = cir.call @odr(%five) : (!s32i) -> !s32i
+    cir.call @use(%o) : (!s32i) -> ()
+    %e = cir.call @external_seven() : () -> !s32i
+    cir.call @use(%e) : (!s32i) -> ()
+    %i = cir.call @inline_seven() : () -> !s32i
+    cir.call @use(%i) : (!s32i) -> ()
+    cir.call @taken(%five) : (!s32i) -> ()
+    %p = cir.get_global @taken : !cir.ptr<!cir.func<(!s32i)>>
+    cir.call @usefp(%p) : (!cir.ptr<!cir.func<(!s32i)>>) -> ()
+    cir.call @named_by_string(%five) : (!s32i) -> ()
+    %tc = cir.const #cir.global_view<@tls_var> : !ptrS32
+    cir.call @tls_arg(%tc) : (!ptrS32) -> ()
+    cir.call @tls_arg(%tc) : (!ptrS32) -> ()
+    %g = cir.const #cir.global_view<@plain_var> : !ptrS32
+    cir.call @global_arg(%g) : (!ptrS32) -> ()
+    cir.call @global_arg(%g) : (!ptrS32) -> ()
+    %c = cir.call @coro(%five) : (!s32i) -> !s32i
+    cir.call @use(%c) : (!s32i) -> ()
+    cir.call @frozen(%five) : (!s32i) -> ()
+    %q = cir.call @plus_one() : () -> !s32i
+    cir.call @use(%q) : (!s32i) -> ()
+    cir.return
+  }
+}
+
+// STATS: StructuredIPSCCP
+// STATS-DAG: (S) 2 arguments-replaced
+// STATS-DAG: (S) 3 rounds
+// STATS-DAG: (S) 2 results-replaced

@@ -1,0 +1,42 @@
+// LoweringPrepare without an ASTContext reads the target from the module.
+// RUN: cir-opt %s -cir-lowering-prepare -split-input-file -verify-diagnostics
+
+// expected-error @below {{lowering prepare without an AST needs the cir.triple module attribute}}
+module {
+}
+
+// -----
+
+// expected-error @below {{unknown cir.lowering_prepare_facts entry "bogus"}}
+module attributes {cir.triple = "aarch64-unknown-linux-android29", cir.lowering_prepare_facts = {bogus = 1 : i32}} {
+}
+
+// -----
+
+// expected-error @below {{malformed cir.lowering_prepare_facts entry cuda: 1 : i32}}
+module attributes {cir.triple = "aarch64-unknown-linux-android29", cir.lowering_prepare_facts = {cuda = 1 : i32}} {
+}
+
+// -----
+
+// expected-error @below {{malformed cir.lowering_prepare_facts entry int_width}}
+module attributes {cir.triple = "aarch64-unknown-linux-android29", cir.lowering_prepare_facts = {int_width = 340282366920938463463374607431768211455 : i128}} {
+}
+
+// -----
+
+// expected-error @below {{malformed cir.lowering_prepare_facts entry signed_size_width}}
+module attributes {cir.triple = "aarch64-unknown-linux-android29", cir.lowering_prepare_facts = {signed_size_width = 0 : i64}} {
+}
+
+// -----
+
+// expected-error @below {{unsupported cir.lowering_prepare_facts entry cxx_abi for aarch64-unknown-linux-android29}}
+module attributes {cir.triple = "aarch64-unknown-linux-android29", cir.lowering_prepare_facts = {cxx_abi = "microsoft"}} {
+}
+
+// -----
+
+// expected-error @below {{malformed cir.lowering_prepare_facts entry pointer_align}}
+module attributes {cir.triple = "aarch64-unknown-linux-android29", cir.lowering_prepare_facts = {pointer_align = -1 : i32}} {
+}

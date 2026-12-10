@@ -1,0 +1,194 @@
+// RUN: cir-opt %s -cir-function-attrs -o %t.cir
+// RUN: FileCheck --input-file=%t.cir %s
+// RUN: cir-opt %s -cir-function-attrs -mlir-pass-statistics -o /dev/null 2>&1 | FileCheck %s --check-prefix=STATS
+// RUN: cir-opt %s -cir-function-attrs='lib-funcs=false fast-cc=false' -o - | FileCheck %s --check-prefix=OFF
+//
+// Facts come only from a body every call runs: not from a weak, linkonce,
+// linkonce_odr, weak_odr or available_externally body, a preemptible
+// external one, or an optnone one; and a caller sees through a callee only
+// when the callee's body is such a body.
+
+// CHECK-DAG: #[[SAN:fn_attr[0-9]*]] = #cir<extra({sanitize_address})>
+// CHECK-DAG: #[[READ:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 1, 0, 0>, nofree, norecurse, nosync, willreturn})>
+// CHECK-DAG: #[[REC:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 0, 0, 0>, nofree, nosync})>
+// CHECK-DAG: #[[STRLEN:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 1, 0, 0>, nocallback, nofree, nothrow, willreturn})>
+// CHECK-DAG: #[[LEN:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 1, 0, 0>, nofree, norecurse, willreturn})>
+// CHECK-DAG: #[[SPIN:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 1, 0, 0>, nofree, norecurse, nosync})>
+// CHECK-DAG: #[[SLOT:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 2, 0, 0>, nofree, norecurse, nosync, willreturn})>
+// CHECK-DAG: #[[NONE:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 0, 0, 0>, nofree, norecurse, nosync, willreturn})>
+
+#san = #cir<extra({sanitize_address})>
+
+!s32i = !cir.int<s, 32>
+!s8i = !cir.int<s, 8>
+!u64i = !cir.int<u, 64>
+
+module attributes {cir.triple = "aarch64-unknown-linux-android26"} {
+  // CHECK:       cir.func dso_local @ext_local(%arg0: !cir.ptr<!s32i> {cir.noescape, cir.readonly}) -> !s32i extra(#[[READ]])
+  cir.func dso_local @ext_local(%arg0: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.load align(4) %arg0 : !cir.ptr<!s32i>, !s32i
+    cir.return %0 : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @ext_preemptible(%arg0: !cir.ptr<!s32i>) -> !s32i {
+  cir.func @ext_preemptible(%arg0: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.load align(4) %arg0 : !cir.ptr<!s32i>, !s32i
+    cir.return %0 : !s32i
+  }
+
+  // CHECK-LABEL: cir.func weak dso_local @wk(%arg0: !cir.ptr<!s32i>) -> !s32i {
+  cir.func weak dso_local @wk(%arg0: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.load align(4) %arg0 : !cir.ptr<!s32i>, !s32i
+    cir.return %0 : !s32i
+  }
+
+  // CHECK-LABEL: cir.func linkonce dso_local @lo(%arg0: !cir.ptr<!s32i>) -> !s32i {
+  cir.func linkonce dso_local @lo(%arg0: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.load align(4) %arg0 : !cir.ptr<!s32i>, !s32i
+    cir.return %0 : !s32i
+  }
+
+  // CHECK-LABEL: cir.func linkonce_odr dso_local @lodr(%arg0: !cir.ptr<!s32i>) -> !s32i {
+  cir.func linkonce_odr dso_local @lodr(%arg0: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.load align(4) %arg0 : !cir.ptr<!s32i>, !s32i
+    cir.return %0 : !s32i
+  }
+
+  // CHECK-LABEL: cir.func weak_odr dso_local @wodr(%arg0: !cir.ptr<!s32i>) -> !s32i {
+  cir.func weak_odr dso_local @wodr(%arg0: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.load align(4) %arg0 : !cir.ptr<!s32i>, !s32i
+    cir.return %0 : !s32i
+  }
+
+  // CHECK-LABEL: cir.func available_externally @ae(%arg0: !cir.ptr<!s32i>) -> !s32i {
+  cir.func available_externally @ae(%arg0: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.load align(4) %arg0 : !cir.ptr<!s32i>, !s32i
+    cir.return %0 : !s32i
+  }
+
+  // A sanitizer instruments it after the conversion: nothing is inferred.
+  // CHECK: cir.func dso_local @sanitized(%arg0: !cir.ptr<!s32i>) -> !s32i extra(#[[SAN]]) {
+  cir.func dso_local @sanitized(%arg0: !cir.ptr<!s32i>) -> !s32i extra(#san) {
+    %0 = cir.load align(4) %arg0 : !cir.ptr<!s32i>, !s32i
+    cir.return %0 : !s32i
+  }
+
+  // CHECK-LABEL: cir.func no_inline optnone dso_local @frozen(%arg0: !cir.ptr<!s32i>) -> !s32i {
+  cir.func no_inline optnone dso_local @frozen(%arg0: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.load align(4) %arg0 : !cir.ptr<!s32i>, !s32i
+    cir.return %0 : !s32i
+  }
+
+  // Its callee's body may not be the one that runs: nothing about memory or
+  // the argument.
+  // CHECK-LABEL: cir.func dso_local @calls_lodr(%arg0: !cir.ptr<!s32i>) -> !s32i {
+  cir.func dso_local @calls_lodr(%arg0: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.call @lodr(%arg0) : (!cir.ptr<!s32i>) -> !s32i
+    cir.return %0 : !s32i
+  }
+
+  // A loop in a function without mustprogress may not end: no willreturn.
+  // CHECK:       cir.func dso_local @spins(%arg0: !cir.ptr<!s32i> {cir.noescape, cir.readonly}) extra(#[[SPIN]])
+  cir.func dso_local @spins(%arg0: !cir.ptr<!s32i>) {
+    cir.while {
+      %0 = cir.load align(4) %arg0 : !cir.ptr<!s32i>, !s32i
+      %1 = cir.cast int_to_bool %0 : !s32i -> !cir.bool
+      cir.condition(%1)
+    } do {
+      cir.yield
+    }
+    cir.return
+  }
+
+  // Each calls the other: no norecurse.
+  // CHECK:       cir.func dso_local @odd(%arg0: !s32i) -> !s32i extra(#[[REC]])
+  cir.func dso_local @odd(%arg0: !s32i) -> !s32i {
+    %0 = cir.const #cir.int<0> : !s32i
+    %1 = cir.cmp(eq, %arg0, %0) : !s32i, !cir.bool
+    %2 = cir.ternary(%1, true {
+      cir.yield %0 : !s32i
+    }, false {
+      %3 = cir.const #cir.int<1> : !s32i
+      %4 = cir.binop(sub, %arg0, %3) nsw : !s32i
+      %5 = cir.call @even(%4) : (!s32i) -> !s32i
+      cir.yield %5 : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.return %2 : !s32i
+  }
+  cir.func dso_local @even(%arg0: !s32i) -> !s32i {
+    %0 = cir.const #cir.int<1> : !s32i
+    %1 = cir.cmp(eq, %arg0, %0) : !s32i, !cir.bool
+    %2 = cir.ternary(%1, true {
+      cir.yield %0 : !s32i
+    }, false {
+      %4 = cir.binop(sub, %arg0, %0) nsw : !s32i
+      %5 = cir.call @odd(%4) : (!s32i) -> !s32i
+      cir.yield %5 : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.return %2 : !s32i
+  }
+
+  // A C library function LLVM knows gets LLVM's attributes, and its caller
+  // sees through it.
+  // CHECK:       cir.func private @strlen(!cir.ptr<!s8i> {cir.noescape}) -> !u64i extra(#[[STRLEN]])
+  cir.func private @strlen(!cir.ptr<!s8i>) -> !u64i
+  // CHECK:       cir.func dso_local @len(%arg0: !cir.ptr<!s8i> {cir.noescape, cir.readonly}) -> !u64i extra(#[[LEN]])
+  cir.func dso_local @len(%arg0: !cir.ptr<!s8i>) -> !u64i {
+    %0 = cir.call @strlen(%arg0) : (!cir.ptr<!s8i>) -> !u64i
+    cir.return %0 : !u64i
+  }
+
+  // Only direct calls reach it: the fast calling convention, at the calls
+  // too.
+  // CHECK:       cir.func internal private dso_local @helper(%arg0: !s32i {cir.returned}) -> !s32i cc(fastcc) extra(#[[NONE]])
+  cir.func internal private dso_local @helper(%arg0: !s32i) -> !s32i {
+    cir.return %arg0 : !s32i
+  }
+  // Its address is taken.
+  // CHECK:       cir.func internal private dso_local @taken(%arg0: !s32i {cir.returned}) -> !s32i extra(#[[NONE]])
+  cir.func internal private dso_local @taken(%arg0: !s32i) -> !s32i {
+    cir.return %arg0 : !s32i
+  }
+  // CHECK-LABEL: cir.func dso_local @uses(
+  // CHECK:         cir.call @helper(%arg0) : (!s32i) -> !s32i cc(fastcc)
+  // CHECK-NEXT:    cir.call @taken(%arg0) : (!s32i) -> !s32i{{$}}
+  cir.func dso_local @uses(%arg0: !s32i) -> !cir.ptr<!cir.func<(!s32i) -> !s32i>> {
+    %0 = cir.call @helper(%arg0) : (!s32i) -> !s32i
+    %1 = cir.call @taken(%arg0) : (!s32i) -> !s32i
+    %2 = cir.get_global @taken : !cir.ptr<!cir.func<(!s32i) -> !s32i>>
+    cir.return %2 : !cir.ptr<!cir.func<(!s32i) -> !s32i>>
+  }
+  // The argument goes through a stack slot only loaded from and stored to
+  // (as mem2reg leaves a slot whose loads feed an address the call
+  // convention lowering coerces): the write through what the slot gives
+  // back is a write through the argument, in argument memory.
+  // CHECK:       cir.func dso_local @through_slot(%arg0: !cir.ptr<!s32i> {cir.initializes = array<i64: 0, 4>, cir.noescape, cir.writeonly}, %arg1: !s32i) extra(#[[SLOT]])
+  cir.func dso_local @through_slot(%arg0: !cir.ptr<!s32i>, %arg1: !s32i) {
+    %0 = cir.alloca !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, ["p", init] {alignment = 8 : i64}
+    cir.store %arg0, %0 : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>
+    %1 = cir.load %0 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i>
+    cir.store %arg1, %1 : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+
+  // A slot whose address leaves the function captures what it holds.
+  // CHECK:       cir.func dso_local @slot_escapes(%arg0: !cir.ptr<!s32i>) {
+  cir.func private @keep(!cir.ptr<!cir.ptr<!s32i>>)
+  cir.func dso_local @slot_escapes(%arg0: !cir.ptr<!s32i>) {
+    %0 = cir.alloca !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, ["p", init] {alignment = 8 : i64}
+    cir.store %arg0, %0 : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>
+    cir.call @keep(%0) : (!cir.ptr<!cir.ptr<!s32i>>) -> ()
+    cir.return
+  }
+
+}
+
+// STATS: FunctionAttrs
+// STATS-DAG: (S) 1 fastcc
+// STATS-DAG: (S) 1 lib-funcs
+// STATS-DAG: (S) 3 readonly
+// STATS-DAG: (S) 1 writeonly
+// STATS-DAG: (S) 1 initializes
+
+// OFF: cir.func private @strlen(!cir.ptr<!s8i>) -> !u64i
+// OFF-NOT: cc(fastcc)

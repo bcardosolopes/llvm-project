@@ -38,3 +38,23 @@ llvm.func @test_indirectbr_phi(%arg0: !llvm.ptr, %arg1: !llvm.ptr, %arg3: i32) -
   llvm.blocktag <id = 1>
   llvm.return %arg3 : i32
 }
+
+// -----
+
+// CHECK-LABEL: define i32 @weighted(
+llvm.func @weighted(%arg0: !llvm.ptr) -> i32 {
+  // CHECK: indirectbr ptr %{{.*}}, [label %{{.*}}, label %{{.*}}], !prof ![[PROF:[0-9]+]], !irr_loop ![[IRR:[0-9]+]]
+  llvm.indirectbr %arg0 : !llvm.ptr, [
+  ^bb1,
+  ^bb2
+  ] {branch_weights = array<i32: 3, 5>, irr_loop_header_weight = 7 : i64}
+^bb1:
+  %0 = llvm.mlir.constant(0 : i32) : i32
+  llvm.return %0 : i32
+^bb2:
+  %1 = llvm.mlir.constant(1 : i32) : i32
+  llvm.return %1 : i32
+}
+
+// CHECK: ![[PROF]] = !{!"branch_weights", i32 3, i32 5}
+// CHECK: ![[IRR]] = !{!"loop_header_weight", i64 7}

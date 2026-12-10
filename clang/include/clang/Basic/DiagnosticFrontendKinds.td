@@ -474,4 +474,14 @@ def err_cir_to_cir_transform_failed : Error<
 def err_cir_verification_failed_pre_passes : Error<
     "CIR module verification error before running CIR-to-CIR passes">,
     DefaultFatal;
+
+def err_drv_cir_pass_opt_parsing : Error<
+    "clangir pass option '%0' not recognized">, DefaultFatal;
+
+// Fatal on purpose. A knob file that is unreadable, malformed, or names a knob
+// that does not exist almost always means a sweep is about to run with values
+// the user did not intend; continuing would produce a measurement whose label
+// is wrong, which is worse than not producing one.
+def err_drv_cir_opt_knobs : Error<"invalid -fclangir-opt-knobs file: %0">,
+                            DefaultFatal;
 }

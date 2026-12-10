@@ -1,0 +1,95 @@
+// RUN: cir-opt %s --cir-loop-opt="transforms=licm" | FileCheck %s
+
+// cir-loop-opt leaves alone a function whose control flow the regions do not
+// describe. In @nested the case for 1 sits in a scope of the case for 0, as
+// in Duff's device: the switch enters it past the store before it, so block
+// order is not execution order. LICM still hoists the same product out of
+// the same loop under a flat switch.
+
+!s32i = !cir.int<s, 32>
+!f32 = !cir.float
+
+module {
+  // CHECK-LABEL: cir.func dso_local @nested(
+  // CHECK-NOT: cir.binop(mul,
+  // CHECK: } body {
+  // CHECK: cir.binop(mul,
+  cir.func dso_local @nested(%out: !cir.ptr<!f32>, %f: !f32, %g: !f32,
+                             %n: !s32i, %k: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    cir.switch(%k : !s32i) {
+      cir.case(equal, [#cir.int<0> : !s32i]) {
+        cir.scope {
+          %one = cir.const #cir.fp<1.000000e+00> : !f32
+          cir.store %one, %out : !f32, !cir.ptr<!f32>
+          cir.case(equal, [#cir.int<1> : !s32i]) {
+            %z = cir.const #cir.int<0> : !s32i
+            cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+            cir.for : cond {
+              %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+              %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+              cir.condition(%c)
+            } body {
+              %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+              %prod = cir.binop(mul, %f, %g) : !f32
+              %p = cir.ptr_stride %out, %iv
+                  : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+              cir.store %prod, %p : !f32, !cir.ptr<!f32>
+              cir.yield
+            } step {
+              %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+              %one1 = cir.const #cir.int<1> : !s32i
+              %nxt = cir.binop(add, %iv, %one1) nsw : !s32i
+              cir.store %nxt, %i : !s32i, !cir.ptr<!s32i>
+              cir.yield
+            }
+            cir.yield
+          }
+        }
+        cir.yield
+      }
+      cir.yield
+    }
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func dso_local @flat(
+  // CHECK: cir.binop(mul,
+  // CHECK: cir.for : cond {
+  cir.func dso_local @flat(%out: !cir.ptr<!f32>, %f: !f32, %g: !f32,
+                             %n: !s32i, %k: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    cir.switch(%k : !s32i) {
+      cir.case(equal, [#cir.int<0> : !s32i]) {
+        %one = cir.const #cir.fp<1.000000e+00> : !f32
+        cir.store %one, %out : !f32, !cir.ptr<!f32>
+        cir.yield
+      }
+      cir.case(equal, [#cir.int<1> : !s32i]) {
+        %z = cir.const #cir.int<0> : !s32i
+        cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+        cir.for : cond {
+          %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+          %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+          cir.condition(%c)
+        } body {
+          %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+          %prod = cir.binop(mul, %f, %g) : !f32
+          %p = cir.ptr_stride %out, %iv
+              : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+          cir.store %prod, %p : !f32, !cir.ptr<!f32>
+          cir.yield
+        } step {
+          %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+          %one1 = cir.const #cir.int<1> : !s32i
+          %nxt = cir.binop(add, %iv, %one1) nsw : !s32i
+          cir.store %nxt, %i : !s32i, !cir.ptr<!s32i>
+          cir.yield
+        }
+        cir.yield
+      }
+      cir.yield
+    }
+    cir.return
+  }
+}

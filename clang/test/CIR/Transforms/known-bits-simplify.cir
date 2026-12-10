@@ -1,0 +1,796 @@
+// RUN: cir-opt %s --cir-known-bits-simplify -o - | FileCheck %s
+//
+// Verifies `--cir-known-bits-simplify`:
+// 1. Eliminates redundant `and`/`or`/`xor` masks (e.g. `((uint32_t)(uint8_t)x)
+//    & 0xFF -> zext(x)` and `((x | 0xF) | 0x3) -> (x | 0xF)`).
+// 2. Collapses fully known bit expressions (`((x << 4) | 3) & 15 -> 3`,
+//    `(x * 8) & 7 -> 0`, `((uint32_t)(uint8_t)x) >> 8 -> 0`).
+// 3. Folds proven signed/unsigned `cir.cmp` and `int_to_bool` casts via
+//    `llvm::KnownBits` (`((x << 3) | 1) == 0 -> false`, `(x & 7) + (y & 7) < 16
+//    -> true`, `(x & 0x7FFF) >= 0 -> true`, `(bool)((x << 1) | 1) -> true`).
+// 4. Stays conservative on potentially UB ops (shift >= width, signed div/rem,
+//    `nsw` arithmetic) and leaves `optnone` functions untouched.
+
+!u8i = !cir.int<u, 8>
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+
+module {
+  // CHECK-LABEL: cir.func dso_local @redundant_zext_mask
+  // CHECK: %[[Z:.*]] = cir.cast integral %arg0 : !u8i -> !u32i
+  // CHECK-NOT: cir.binop(and
+  // CHECK: cir.return %[[Z]] : !u32i
+  cir.func dso_local @redundant_zext_mask(%b: !u8i) -> !u32i {
+    %z = cir.cast integral %b : !u8i -> !u32i
+    %m = cir.const #cir.int<255> : !u32i
+    %r = cir.binop(and, %z, %m) : !u32i
+    cir.return %r : !u32i
+  }
+
+  // CHECK-LABEL: cir.func dso_local @const_collapse_shift_or_and
+  // CHECK: cir.binop(or,
+  // CHECK-NEXT: %[[C3:.*]] = cir.const #cir.int<3> : !u32i
+  // CHECK-NEXT: cir.return %[[C3]] : !u32i
+  cir.func dso_local @const_collapse_shift_or_and(%x: !u32i) -> !u32i {
+    %c4 = cir.const #cir.int<4> : !u32i
+    %c3 = cir.const #cir.int<3> : !u32i
+    %c15 = cir.const #cir.int<15> : !u32i
+    %sh = cir.shift(left, %x : !u32i, %c4 : !u32i) -> !u32i
+    %or = cir.binop(or, %sh, %c3) : !u32i
+    %r = cir.binop(and, %or, %c15) : !u32i
+    cir.return %r : !u32i
+  }
+
+  // CHECK-LABEL: cir.func dso_local @mul_alignment_zero
+  // CHECK: %[[C0:.*]] = cir.const #cir.int<0> : !u32i
+  // CHECK: cir.return %[[C0]] : !u32i
+  cir.func dso_local @mul_alignment_zero(%x: !u32i) -> !u32i {
+    %c8 = cir.const #cir.int<8> : !u32i
+    %c7 = cir.const #cir.int<7> : !u32i
+    %m = cir.binop(mul, %x, %c8) : !u32i
+    %r = cir.binop(and, %m, %c7) : !u32i
+    cir.return %r : !u32i
+  }
+
+  // CHECK-LABEL: cir.func dso_local @redundant_or_bits
+  // CHECK: %[[OR1:.*]] = cir.binop(or, %arg0,
+  // CHECK-NOT: cir.binop(or
+  // CHECK: cir.return %[[OR1]] : !u32i
+  cir.func dso_local @redundant_or_bits(%x: !u32i) -> !u32i {
+    %c15 = cir.const #cir.int<15> : !u32i
+    %c3 = cir.const #cir.int<3> : !u32i
+    %a = cir.binop(or, %x, %c15) : !u32i
+    %b = cir.binop(or, %a, %c3) : !u32i
+    cir.return %b : !u32i
+  }
+
+  // CHECK-LABEL: cir.func dso_local @cmp_and_bool_folds
+  // CHECK-NOT: cir.cmp
+  // CHECK-NOT: cir.cast int_to_bool
+  // CHECK: cir.const #false
+  // CHECK: cir.const #true
+  // CHECK: cir.const #true
+  // CHECK: cir.const #true
+  cir.func dso_local @cmp_and_bool_folds(%x: !u32i, %y: !u32i, %s: !s32i) -> !cir.bool {
+    %c1 = cir.const #cir.int<1> : !u32i
+    %c3 = cir.const #cir.int<3> : !u32i
+    %c0 = cir.const #cir.int<0> : !u32i
+    %c7 = cir.const #cir.int<7> : !u32i
+    %c16 = cir.const #cir.int<16> : !u32i
+    %sh = cir.shift(left, %x : !u32i, %c3 : !u32i) -> !u32i
+    %nz = cir.binop(or, %sh, %c1) : !u32i
+    %eq0 = cir.cmp(eq, %nz, %c0) : !u32i, !cir.bool
+    %lx = cir.binop(and, %x, %c7) : !u32i
+    %ly = cir.binop(and, %y, %c7) : !u32i
+    %sum = cir.binop(add, %lx, %ly) : !u32i
+    %lt16 = cir.cmp(lt, %sum, %c16) : !u32i, !cir.bool
+    %smask = cir.const #cir.int<32767> : !s32i
+    %szero = cir.const #cir.int<0> : !s32i
+    %pos = cir.binop(and, %s, %smask) : !s32i
+    %ge0 = cir.cmp(ge, %pos, %szero) : !s32i, !cir.bool
+    %b = cir.cast int_to_bool %nz : !u32i -> !cir.bool
+    %t0 = cir.binop(xor, %eq0, %lt16) : !cir.bool
+    %t1 = cir.binop(xor, %ge0, %b) : !cir.bool
+    %res = cir.binop(xor, %t0, %t1) : !cir.bool
+    cir.return %res : !cir.bool
+  }
+
+  // Negative soundness: shift amount >= width (UB) MUST NOT fold, and
+  // `optnone` functions MUST stay untouched!
+  // CHECK-LABEL: cir.func dso_local @ub_shift_kept
+  // CHECK: cir.shift(right, %arg0 : !u32i, %{{.*}} : !u32i) -> !u32i
+  cir.func dso_local @ub_shift_kept(%x: !u32i) -> !u32i {
+    %c32 = cir.const #cir.int<32> : !u32i
+    %r = cir.shift(right, %x : !u32i, %c32 : !u32i) -> !u32i
+    cir.return %r : !u32i
+  }
+
+  // Chained constant fold: `((u32)(u8 x) & 0xFFFFFF00) == 0` -> `#true`
+  // (requires recording step-3 folded constants in `known`).
+  // CHECK-LABEL: cir.func dso_local @zext_mask_then_cmp_chained
+  // CHECK-NOT: cir.binop(and,
+  // CHECK-NOT: cir.cmp
+  // CHECK: %[[T:.*]] = cir.const #true
+  // CHECK: cir.return %[[T]] : !cir.bool
+  cir.func dso_local @zext_mask_then_cmp_chained(%b: !u8i) -> !cir.bool {
+    %z = cir.cast integral %b : !u8i -> !u32i
+    %m = cir.const #cir.int<4294967040> : !u32i
+    %a = cir.binop(and, %z, %m) : !u32i
+    %c0 = cir.const #cir.int<0> : !u32i
+    %eq = cir.cmp(eq, %a, %c0) : !u32i, !cir.bool
+    cir.return %eq : !cir.bool
+  }
+
+  // CHECK-LABEL: cir.func optnone dso_local @optnone_kept
+  // CHECK: cir.binop(and,
+  cir.func optnone dso_local @optnone_kept(%b: !u8i) -> !u32i {
+    %z = cir.cast integral %b : !u8i -> !u32i
+    %m = cir.const #cir.int<255> : !u32i
+    %r = cir.binop(and, %z, %m) : !u32i
+    cir.return %r : !u32i
+  }
+
+  // Wave 29: disjoint-bit `add -> or`, demanded-bits `(a | b) & mask -> b`,
+  // `(a | b) >> k` peeling + exact `(x << k) >> k -> x` round-trip cancel!
+  // `((warp << 5) + lane)` unpacks low 5 bits directly to `lane` and high bits
+  // directly to `warp` with zero remaining shift/add/and/or ops!
+  // CHECK-LABEL: cir.func dso_local @bitfield_pack_unpack_add_to_or
+  // CHECK-NOT: cir.binop(add,
+  // CHECK-NOT: cir.binop(or,
+  // CHECK-NOT: cir.shift(
+  // CHECK: cir.binop(xor,
+  cir.func dso_local @bitfield_pack_unpack_add_to_or(%wraw: !u32i, %lraw: !u32i) -> !u32i {
+    %c31 = cir.const #cir.int<31> : !u32i
+    %c5 = cir.const #cir.int<5> : !u32i
+    %warp = cir.binop(and, %wraw, %c31) : !u32i
+    %lane = cir.binop(and, %lraw, %c31) : !u32i
+    %sh = cir.shift(left, %warp : !u32i, %c5 : !u32i) -> !u32i
+    %packed = cir.binop(add, %sh, %lane) : !u32i
+    %lo = cir.binop(and, %packed, %c31) : !u32i
+    %hi = cir.shift(right, %packed : !u32i, %c5 : !u32i) -> !u32i
+    %out = cir.binop(xor, %lo, %hi) : !u32i
+    cir.return %out : !u32i
+  }
+
+  // Wave 29: signed `(x << k) >>_a k -> x` cancels iff `countMinSignBits >= k+1`
+  // (`(x & 15) << 4 >>_a 4 -> x & 15` cancels; `(x & 127) << 25 >>_a 25` has
+  // only 25 sign bits < 26 and MUST stay!).
+  // CHECK-LABEL: cir.func dso_local @signed_ashr_roundtrip_and_overflow_kept
+  // CHECK: %[[M15:.*]] = cir.binop(and, %arg0,
+  // CHECK-NOT: cir.shift(right, %{{.*}}, %{{.*}} : !s32i) -> !s32i
+  // CHECK: cir.binop(and, %arg1,
+  // CHECK: cir.shift(left,
+  // CHECK: cir.shift(right,
+  cir.func dso_local @signed_ashr_roundtrip_and_overflow_kept(%a: !s32i, %b: !s32i) -> !s32i {
+    %c15 = cir.const #cir.int<15> : !s32i
+    %c4 = cir.const #cir.int<4> : !s32i
+    %c127 = cir.const #cir.int<127> : !s32i
+    %c25 = cir.const #cir.int<25> : !s32i
+    %x = cir.binop(and, %a, %c15) : !s32i
+    %xl = cir.shift(left, %x : !s32i, %c4 : !s32i) -> !s32i
+    %xr = cir.shift(right, %xl : !s32i, %c4 : !s32i) -> !s32i
+    %y = cir.binop(and, %b, %c127) : !s32i
+    %yl = cir.shift(left, %y : !s32i, %c25 : !s32i) -> !s32i
+    %yr = cir.shift(right, %yl : !s32i, %c25 : !s32i) -> !s32i
+    %out = cir.binop(xor, %xr, %yr) : !s32i
+    cir.return %out : !s32i
+  }
+
+  // Wave 29: `ctpop`/`ctlz`/`bswap`/`umin` KnownBits + `shift by 0` + left-
+  // shift dead high-bit peel `(a | (b << 28)) << 4 -> a << 4`.
+  // CHECK-LABEL: cir.func dso_local @bit_intrinsics_and_lshift_peel
+  // CHECK-NOT: cir.cmp(lt,
+  // CHECK-NOT: cir.binop(and,
+  // CHECK: cir.shift(left, %arg0 : !u32i, %{{.*}} : !u32i) -> !u32i
+  cir.func dso_local @bit_intrinsics_and_lshift_peel(%a: !u32i, %b: !u32i) -> !u32i {
+    %c0 = cir.const #cir.int<0> : !u32i
+    %c4 = cir.const #cir.int<4> : !u32i
+    %c28 = cir.const #cir.int<28> : !u32i
+    %c63 = cir.const #cir.int<63> : !u32i
+    %c64 = cir.const #cir.int<64> : !u32i
+    %pop = cir.call_llvm_intrinsic "ctpop" %a : (!u32i) -> !u32i
+    %lt64 = cir.cmp(lt, %pop, %c64) : !u32i, !cir.bool
+    %pm = cir.binop(and, %pop, %c63) : !u32i
+    %sh0 = cir.shift(left, %pm : !u32i, %c0 : !u32i) -> !u32i
+    %hi = cir.shift(left, %b : !u32i, %c28 : !u32i) -> !u32i
+    %comb = cir.binop(or, %a, %hi) : !u32i
+    %ls = cir.shift(left, %comb : !u32i, %c4 : !u32i) -> !u32i
+    %li = cir.cast bool_to_int %lt64 : !cir.bool -> !u32i
+    %s0 = cir.binop(xor, %sh0, %ls) : !u32i
+    %out = cir.binop(xor, %s0, %li) : !u32i
+    cir.return %out : !u32i
+  }
+
+  // Wave 29 negative: overlapping `add` bits MUST NOT convert to `or`!
+  // CHECK-LABEL: cir.func dso_local @overlapping_add_kept
+  // CHECK: cir.binop(add,
+  cir.func dso_local @overlapping_add_kept(%x: !u32i, %y: !u32i) -> !u32i {
+    %c31 = cir.const #cir.int<31> : !u32i
+    %a = cir.binop(and, %x, %c31) : !u32i
+    %b = cir.binop(and, %y, %c31) : !u32i
+    %s = cir.binop(add, %a, %b) : !u32i
+    cir.return %s : !u32i
+  }
+
+  // Wave 29 V2 regression 1: wide `_BitInt(128)` inner shift amount (`2^100 + 5`)
+  // MUST NOT assert or truncate low 64 bits to match outer `k = 5`!
+  // CHECK-LABEL: cir.func dso_local @wide_i128_inner_shift_kept
+  // CHECK: cir.shift(left,
+  // CHECK: cir.shift(right,
+  cir.func dso_local @wide_i128_inner_shift_kept(%x: !u32i) -> !u32i {
+    %c31 = cir.const #cir.int<31> : !u32i
+    %c5 = cir.const #cir.int<5> : !u32i
+    %cwide = cir.const #cir.int<1267650600228229401496703205381> : !cir.int<u, 128>
+    %m = cir.binop(and, %x, %c31) : !u32i
+    %shl = cir.shift(left, %m : !u32i, %cwide : !cir.int<u, 128>) -> !u32i
+    %shr = cir.shift(right, %shl : !u32i, %c5 : !u32i) -> !u32i
+    cir.return %shr : !u32i
+  }
+
+  // Wave 29 V2 regression 2: >= 64 tracked values forcing DenseMap rehash
+  // across `add -> or` under ASAN (previously `known[orOp] = it->second`
+  // suffered a dangling-iterator heap-use-after-free on growth!).
+  // CHECK-LABEL: cir.func dso_local @densemap_rehash_add_to_or
+  // CHECK-NOT: cir.binop(add,
+  // CHECK: cir.return
+  cir.func dso_local @densemap_rehash_add_to_or(%x: !u32i, %y: !u32i) -> !u32i {
+    %c31 = cir.const #cir.int<31> : !u32i
+    %c5 = cir.const #cir.int<5> : !u32i
+    %l = cir.binop(and, %y, %c31) : !u32i
+    %w = cir.binop(and, %x, %c31) : !u32i
+    %sh = cir.shift(left, %w : !u32i, %c5 : !u32i) -> !u32i
+    %k0 = cir.const #cir.int<1> : !u32i
+    %m0 = cir.binop(and, %x, %k0) : !u32i
+    %s0 = cir.shift(left, %m0 : !u32i, %c5 : !u32i) -> !u32i
+    %a0 = cir.binop(add, %s0, %l) : !u32i
+    %u0 = cir.binop(and, %a0, %c31) : !u32i
+    %x0 = cir.binop(xor, %sh, %u0) : !u32i
+    %k1 = cir.const #cir.int<2> : !u32i
+    %m1 = cir.binop(and, %x, %k1) : !u32i
+    %s1 = cir.shift(left, %m1 : !u32i, %c5 : !u32i) -> !u32i
+    %a1 = cir.binop(add, %s1, %l) : !u32i
+    %u1 = cir.binop(and, %a1, %c31) : !u32i
+    %x1 = cir.binop(xor, %x0, %u1) : !u32i
+    %k2 = cir.const #cir.int<3> : !u32i
+    %m2 = cir.binop(and, %x, %k2) : !u32i
+    %s2 = cir.shift(left, %m2 : !u32i, %c5 : !u32i) -> !u32i
+    %a2 = cir.binop(add, %s2, %l) : !u32i
+    %u2 = cir.binop(and, %a2, %c31) : !u32i
+    %x2 = cir.binop(xor, %x1, %u2) : !u32i
+    %k3 = cir.const #cir.int<4> : !u32i
+    %m3 = cir.binop(and, %x, %k3) : !u32i
+    %s3 = cir.shift(left, %m3 : !u32i, %c5 : !u32i) -> !u32i
+    %a3 = cir.binop(add, %s3, %l) : !u32i
+    %u3 = cir.binop(and, %a3, %c31) : !u32i
+    %x3 = cir.binop(xor, %x2, %u3) : !u32i
+    %k4 = cir.const #cir.int<5> : !u32i
+    %m4 = cir.binop(and, %x, %k4) : !u32i
+    %s4 = cir.shift(left, %m4 : !u32i, %c5 : !u32i) -> !u32i
+    %a4 = cir.binop(add, %s4, %l) : !u32i
+    %u4 = cir.binop(and, %a4, %c31) : !u32i
+    %x4 = cir.binop(xor, %x3, %u4) : !u32i
+    %k5 = cir.const #cir.int<6> : !u32i
+    %m5 = cir.binop(and, %x, %k5) : !u32i
+    %s5 = cir.shift(left, %m5 : !u32i, %c5 : !u32i) -> !u32i
+    %a5 = cir.binop(add, %s5, %l) : !u32i
+    %u5 = cir.binop(and, %a5, %c31) : !u32i
+    %x5 = cir.binop(xor, %x4, %u5) : !u32i
+    %k6 = cir.const #cir.int<7> : !u32i
+    %m6 = cir.binop(and, %x, %k6) : !u32i
+    %s6 = cir.shift(left, %m6 : !u32i, %c5 : !u32i) -> !u32i
+    %a6 = cir.binop(add, %s6, %l) : !u32i
+    %u6 = cir.binop(and, %a6, %c31) : !u32i
+    %x6 = cir.binop(xor, %x5, %u6) : !u32i
+    %k7 = cir.const #cir.int<8> : !u32i
+    %m7 = cir.binop(and, %x, %k7) : !u32i
+    %s7 = cir.shift(left, %m7 : !u32i, %c5 : !u32i) -> !u32i
+    %a7 = cir.binop(add, %s7, %l) : !u32i
+    %u7 = cir.binop(and, %a7, %c31) : !u32i
+    %x7 = cir.binop(xor, %x6, %u7) : !u32i
+    %k8 = cir.const #cir.int<9> : !u32i
+    %m8 = cir.binop(and, %x, %k8) : !u32i
+    %s8 = cir.shift(left, %m8 : !u32i, %c5 : !u32i) -> !u32i
+    %a8 = cir.binop(add, %s8, %l) : !u32i
+    %u8 = cir.binop(and, %a8, %c31) : !u32i
+    %x8 = cir.binop(xor, %x7, %u8) : !u32i
+    %k9 = cir.const #cir.int<10> : !u32i
+    %m9 = cir.binop(and, %x, %k9) : !u32i
+    %s9 = cir.shift(left, %m9 : !u32i, %c5 : !u32i) -> !u32i
+    %a9 = cir.binop(add, %s9, %l) : !u32i
+    %u9 = cir.binop(and, %a9, %c31) : !u32i
+    %x9 = cir.binop(xor, %x8, %u9) : !u32i
+    %k10 = cir.const #cir.int<11> : !u32i
+    %m10 = cir.binop(and, %x, %k10) : !u32i
+    %s10 = cir.shift(left, %m10 : !u32i, %c5 : !u32i) -> !u32i
+    %a10 = cir.binop(add, %s10, %l) : !u32i
+    %u10 = cir.binop(and, %a10, %c31) : !u32i
+    %x10 = cir.binop(xor, %x9, %u10) : !u32i
+    %k11 = cir.const #cir.int<12> : !u32i
+    %m11 = cir.binop(and, %x, %k11) : !u32i
+    %s11 = cir.shift(left, %m11 : !u32i, %c5 : !u32i) -> !u32i
+    %a11 = cir.binop(add, %s11, %l) : !u32i
+    %u11 = cir.binop(and, %a11, %c31) : !u32i
+    %x11 = cir.binop(xor, %x10, %u11) : !u32i
+    %k12 = cir.const #cir.int<13> : !u32i
+    %m12 = cir.binop(and, %x, %k12) : !u32i
+    %s12 = cir.shift(left, %m12 : !u32i, %c5 : !u32i) -> !u32i
+    %a12 = cir.binop(add, %s12, %l) : !u32i
+    %u12 = cir.binop(and, %a12, %c31) : !u32i
+    %x12 = cir.binop(xor, %x11, %u12) : !u32i
+    %k13 = cir.const #cir.int<14> : !u32i
+    %m13 = cir.binop(and, %x, %k13) : !u32i
+    %s13 = cir.shift(left, %m13 : !u32i, %c5 : !u32i) -> !u32i
+    %a13 = cir.binop(add, %s13, %l) : !u32i
+    %u13 = cir.binop(and, %a13, %c31) : !u32i
+    %x13 = cir.binop(xor, %x12, %u13) : !u32i
+    %k14 = cir.const #cir.int<15> : !u32i
+    %m14 = cir.binop(and, %x, %k14) : !u32i
+    %s14 = cir.shift(left, %m14 : !u32i, %c5 : !u32i) -> !u32i
+    %a14 = cir.binop(add, %s14, %l) : !u32i
+    %u14 = cir.binop(and, %a14, %c31) : !u32i
+    %x14 = cir.binop(xor, %x13, %u14) : !u32i
+    %k15 = cir.const #cir.int<16> : !u32i
+    %m15 = cir.binop(and, %x, %k15) : !u32i
+    %s15 = cir.shift(left, %m15 : !u32i, %c5 : !u32i) -> !u32i
+    %a15 = cir.binop(add, %s15, %l) : !u32i
+    %u15 = cir.binop(and, %a15, %c31) : !u32i
+    %x15 = cir.binop(xor, %x14, %u15) : !u32i
+    %k16 = cir.const #cir.int<17> : !u32i
+    %m16 = cir.binop(and, %x, %k16) : !u32i
+    %s16 = cir.shift(left, %m16 : !u32i, %c5 : !u32i) -> !u32i
+    %a16 = cir.binop(add, %s16, %l) : !u32i
+    %u16 = cir.binop(and, %a16, %c31) : !u32i
+    %x16 = cir.binop(xor, %x15, %u16) : !u32i
+    %k17 = cir.const #cir.int<18> : !u32i
+    %m17 = cir.binop(and, %x, %k17) : !u32i
+    %s17 = cir.shift(left, %m17 : !u32i, %c5 : !u32i) -> !u32i
+    %a17 = cir.binop(add, %s17, %l) : !u32i
+    %u17 = cir.binop(and, %a17, %c31) : !u32i
+    %x17 = cir.binop(xor, %x16, %u17) : !u32i
+    %k18 = cir.const #cir.int<19> : !u32i
+    %m18 = cir.binop(and, %x, %k18) : !u32i
+    %s18 = cir.shift(left, %m18 : !u32i, %c5 : !u32i) -> !u32i
+    %a18 = cir.binop(add, %s18, %l) : !u32i
+    %u18 = cir.binop(and, %a18, %c31) : !u32i
+    %x18 = cir.binop(xor, %x17, %u18) : !u32i
+    %k19 = cir.const #cir.int<20> : !u32i
+    %m19 = cir.binop(and, %x, %k19) : !u32i
+    %s19 = cir.shift(left, %m19 : !u32i, %c5 : !u32i) -> !u32i
+    %a19 = cir.binop(add, %s19, %l) : !u32i
+    %u19 = cir.binop(and, %a19, %c31) : !u32i
+    %x19 = cir.binop(xor, %x18, %u19) : !u32i
+    %k20 = cir.const #cir.int<21> : !u32i
+    %m20 = cir.binop(and, %x, %k20) : !u32i
+    %s20 = cir.shift(left, %m20 : !u32i, %c5 : !u32i) -> !u32i
+    %a20 = cir.binop(add, %s20, %l) : !u32i
+    %u20 = cir.binop(and, %a20, %c31) : !u32i
+    %x20 = cir.binop(xor, %x19, %u20) : !u32i
+    %k21 = cir.const #cir.int<22> : !u32i
+    %m21 = cir.binop(and, %x, %k21) : !u32i
+    %s21 = cir.shift(left, %m21 : !u32i, %c5 : !u32i) -> !u32i
+    %a21 = cir.binop(add, %s21, %l) : !u32i
+    %u21 = cir.binop(and, %a21, %c31) : !u32i
+    %x21 = cir.binop(xor, %x20, %u21) : !u32i
+    %k22 = cir.const #cir.int<23> : !u32i
+    %m22 = cir.binop(and, %x, %k22) : !u32i
+    %s22 = cir.shift(left, %m22 : !u32i, %c5 : !u32i) -> !u32i
+    %a22 = cir.binop(add, %s22, %l) : !u32i
+    %u22 = cir.binop(and, %a22, %c31) : !u32i
+    %x22 = cir.binop(xor, %x21, %u22) : !u32i
+    %k23 = cir.const #cir.int<24> : !u32i
+    %m23 = cir.binop(and, %x, %k23) : !u32i
+    %s23 = cir.shift(left, %m23 : !u32i, %c5 : !u32i) -> !u32i
+    %a23 = cir.binop(add, %s23, %l) : !u32i
+    %u23 = cir.binop(and, %a23, %c31) : !u32i
+    %x23 = cir.binop(xor, %x22, %u23) : !u32i
+    %k24 = cir.const #cir.int<25> : !u32i
+    %m24 = cir.binop(and, %x, %k24) : !u32i
+    %s24 = cir.shift(left, %m24 : !u32i, %c5 : !u32i) -> !u32i
+    %a24 = cir.binop(add, %s24, %l) : !u32i
+    %u24 = cir.binop(and, %a24, %c31) : !u32i
+    %x24 = cir.binop(xor, %x23, %u24) : !u32i
+    %k25 = cir.const #cir.int<26> : !u32i
+    %m25 = cir.binop(and, %x, %k25) : !u32i
+    %s25 = cir.shift(left, %m25 : !u32i, %c5 : !u32i) -> !u32i
+    %a25 = cir.binop(add, %s25, %l) : !u32i
+    %u25 = cir.binop(and, %a25, %c31) : !u32i
+    %x25 = cir.binop(xor, %x24, %u25) : !u32i
+    %k26 = cir.const #cir.int<27> : !u32i
+    %m26 = cir.binop(and, %x, %k26) : !u32i
+    %s26 = cir.shift(left, %m26 : !u32i, %c5 : !u32i) -> !u32i
+    %a26 = cir.binop(add, %s26, %l) : !u32i
+    %u26 = cir.binop(and, %a26, %c31) : !u32i
+    %x26 = cir.binop(xor, %x25, %u26) : !u32i
+    %k27 = cir.const #cir.int<28> : !u32i
+    %m27 = cir.binop(and, %x, %k27) : !u32i
+    %s27 = cir.shift(left, %m27 : !u32i, %c5 : !u32i) -> !u32i
+    %a27 = cir.binop(add, %s27, %l) : !u32i
+    %u27 = cir.binop(and, %a27, %c31) : !u32i
+    %x27 = cir.binop(xor, %x26, %u27) : !u32i
+    %k28 = cir.const #cir.int<29> : !u32i
+    %m28 = cir.binop(and, %x, %k28) : !u32i
+    %s28 = cir.shift(left, %m28 : !u32i, %c5 : !u32i) -> !u32i
+    %a28 = cir.binop(add, %s28, %l) : !u32i
+    %u28 = cir.binop(and, %a28, %c31) : !u32i
+    %x28 = cir.binop(xor, %x27, %u28) : !u32i
+    %k29 = cir.const #cir.int<30> : !u32i
+    %m29 = cir.binop(and, %x, %k29) : !u32i
+    %s29 = cir.shift(left, %m29 : !u32i, %c5 : !u32i) -> !u32i
+    %a29 = cir.binop(add, %s29, %l) : !u32i
+    %u29 = cir.binop(and, %a29, %c31) : !u32i
+    %x29 = cir.binop(xor, %x28, %u29) : !u32i
+    %k30 = cir.const #cir.int<31> : !u32i
+    %m30 = cir.binop(and, %x, %k30) : !u32i
+    %s30 = cir.shift(left, %m30 : !u32i, %c5 : !u32i) -> !u32i
+    %a30 = cir.binop(add, %s30, %l) : !u32i
+    %u30 = cir.binop(and, %a30, %c31) : !u32i
+    %x30 = cir.binop(xor, %x29, %u30) : !u32i
+    %k31 = cir.const #cir.int<32> : !u32i
+    %m31 = cir.binop(and, %x, %k31) : !u32i
+    %s31 = cir.shift(left, %m31 : !u32i, %c5 : !u32i) -> !u32i
+    %a31 = cir.binop(add, %s31, %l) : !u32i
+    %u31 = cir.binop(and, %a31, %c31) : !u32i
+    %x31 = cir.binop(xor, %x30, %u31) : !u32i
+    %k32 = cir.const #cir.int<33> : !u32i
+    %m32 = cir.binop(and, %x, %k32) : !u32i
+    %s32 = cir.shift(left, %m32 : !u32i, %c5 : !u32i) -> !u32i
+    %a32 = cir.binop(add, %s32, %l) : !u32i
+    %u32 = cir.binop(and, %a32, %c31) : !u32i
+    %x32 = cir.binop(xor, %x31, %u32) : !u32i
+    %k33 = cir.const #cir.int<34> : !u32i
+    %m33 = cir.binop(and, %x, %k33) : !u32i
+    %s33 = cir.shift(left, %m33 : !u32i, %c5 : !u32i) -> !u32i
+    %a33 = cir.binop(add, %s33, %l) : !u32i
+    %u33 = cir.binop(and, %a33, %c31) : !u32i
+    %x33 = cir.binop(xor, %x32, %u33) : !u32i
+    %k34 = cir.const #cir.int<35> : !u32i
+    %m34 = cir.binop(and, %x, %k34) : !u32i
+    %s34 = cir.shift(left, %m34 : !u32i, %c5 : !u32i) -> !u32i
+    %a34 = cir.binop(add, %s34, %l) : !u32i
+    %u34 = cir.binop(and, %a34, %c31) : !u32i
+    %x34 = cir.binop(xor, %x33, %u34) : !u32i
+    %k35 = cir.const #cir.int<36> : !u32i
+    %m35 = cir.binop(and, %x, %k35) : !u32i
+    %s35 = cir.shift(left, %m35 : !u32i, %c5 : !u32i) -> !u32i
+    %a35 = cir.binop(add, %s35, %l) : !u32i
+    %u35 = cir.binop(and, %a35, %c31) : !u32i
+    %x35 = cir.binop(xor, %x34, %u35) : !u32i
+    %k36 = cir.const #cir.int<37> : !u32i
+    %m36 = cir.binop(and, %x, %k36) : !u32i
+    %s36 = cir.shift(left, %m36 : !u32i, %c5 : !u32i) -> !u32i
+    %a36 = cir.binop(add, %s36, %l) : !u32i
+    %u36 = cir.binop(and, %a36, %c31) : !u32i
+    %x36 = cir.binop(xor, %x35, %u36) : !u32i
+    %k37 = cir.const #cir.int<38> : !u32i
+    %m37 = cir.binop(and, %x, %k37) : !u32i
+    %s37 = cir.shift(left, %m37 : !u32i, %c5 : !u32i) -> !u32i
+    %a37 = cir.binop(add, %s37, %l) : !u32i
+    %u37 = cir.binop(and, %a37, %c31) : !u32i
+    %x37 = cir.binop(xor, %x36, %u37) : !u32i
+    %k38 = cir.const #cir.int<39> : !u32i
+    %m38 = cir.binop(and, %x, %k38) : !u32i
+    %s38 = cir.shift(left, %m38 : !u32i, %c5 : !u32i) -> !u32i
+    %a38 = cir.binop(add, %s38, %l) : !u32i
+    %u38 = cir.binop(and, %a38, %c31) : !u32i
+    %x38 = cir.binop(xor, %x37, %u38) : !u32i
+    %k39 = cir.const #cir.int<40> : !u32i
+    %m39 = cir.binop(and, %x, %k39) : !u32i
+    %s39 = cir.shift(left, %m39 : !u32i, %c5 : !u32i) -> !u32i
+    %a39 = cir.binop(add, %s39, %l) : !u32i
+    %u39 = cir.binop(and, %a39, %c31) : !u32i
+    %x39 = cir.binop(xor, %x38, %u39) : !u32i
+    %k40 = cir.const #cir.int<41> : !u32i
+    %m40 = cir.binop(and, %x, %k40) : !u32i
+    %s40 = cir.shift(left, %m40 : !u32i, %c5 : !u32i) -> !u32i
+    %a40 = cir.binop(add, %s40, %l) : !u32i
+    %u40 = cir.binop(and, %a40, %c31) : !u32i
+    %x40 = cir.binop(xor, %x39, %u40) : !u32i
+    %k41 = cir.const #cir.int<42> : !u32i
+    %m41 = cir.binop(and, %x, %k41) : !u32i
+    %s41 = cir.shift(left, %m41 : !u32i, %c5 : !u32i) -> !u32i
+    %a41 = cir.binop(add, %s41, %l) : !u32i
+    %u41 = cir.binop(and, %a41, %c31) : !u32i
+    %x41 = cir.binop(xor, %x40, %u41) : !u32i
+    %k42 = cir.const #cir.int<43> : !u32i
+    %m42 = cir.binop(and, %x, %k42) : !u32i
+    %s42 = cir.shift(left, %m42 : !u32i, %c5 : !u32i) -> !u32i
+    %a42 = cir.binop(add, %s42, %l) : !u32i
+    %u42 = cir.binop(and, %a42, %c31) : !u32i
+    %x42 = cir.binop(xor, %x41, %u42) : !u32i
+    %k43 = cir.const #cir.int<44> : !u32i
+    %m43 = cir.binop(and, %x, %k43) : !u32i
+    %s43 = cir.shift(left, %m43 : !u32i, %c5 : !u32i) -> !u32i
+    %a43 = cir.binop(add, %s43, %l) : !u32i
+    %u43 = cir.binop(and, %a43, %c31) : !u32i
+    %x43 = cir.binop(xor, %x42, %u43) : !u32i
+    %k44 = cir.const #cir.int<45> : !u32i
+    %m44 = cir.binop(and, %x, %k44) : !u32i
+    %s44 = cir.shift(left, %m44 : !u32i, %c5 : !u32i) -> !u32i
+    %a44 = cir.binop(add, %s44, %l) : !u32i
+    %u44 = cir.binop(and, %a44, %c31) : !u32i
+    %x44 = cir.binop(xor, %x43, %u44) : !u32i
+    %k45 = cir.const #cir.int<46> : !u32i
+    %m45 = cir.binop(and, %x, %k45) : !u32i
+    %s45 = cir.shift(left, %m45 : !u32i, %c5 : !u32i) -> !u32i
+    %a45 = cir.binop(add, %s45, %l) : !u32i
+    %u45 = cir.binop(and, %a45, %c31) : !u32i
+    %x45 = cir.binop(xor, %x44, %u45) : !u32i
+    %k46 = cir.const #cir.int<47> : !u32i
+    %m46 = cir.binop(and, %x, %k46) : !u32i
+    %s46 = cir.shift(left, %m46 : !u32i, %c5 : !u32i) -> !u32i
+    %a46 = cir.binop(add, %s46, %l) : !u32i
+    %u46 = cir.binop(and, %a46, %c31) : !u32i
+    %x46 = cir.binop(xor, %x45, %u46) : !u32i
+    %k47 = cir.const #cir.int<48> : !u32i
+    %m47 = cir.binop(and, %x, %k47) : !u32i
+    %s47 = cir.shift(left, %m47 : !u32i, %c5 : !u32i) -> !u32i
+    %a47 = cir.binop(add, %s47, %l) : !u32i
+    %u47 = cir.binop(and, %a47, %c31) : !u32i
+    %x47 = cir.binop(xor, %x46, %u47) : !u32i
+    %k48 = cir.const #cir.int<49> : !u32i
+    %m48 = cir.binop(and, %x, %k48) : !u32i
+    %s48 = cir.shift(left, %m48 : !u32i, %c5 : !u32i) -> !u32i
+    %a48 = cir.binop(add, %s48, %l) : !u32i
+    %u48 = cir.binop(and, %a48, %c31) : !u32i
+    %x48 = cir.binop(xor, %x47, %u48) : !u32i
+    %k49 = cir.const #cir.int<50> : !u32i
+    %m49 = cir.binop(and, %x, %k49) : !u32i
+    %s49 = cir.shift(left, %m49 : !u32i, %c5 : !u32i) -> !u32i
+    %a49 = cir.binop(add, %s49, %l) : !u32i
+    %u49 = cir.binop(and, %a49, %c31) : !u32i
+    %x49 = cir.binop(xor, %x48, %u49) : !u32i
+    %k50 = cir.const #cir.int<51> : !u32i
+    %m50 = cir.binop(and, %x, %k50) : !u32i
+    %s50 = cir.shift(left, %m50 : !u32i, %c5 : !u32i) -> !u32i
+    %a50 = cir.binop(add, %s50, %l) : !u32i
+    %u50 = cir.binop(and, %a50, %c31) : !u32i
+    %x50 = cir.binop(xor, %x49, %u50) : !u32i
+    %k51 = cir.const #cir.int<52> : !u32i
+    %m51 = cir.binop(and, %x, %k51) : !u32i
+    %s51 = cir.shift(left, %m51 : !u32i, %c5 : !u32i) -> !u32i
+    %a51 = cir.binop(add, %s51, %l) : !u32i
+    %u51 = cir.binop(and, %a51, %c31) : !u32i
+    %x51 = cir.binop(xor, %x50, %u51) : !u32i
+    %k52 = cir.const #cir.int<53> : !u32i
+    %m52 = cir.binop(and, %x, %k52) : !u32i
+    %s52 = cir.shift(left, %m52 : !u32i, %c5 : !u32i) -> !u32i
+    %a52 = cir.binop(add, %s52, %l) : !u32i
+    %u52 = cir.binop(and, %a52, %c31) : !u32i
+    %x52 = cir.binop(xor, %x51, %u52) : !u32i
+    %k53 = cir.const #cir.int<54> : !u32i
+    %m53 = cir.binop(and, %x, %k53) : !u32i
+    %s53 = cir.shift(left, %m53 : !u32i, %c5 : !u32i) -> !u32i
+    %a53 = cir.binop(add, %s53, %l) : !u32i
+    %u53 = cir.binop(and, %a53, %c31) : !u32i
+    %x53 = cir.binop(xor, %x52, %u53) : !u32i
+    %k54 = cir.const #cir.int<55> : !u32i
+    %m54 = cir.binop(and, %x, %k54) : !u32i
+    %s54 = cir.shift(left, %m54 : !u32i, %c5 : !u32i) -> !u32i
+    %a54 = cir.binop(add, %s54, %l) : !u32i
+    %u54 = cir.binop(and, %a54, %c31) : !u32i
+    %x54 = cir.binop(xor, %x53, %u54) : !u32i
+    %k55 = cir.const #cir.int<56> : !u32i
+    %m55 = cir.binop(and, %x, %k55) : !u32i
+    %s55 = cir.shift(left, %m55 : !u32i, %c5 : !u32i) -> !u32i
+    %a55 = cir.binop(add, %s55, %l) : !u32i
+    %u55 = cir.binop(and, %a55, %c31) : !u32i
+    %x55 = cir.binop(xor, %x54, %u55) : !u32i
+    %k56 = cir.const #cir.int<57> : !u32i
+    %m56 = cir.binop(and, %x, %k56) : !u32i
+    %s56 = cir.shift(left, %m56 : !u32i, %c5 : !u32i) -> !u32i
+    %a56 = cir.binop(add, %s56, %l) : !u32i
+    %u56 = cir.binop(and, %a56, %c31) : !u32i
+    %x56 = cir.binop(xor, %x55, %u56) : !u32i
+    %k57 = cir.const #cir.int<58> : !u32i
+    %m57 = cir.binop(and, %x, %k57) : !u32i
+    %s57 = cir.shift(left, %m57 : !u32i, %c5 : !u32i) -> !u32i
+    %a57 = cir.binop(add, %s57, %l) : !u32i
+    %u57 = cir.binop(and, %a57, %c31) : !u32i
+    %x57 = cir.binop(xor, %x56, %u57) : !u32i
+    %k58 = cir.const #cir.int<59> : !u32i
+    %m58 = cir.binop(and, %x, %k58) : !u32i
+    %s58 = cir.shift(left, %m58 : !u32i, %c5 : !u32i) -> !u32i
+    %a58 = cir.binop(add, %s58, %l) : !u32i
+    %u58 = cir.binop(and, %a58, %c31) : !u32i
+    %x58 = cir.binop(xor, %x57, %u58) : !u32i
+    %k59 = cir.const #cir.int<60> : !u32i
+    %m59 = cir.binop(and, %x, %k59) : !u32i
+    %s59 = cir.shift(left, %m59 : !u32i, %c5 : !u32i) -> !u32i
+    %a59 = cir.binop(add, %s59, %l) : !u32i
+    %u59 = cir.binop(and, %a59, %c31) : !u32i
+    %x59 = cir.binop(xor, %x58, %u59) : !u32i
+    cir.return %x59 : !u32i
+  }
+
+  // Wave 29 V3 regression: `ctpop`/`ctlz`/`cttz` with mismatched operand vs
+  // result width (`u64 -> u8`, where `ctpop(~0ULL) == 0x40` has bit 6 set!)
+  // MUST NOT mark bits 4..7 known zero and fold `& 0xF0` to 0!
+  // CHECK-LABEL: cir.func dso_local @ctpop_mismatched_width_kept
+  // CHECK: cir.call_llvm_intrinsic "ctpop"
+  // CHECK: cir.binop(and,
+  cir.func dso_local @ctpop_mismatched_width_kept(%x: !cir.int<u, 64>) -> !u8i {
+    %pop = cir.call_llvm_intrinsic "ctpop" %x : (!cir.int<u, 64>) -> !u8i
+    %m = cir.const #cir.int<240> : !u8i
+    %r = cir.binop(and, %pop, %m) : !u8i
+    cir.return %r : !u8i
+  }
+
+  // Wave 36: operand-aware `ctpop`/`ctlz`/`cttz` KnownBits (`countMin/Max`)
+  // + signed `sdiv`/`srem` KnownBits when neither `/0` nor `INT_MIN / -1` can
+  // occur (`ctpop(x & 0xFF) <= 8` folds `& 0xFFF0 -> 0`; `ctlz(x & 0xFF, true)`
+  // is in `[24, 31]` so `(ctlz & 24) == 24` folds to `#true`; `cttz(x | 8)`
+  // is in `[0, 3]` so `& 0xFFFC -> 0`; `(s & 0x7F) / 4` has sign bit 0).
+  // CHECK-LABEL: cir.func dso_local @precise_count_intrinsics_and_sdiv_fold
+  // CHECK-NOT: cir.cmp(eq,
+  // CHECK-NOT: cir.cmp(lt,
+  // CHECK: cir.const #cir.int<0> : !u32i
+  // CHECK: cir.const #true
+  // CHECK: cir.const #false
+  cir.func dso_local @precise_count_intrinsics_and_sdiv_fold(%x: !u32i, %s: !s32i) -> !u32i {
+    %cFF = cir.const #cir.int<255> : !u32i
+    %c8 = cir.const #cir.int<8> : !u32i
+    %c24 = cir.const #cir.int<24> : !u32i
+    %c_fff0 = cir.const #cir.int<65520> : !u32i
+    %c_fffc = cir.const #cir.int<65532> : !u32i
+    %t = cir.const #cir.bool<true> : !cir.bool
+    %f = cir.const #cir.bool<false> : !cir.bool
+    %low8 = cir.binop(and, %x, %cFF) : !u32i
+    %pop = cir.call_llvm_intrinsic "ctpop" %low8 : (!u32i) -> !u32i
+    %m0 = cir.binop(and, %pop, %c_fff0) : !u32i
+    %lz = cir.call_llvm_intrinsic "ctlz" %low8, %t : (!u32i, !cir.bool) -> !u32i
+    %lz24 = cir.binop(and, %lz, %c24) : !u32i
+    %eq24 = cir.cmp(eq, %lz24, %c24) : !u32i, !cir.bool
+    %hi8 = cir.binop(or, %x, %c8) : !u32i
+    %tz = cir.call_llvm_intrinsic "cttz" %hi8, %f : (!u32i, !cir.bool) -> !u32i
+    %m1 = cir.binop(and, %tz, %c_fffc) : !u32i
+    %c7F = cir.const #cir.int<127> : !s32i
+    %c4s = cir.const #cir.int<4> : !s32i
+    %c0s = cir.const #cir.int<0> : !s32i
+    %pos = cir.binop(and, %s, %c7F) : !s32i
+    %q = cir.binop(div, %pos, %c4s) : !s32i
+    %negq = cir.cmp(lt, %q, %c0s) : !s32i, !cir.bool
+    %b0 = cir.cast bool_to_int %eq24 : !cir.bool -> !u32i
+    %b1 = cir.cast bool_to_int %negq : !cir.bool -> !u32i
+    %r0 = cir.binop(add, %m0, %m1) : !u32i
+    %r1 = cir.binop(add, %r0, %b0) : !u32i
+    %out = cir.binop(add, %r1, %b1) : !u32i
+    cir.return %out : !u32i
+  }
+
+  // Wave 36 negative: `ctlz(0, true)` is poison (MUST NOT fold) and `s / -1`
+  // with possibly-`INT_MIN` dividend MUST NOT fold!
+  // CHECK-LABEL: cir.func dso_local @wave36_poison_and_intmin_kept
+  // CHECK: cir.call_llvm_intrinsic "ctlz"
+  // CHECK: cir.binop(div,
+  // CHECK: cir.cmp(lt,
+  cir.func dso_local @wave36_poison_and_intmin_kept(%s: !s32i) -> !s32i {
+    %z = cir.const #cir.int<0> : !u32i
+    %t = cir.const #cir.bool<true> : !cir.bool
+    %lzp = cir.call_llvm_intrinsic "ctlz" %z, %t : (!u32i, !cir.bool) -> !u32i
+    %lzps = cir.cast integral %lzp : !u32i -> !s32i
+    %cm1 = cir.const #cir.int<-1> : !s32i
+    %c0s = cir.const #cir.int<0> : !s32i
+    %q = cir.binop(div, %s, %cm1) : !s32i
+    %lt = cir.cmp(lt, %q, %c0s) : !s32i, !cir.bool
+    %li = cir.cast bool_to_int %lt : !cir.bool -> !s32i
+    %out = cir.binop(add, %lzps, %li) : !s32i
+    cir.return %out : !s32i
+  }
+
+  // 16. Wave 42: `fshl`/`fshr` KnownBits propagation, `bswap`/`bitreverse`
+  //     involution & zero-shift elimination, constant folding, and borrow-free
+  //     `sub -> xor`.
+  // CHECK-LABEL: cir.func dso_local @wave42_bswap_bitrev_funnel_and_sub_xor
+  // CHECK-NOT: cir.call_llvm_intrinsic "bswap"
+  // CHECK-NOT: cir.call_llvm_intrinsic "bitreverse"
+  // CHECK-NOT: cir.call_llvm_intrinsic "fshr"
+  // CHECK-NOT: cir.binop(sub,
+  // CHECK: cir.const #cir.int<2018915346> : !u32i
+  // CHECK: cir.const #cir.int<0> : !u32i
+  // CHECK: cir.binop(xor,
+  cir.func dso_local @wave42_bswap_bitrev_funnel_and_sub_xor(%x: !u32i, %y: !u32i) -> !u32i {
+    %c0 = cir.const #cir.int<0> : !u32i
+    %c1 = cir.const #cir.int<1> : !u32i
+    %c8 = cir.const #cir.int<8> : !u32i
+    %c15 = cir.const #cir.int<15> : !u32i
+    %c32 = cir.const #cir.int<32> : !u32i
+    %cFF = cir.const #cir.int<255> : !u32i
+    %c00FFFFFF = cir.const #cir.int<16777215> : !u32i
+    %c7FFFFFFF = cir.const #cir.int<2147483647> : !u32i
+    %c12345678 = cir.const #cir.int<305419896> : !u32i
+
+    // `bswap(bswap(x)) -> x` and constant `bswap(0x12345678) -> 0x78563412`
+    %b0 = cir.call_llvm_intrinsic "bswap" %x : (!u32i) -> !u32i
+    %b1 = cir.call_llvm_intrinsic "bswap" %b0 : (!u32i) -> !u32i
+    %bc = cir.call_llvm_intrinsic "bswap" %c12345678 : (!u32i) -> !u32i
+    // `bitreverse(bitreverse(y)) -> y`
+    %r0 = cir.call_llvm_intrinsic "bitreverse" %y : (!u32i) -> !u32i
+    %r1 = cir.call_llvm_intrinsic "bitreverse" %r0 : (!u32i) -> !u32i
+    // `fshl(x, y, 32) -> x`, `fshr(x, y, 0) -> y`, `fshl(x & 0xFF, 0, 8) & 0xFF -> 0`
+    %low8 = cir.binop(and, %x, %cFF) : !u32i
+    %fl0 = cir.call_llvm_intrinsic "fshl" %x, %y, %c32 : (!u32i, !u32i, !u32i) -> !u32i
+    %fr0 = cir.call_llvm_intrinsic "fshr" %x, %y, %c0 : (!u32i, !u32i, !u32i) -> !u32i
+    %fl8 = cir.call_llvm_intrinsic "fshl" %low8, %c0, %c8 : (!u32i, !u32i, !u32i) -> !u32i
+    %z2 = cir.binop(and, %fl8, %cFF) : !u32i
+    // Borrow-free `15 - (x & 15) -> 15 ^ (x & 15)`
+    %low4 = cir.binop(and, %x, %c15) : !u32i
+    %subx = cir.binop(sub, %c15, %low4) : !u32i
+
+    %s0 = cir.binop(add, %b1, %bc) : !u32i
+    %s1 = cir.binop(add, %r1, %fl0) : !u32i
+    %s2 = cir.binop(add, %fr0, %z2) : !u32i
+    %t0 = cir.binop(add, %s0, %s1) : !u32i
+    %t1 = cir.binop(add, %s2, %subx) : !u32i
+    %out = cir.binop(add, %t0, %t1) : !u32i
+    cir.return %out : !u32i
+  }
+
+  // 17. Wave 42 negative: `sub` that may borrow (`14 - (x & 15)`) and
+  //     saturated `sub` MUST stay `cir.binop(sub, ...)`.
+  // CHECK-LABEL: cir.func dso_local @wave42_borrow_sub_kept
+  // CHECK: cir.binop(sub,
+  // CHECK: cir.binop(sub, {{.*}}) sat
+  cir.func dso_local @wave42_borrow_sub_kept(%x: !u32i) -> !u32i {
+    %c14 = cir.const #cir.int<14> : !u32i
+    %c15 = cir.const #cir.int<15> : !u32i
+    %low4 = cir.binop(and, %x, %c15) : !u32i
+    %a = cir.binop(sub, %c14, %low4) : !u32i
+    %b = cir.binop(sub, %c15, %low4) sat : !u32i
+    %out = cir.binop(add, %a, %b) : !u32i
+    cir.return %out : !u32i
+  }
+
+  // Wave 49: `(x >> k) << k -> x` (when trailing zeros >= k) / `x & (~0 << k)`,
+  // known-non-negative power-of-2 `div`/`rem` -> `shift`/`and`, and `llvm.abs`
+  // KnownBits + non-negative `abs(x) -> x`.
+
+  // CHECK-LABEL: cir.func dso_local @wave49_shift_divrem_and_abs
+  // CHECK-NOT: cir.binop(div
+  // CHECK-NOT: cir.binop(rem
+  // CHECK-NOT: cir.call_llvm_intrinsic "abs"
+  // CHECK-NOT: cir.shift(left,
+  // CHECK: cir.return
+  cir.func dso_local @wave49_shift_divrem_and_abs(%x: !s32i, %y: !s32i) -> !s32i {
+    %m_lo = cir.const #cir.int<255> : !s32i
+    %nonneg = cir.binop(and, %x, %m_lo) : !s32i
+    %c16 = cir.const #cir.int<16> : !s32i
+    %c1 = cir.const #cir.int<1> : !s32i
+    %c3 = cir.const #cir.int<3> : !s32i
+    %m_align = cir.const #cir.int<-8> : !s32i
+    %aligned = cir.binop(and, %y, %m_align) : !s32i
+    %d16 = cir.binop(div, %nonneg, %c16) : !s32i
+    %r16 = cir.binop(rem, %nonneg, %c16) : !s32i
+    %d1 = cir.binop(div, %nonneg, %c1) : !s32i
+    %r1 = cir.binop(rem, %nonneg, %c1) : !s32i
+    %rt0 = cir.shift(right, %aligned : !s32i, %c3 : !s32i) -> !s32i
+    %rt1 = cir.shift(left, %rt0 : !s32i, %c3 : !s32i) -> !s32i
+    %un0 = cir.shift(right, %y : !s32i, %c3 : !s32i) -> !s32i
+    %un1 = cir.shift(left, %un0 : !s32i, %c3 : !s32i) -> !s32i
+    %f = cir.const #cir.bool<false> : !cir.bool
+    %ab = cir.call_llvm_intrinsic "abs" %nonneg, %f : (!s32i, !cir.bool) -> !s32i
+    %s0 = cir.binop(add, %d16, %r16) : !s32i
+    %s1 = cir.binop(add, %d1, %r1) : !s32i
+    %s2 = cir.binop(add, %rt1, %un1) : !s32i
+    %s3 = cir.binop(add, %s0, %s1) : !s32i
+    %s4 = cir.binop(add, %s2, %ab) : !s32i
+    %out = cir.binop(add, %s3, %s4) : !s32i
+    cir.return %out : !s32i
+  }
+
+  // Negative (Wave 49): possibly-negative signed `div`/`rem` by 16 and
+  // possibly-negative `abs(x)` MUST stay untouched!
+  // CHECK-LABEL: cir.func dso_local @wave49_signed_negatives_kept
+  // CHECK: cir.binop(div,
+  // CHECK: cir.binop(rem,
+  // CHECK: cir.call_llvm_intrinsic "abs"
+  cir.func dso_local @wave49_signed_negatives_kept(%x: !s32i) -> !s32i {
+    %c16 = cir.const #cir.int<16> : !s32i
+    %d = cir.binop(div, %x, %c16) : !s32i
+    %r = cir.binop(rem, %x, %c16) : !s32i
+    %f = cir.const #cir.bool<false> : !cir.bool
+    %a = cir.call_llvm_intrinsic "abs" %x, %f : (!s32i, !cir.bool) -> !s32i
+    %s0 = cir.binop(add, %d, %r) : !s32i
+    %out = cir.binop(add, %s0, %a) : !s32i
+    cir.return %out : !s32i
+  }
+}

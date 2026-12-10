@@ -1,0 +1,46 @@
+// A `tls_init` access stands for the initializer that LoweringPrepare will put
+// in front of it: it is not erased when unused and not hoisted out of a loop.
+// Unmarked accesses stay free of effects.
+// RUN: cir-opt %s -split-input-file -canonicalize | FileCheck %s --check-prefix=DCE
+// RUN: cir-opt %s -split-input-file -loop-invariant-code-motion | FileCheck %s --check-prefix=LICM
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.global external tls_dyn @x = #cir.int<0> : !s32i
+  cir.global external tls_dyn @y = #cir.int<0> : !s32i
+  // DCE-LABEL: @unused
+  // DCE-NOT:     get_global thread_local @x
+  // DCE:         cir.get_global thread_local tls_init @y
+  // DCE-NOT:     get_global thread_local @x
+  cir.func @unused() {
+    %0 = cir.get_global thread_local @x : !cir.ptr<!s32i>
+    %1 = cir.get_global thread_local tls_init @y : !cir.ptr<!s32i>
+    cir.return
+  }
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.global external tls_dyn @x = #cir.int<0> : !s32i
+  cir.global external tls_dyn @y = #cir.int<0> : !s32i
+  // LICM-LABEL: @loop
+  // LICM:         cir.get_global thread_local @x
+  // LICM:         cir.while
+  // LICM:         } do {
+  // LICM-NEXT:      cir.get_global thread_local tls_init @y
+  cir.func @loop(%n: !s32i) {
+    cir.while {
+      %b = cir.const #cir.bool<true> : !cir.bool
+      cir.condition(%b)
+    } do {
+      %p = cir.get_global thread_local @x : !cir.ptr<!s32i>
+      %q = cir.get_global thread_local tls_init @y : !cir.ptr<!s32i>
+      %v = cir.load %p : !cir.ptr<!s32i>, !s32i
+      %w = cir.load %q : !cir.ptr<!s32i>, !s32i
+      cir.yield
+    }
+    cir.return
+  }
+}

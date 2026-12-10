@@ -1,0 +1,110 @@
+// RUN: cir-opt %s --split-input-file --cir-function-attrs | FileCheck %s
+// RUN: cir-opt %s --split-input-file --cir-function-attrs \
+// RUN:   | cir-translate --split-input-file --cir-to-llvmir - \
+// RUN:   | FileCheck %s --check-prefix=LLVM
+//
+// Verifies `cir-function-attrs` infers `memory(argmem: write)`, `nothrow`,
+// `willreturn`, `nofree`, `nosync`, `norecurse`, `nocallback`, and
+// `cir.writeonly` + `cir.noescape` on out-pointer parameters for all 11
+// CUDA `libdevice` out-pointer math functions (`__nv_sincos{,f}`,
+// `__nv_fast_sincosf`, `__nv_sincospi{,f}`, `__nv_frexp{,f}`, `__nv_modf{,f}`,
+// `__nv_remquo{,f}`) on NVPTX, and skips non-NVPTX triples, `strictfp`, and
+// mismatched signatures.
+
+!f32 = !cir.float
+!f64 = !cir.double
+!s32i = !cir.int<s, 32>
+
+#strict = #cir<extra({strictfp})>
+
+// CHECK-DAG: #[[MEM_ARGWRITE:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 2, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+// CHECK-DAG: #[[STRICT:fn_attr[0-9]*]] = #cir<extra({strictfp})>
+
+module attributes {cir.triple = "nvptx64-nvidia-cuda"} {
+  // 2-out-pointer float/double sincos family.
+  // CHECK: cir.func private @__nv_sincosf(!cir.float, !cir.ptr<!cir.float> {cir.noescape, cir.writeonly}, !cir.ptr<!cir.float> {cir.noescape, cir.writeonly}) extra(#[[MEM_ARGWRITE]])
+  // LLVM: declare{{.*}} void @__nv_sincosf(float, ptr writeonly captures(none), ptr writeonly captures(none)) #[[A0:[0-9]+]]
+  cir.func private @__nv_sincosf(!f32, !cir.ptr<!f32>, !cir.ptr<!f32>)
+
+  // CHECK: cir.func private @__nv_fast_sincosf(!cir.float, !cir.ptr<!cir.float> {cir.noescape, cir.writeonly}, !cir.ptr<!cir.float> {cir.noescape, cir.writeonly}) extra(#[[MEM_ARGWRITE]])
+  cir.func private @__nv_fast_sincosf(!f32, !cir.ptr<!f32>, !cir.ptr<!f32>)
+
+  // CHECK: cir.func private @__nv_sincospif(!cir.float, !cir.ptr<!cir.float> {cir.noescape, cir.writeonly}, !cir.ptr<!cir.float> {cir.noescape, cir.writeonly}) extra(#[[MEM_ARGWRITE]])
+  cir.func private @__nv_sincospif(!f32, !cir.ptr<!f32>, !cir.ptr<!f32>)
+
+  // CHECK: cir.func private @__nv_sincos(!cir.double, !cir.ptr<!cir.double> {cir.noescape, cir.writeonly}, !cir.ptr<!cir.double> {cir.noescape, cir.writeonly}) extra(#[[MEM_ARGWRITE]])
+  cir.func private @__nv_sincos(!f64, !cir.ptr<!f64>, !cir.ptr<!f64>)
+
+  // CHECK: cir.func private @__nv_sincospi(!cir.double, !cir.ptr<!cir.double> {cir.noescape, cir.writeonly}, !cir.ptr<!cir.double> {cir.noescape, cir.writeonly}) extra(#[[MEM_ARGWRITE]])
+  cir.func private @__nv_sincospi(!f64, !cir.ptr<!f64>, !cir.ptr<!f64>)
+
+  // 1-out-pointer frexp/modf family.
+  // CHECK: cir.func private @__nv_frexpf(!cir.float, !cir.ptr<!s32i> {cir.noescape, cir.writeonly}) -> !cir.float extra(#[[MEM_ARGWRITE]])
+  cir.func private @__nv_frexpf(!f32, !cir.ptr<!s32i>) -> !f32
+
+  // CHECK: cir.func private @__nv_frexp(!cir.double, !cir.ptr<!s32i> {cir.noescape, cir.writeonly}) -> !cir.double extra(#[[MEM_ARGWRITE]])
+  cir.func private @__nv_frexp(!f64, !cir.ptr<!s32i>) -> !f64
+
+  // CHECK: cir.func private @__nv_modff(!cir.float, !cir.ptr<!cir.float> {cir.noescape, cir.writeonly}) -> !cir.float extra(#[[MEM_ARGWRITE]])
+  cir.func private @__nv_modff(!f32, !cir.ptr<!f32>) -> !f32
+
+  // CHECK: cir.func private @__nv_modf(!cir.double, !cir.ptr<!cir.double> {cir.noescape, cir.writeonly}) -> !cir.double extra(#[[MEM_ARGWRITE]])
+  cir.func private @__nv_modf(!f64, !cir.ptr<!f64>) -> !f64
+
+  // 3-arg 1-out-pointer remquo family.
+  // CHECK: cir.func private @__nv_remquof(!cir.float, !cir.float, !cir.ptr<!s32i> {cir.noescape, cir.writeonly}) -> !cir.float extra(#[[MEM_ARGWRITE]])
+  cir.func private @__nv_remquof(!f32, !f32, !cir.ptr<!s32i>) -> !f32
+
+  // CHECK: cir.func private @__nv_remquo(!cir.double, !cir.double, !cir.ptr<!s32i> {cir.noescape, cir.writeonly}) -> !cir.double extra(#[[MEM_ARGWRITE]])
+  // LLVM: declare{{.*}} double @__nv_remquo(double, double, ptr writeonly captures(none)) #[[A0]]
+  cir.func private @__nv_remquo(!f64, !f64, !cir.ptr<!s32i>) -> !f64
+
+  // Negative 1: `strictfp` stays unannotated.
+  // CHECK: cir.func private @__nv_sincosf_strict(!cir.float, !cir.ptr<!cir.float>, !cir.ptr<!cir.float>) extra(#[[STRICT]])
+  cir.func private @__nv_sincosf_strict(!f32, !cir.ptr<!f32>, !cir.ptr<!f32>) extra(#strict)
+
+  // Caller propagating memory(none) when out-pointers are local allocas!
+  // CHECK: cir.func dso_local @rope_sincosf(%arg0: !cir.float) -> !cir.float extra(#[[ROPE_ATTR:fn_attr[0-9]*]])
+  cir.func dso_local @rope_sincosf(%x: !f32) -> !f32 {
+    %s = cir.alloca !f32, !cir.ptr<!f32>, ["s"]
+    %c = cir.alloca !f32, !cir.ptr<!f32>, ["c"]
+    cir.call @__nv_sincosf(%x, %s, %c) : (!f32, !cir.ptr<!f32>, !cir.ptr<!f32>) -> ()
+    %sv = cir.load %s : !cir.ptr<!f32>, !f32
+    %cv = cir.load %c : !cir.ptr<!f32>, !f32
+    %sum = cir.binop(add, %sv, %cv) : !f32
+    cir.return %sum : !f32
+  }
+}
+
+// LLVM-DAG: attributes #[[A0]] = { nocallback nofree norecurse nosync nounwind willreturn memory(argmem: write) }
+
+// -----
+
+// Negative 2: non-NVPTX triple leaves `__nv_sincosf` untouched.
+!f32 = !cir.float
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  // CHECK: cir.func private @__nv_sincosf(!cir.float, !cir.ptr<!cir.float>, !cir.ptr<!cir.float>)
+  // CHECK-NOT: cir.writeonly
+  cir.func private @__nv_sincosf(!f32, !cir.ptr<!f32>, !cir.ptr<!f32>)
+}
+
+// -----
+
+// Negative 3: `strictfp` on `__nv_sincosf` stays untouched on NVPTX.
+!f32 = !cir.float
+#strict = #cir<extra({strictfp})>
+module attributes {cir.triple = "nvptx64-nvidia-cuda"} {
+  // CHECK: cir.func private @__nv_sincosf(!cir.float, !cir.ptr<!cir.float>, !cir.ptr<!cir.float>) extra(#
+  // CHECK-NOT: cir.writeonly
+  cir.func private @__nv_sincosf(!f32, !cir.ptr<!f32>, !cir.ptr<!f32>) extra(#strict)
+}
+
+// -----
+
+// Negative 4: wrong signature (`double` arg to `__nv_sincosf`) stays untouched.
+!f64 = !cir.double
+module attributes {cir.triple = "nvptx64-nvidia-cuda"} {
+  // CHECK: cir.func private @__nv_sincosf(!cir.double, !cir.ptr<!cir.double>, !cir.ptr<!cir.double>)
+  // CHECK-NOT: cir.writeonly
+  cir.func private @__nv_sincosf(!f64, !cir.ptr<!f64>, !cir.ptr<!f64>)
+}

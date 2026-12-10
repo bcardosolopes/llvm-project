@@ -1,0 +1,22 @@
+// The lowering of `cir.switch.flat` gives `llvm.switch` the converted
+// successor operands, not the ClangIR ones.
+// RUN: cir-opt %s -cir-to-llvm="from-stage=cir-flat" | FileCheck %s
+
+!s32i = !cir.int<s, 32>
+module {
+  // CHECK-LABEL: llvm.func @f
+  // CHECK:         llvm.switch %arg0 : i32, ^[[MERGE:.*]](%arg1 : i32) [
+  // CHECK-NEXT:      1: ^{{.*}},
+  // CHECK-NEXT:      2: ^[[MERGE]](%arg2 : i32)
+  // CHECK-NEXT:    ]
+  cir.func @f(%c: !s32i, %a: !s32i, %b: !s32i) -> !s32i {
+    cir.switch.flat %c : !s32i, ^bb3(%a : !s32i) [
+      1: ^bb1,
+      2: ^bb3(%b : !s32i)
+    ]
+  ^bb1:
+    cir.br ^bb3(%b : !s32i)
+  ^bb3(%r: !s32i):
+    cir.return %r : !s32i
+  }
+}

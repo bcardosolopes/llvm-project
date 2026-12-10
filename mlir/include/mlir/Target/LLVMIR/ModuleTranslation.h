@@ -24,6 +24,8 @@
 #include "mlir/Target/LLVMIR/LLVMTranslationInterface.h"
 #include "mlir/Target/LLVMIR/TypeToLLVM.h"
 
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/IR/FPEnv.h"
 #include "llvm/IR/Module.h"
@@ -32,6 +34,7 @@ namespace llvm {
 class BasicBlock;
 class CallBase;
 class CanonicalLoopInfo;
+class DbgVariableRecord;
 class Function;
 class IRBuilderBase;
 class OpenMPIRBuilder;
@@ -61,10 +64,21 @@ class ComdatSelectorOp;
 /// functions, basic blocks and values. It is practically easier to hold these
 /// mappings in one class since the conversion of control flow operations
 /// needs to look up block and function mappings.
+/// A value's (or a block's) use-list order from `llvm.use_list_orders`.
+struct RecordedUseListOrder {
+  Value value;
+  Block *block = nullptr;
+  SmallVector<unsigned> order;
+};
+
 class ModuleTranslation {
   friend std::unique_ptr<llvm::Module>
   mlir::translateModuleToLLVMIR(Operation *, llvm::LLVMContext &, StringRef,
-                                bool);
+                                bool, bool);
+  friend std::unique_ptr<llvm::Module>
+  mlir::translateModuleToLLVMIR(Operation *, llvm::LLVMContext &, StringRef,
+                                bool, std::vector<LLVMUseListOrder> *, bool,
+                                bool, bool);
 
 public:
   /// Stores the mapping between a function name and its LLVM IR representation.
@@ -87,18 +101,49 @@ public:
   /// given MLIR value.
   llvm::Value *&mapValue(Value value) {
     llvm::Value *&llvm = valueMapping[value];
+    // The placeholder of an operand used before its definition (unreachable
+    // code) gives way to the definition.
+    if (llvm && !forwardPlaceholders.empty() &&
+        forwardPlaceholders.count(value))
+      llvm = nullptr;
     assert(llvm == nullptr &&
            "attempting to map a value that is already mapped");
     return llvm;
   }
 
+  /// Replaces the LLVM IR value corresponding to the given MLIR value.
+  /// Unlike mapValue, this allows updating an existing mapping (e.g., when
+  /// amendOperation replaces an instruction with a constrained intrinsic).
+  ///
+  /// All in-tree consumers live in
+  /// `clang/lib/CIR/Lowering/DirectToLLVM/LowerToLLVMIR.cpp` (10+ call
+  /// sites in CIR's `amendOperation` hook for cir.fp_exception /
+  /// cir.rounding_mode constrained-intrinsic replacement, cir.no_cfi /
+  /// cir.member_func_ptr_ptrauth constant rewriting, and CFI checked-call
+  /// substitution). Each pattern needs to swap the mapped LLVM value
+  /// after the original instruction is replaced; without this API the
+  /// later translation steps would dereference stale value mappings.
+  /// Other dialects can opt into the same value-rewrite pattern.
+  void remapValue(Value mlir, llvm::Value *llvm) { valueMapping[mlir] = llvm; }
+
   /// Finds an LLVM IR value corresponding to the given MLIR value.
   llvm::Value *lookupValue(Value value) const {
-    return valueMapping.lookup(value);
+    llvm::Value *llvm = valueMapping.lookup(value);
+    // While a function's blocks are translated, an operand defined later
+    // (unreachable code only) gets a placeholder on its first lookup.
+    if (!llvm && forwardBody)
+      llvm = const_cast<ModuleTranslation *>(this)->forwardPlaceholder(value);
+    return llvm;
   }
 
   /// Looks up remapped a list of remapped values.
   SmallVector<llvm::Value *> lookupValues(ValueRange values);
+
+  /// A debug `record` built from `op`, whose locations name values
+  /// through `llvm.dbg_location_refs`; resolved once its function is done.
+  void addDebugLocationRefs(Operation *op, llvm::DbgVariableRecord *record) {
+    debugLocationRefs.emplace_back(op, record);
+  }
 
   /// Stores the mapping between an MLIR block and LLVM IR basic block.
   void mapBlock(Block *mlir, llvm::BasicBlock *llvm) {
@@ -179,7 +224,7 @@ public:
   /// Maps a blockaddress operation to its corresponding placeholder LLVM
   /// value.
   void mapUnresolvedBlockAddress(BlockAddressOp op, llvm::Value *cst) {
-    auto result = unresolvedBlockAddressMapping.try_emplace(op, cst);
+    auto result = unresolvedBlockAddressMapping.insert({op, cst});
     (void)result;
     assert(result.second &&
            "attempting to map a blockaddress operation that is already mapped");
@@ -212,7 +257,23 @@ public:
   llvm::MDNode *
   getOrCreateAliasScopes(ArrayRef<AliasScopeAttr> aliasScopeAttrs);
 
+  /// Returns the type identifier that `typeId` encodes in `!type` metadata and
+  /// in type tests: a string, an integer constant when `isConstant` is set, or
+  /// a distinct node, one per `DistinctAttr`. Returns null for anything else.
+  llvm::Metadata *getTypeIdMetadata(Attribute typeId, bool isConstant);
+
   // Sets LLVM metadata for memory operations that are in a parallel loop.
+  /// Sets `!annotation` on every instruction `op` produced. LLVM permits the
+  /// metadata on any instruction and an op can expand into several, so this
+  /// takes the instruction list rather than a single instruction.
+  /// Builds the `!annotation` node for the given array, or null if empty.
+  /// Shared by the instruction path and the function path, which must write to
+  /// the GlobalObject instead.
+  llvm::MDNode *getAnnotationNode(ArrayAttr annotations);
+
+  void setAnnotationMetadata(AnnotationOpInterface op,
+                             ArrayRef<llvm::Instruction *> instructions);
+
   void setAccessGroupsMetadata(AccessGroupOpInterface op,
                                llvm::Instruction *inst);
 
@@ -223,6 +284,14 @@ public:
   /// Sets LLVM TBAA metadata for memory operations that have TBAA attributes.
   void setTBAAMetadata(AliasAnalysisOpInterface op, llvm::Instruction *inst);
 
+  /// Sets LLVM tbaa.struct metadata on an aggregate copy, describing which
+  /// fields of the aggregate the copy touches.
+  void setTBAAStructMetadata(ArrayAttr fields, llvm::Instruction *inst);
+
+  /// Sets LLVM heapallocsite metadata on a call or invoke that names the type
+  /// of the object it allocates.
+  void setHeapAllocSiteMetadata(DITypeAttr attr, llvm::Instruction *inst);
+
   /// Sets LLVM dereferenceable metadata for operations that have
   /// dereferenceable attributes.
   void setDereferenceableMetadata(DereferenceableOpInterface op,
@@ -230,6 +299,11 @@ public:
 
   /// Sets LLVM profiling metadata for operations that have branch weights.
   void setBranchWeightsMetadata(WeightedBranchOpInterface op);
+
+  /// Builds the `!llvm.loop` node for the given annotation, or null. Exposed so
+  /// the discardable-attribute fallback can reuse it for carriers that have no
+  /// typed `loop_annotation` slot, and so both paths build the identical node.
+  llvm::MDNode *getLoopMetadataNode(LoopAnnotationAttr attr, Operation *op);
 
   /// Sets LLVM loop metadata for branch operations that have a loop annotation
   /// attribute.
@@ -268,6 +342,11 @@ public:
     return ifuncMapping.lookup(op);
   }
 
+  /// The same, converting the module's ifuncs first if they are not yet: a
+  /// global initializer converted before convertIFuncs can take an ifunc's
+  /// address.
+  llvm::GlobalValue *lookupOrConvertIFunc(Operation *op);
+
   /// Returns the OpenMP IR builder associated with the LLVM IR module being
   /// constructed.
   llvm::OpenMPIRBuilder *getOpenMPBuilder();
@@ -287,6 +366,11 @@ public:
 
   /// Translates the given LLVM debug info metadata.
   llvm::Metadata *translateDebugInfo(LLVM::DINodeAttr attr);
+
+  /// Translates the given assignment-tracking identity, cached so that a store
+  /// and the `#dbg_assign` describing it name one node. Separate from
+  /// `translateDebugInfo`: `llvm::DIAssignID` is an `MDNode`, not a `DINode`.
+  llvm::MDNode *translateDIAssignID(LLVM::DIAssignIDAttr attr);
 
   /// Translates the given LLVM rounding mode metadata.
   llvm::RoundingMode translateRoundingMode(LLVM::RoundingMode rounding);
@@ -319,6 +403,22 @@ public:
                            llvm::CallBase *call,
                            ArrayRef<unsigned> immArgPositions = {});
 
+  /// Translates parameter attributes of a call and adds them to the returned
+  /// AttrBuilder. Returns failure if any of the translations failed.
+  FailureOr<llvm::AttrBuilder> convertParameterAttrs(mlir::Location loc,
+                                                     DictionaryAttr paramAttrs);
+
+  /// Rebuilds the `!pcsections` node for a `llvm.pcsections` attribute. Shared
+  /// because the metadata is legal on a function as well as an instruction,
+  /// and those are separate export paths.
+  llvm::MDNode *getPCSectionsNode(ArrayAttr sections);
+
+  /// Rebuilds the `!callback` node for a `llvm.callback` attribute.
+  llvm::MDNode *getCallbackNode(ArrayAttr encodings);
+
+  /// Rebuilds the `!llvm.preserve.access.index` node, which is a `DIType`.
+  llvm::MDNode *getPreserveAccessIndexNode(DITypeAttr type);
+
   /// Gets the named metadata in the LLVM IR module being constructed, creating
   /// it if it does not exist.
   llvm::NamedMDNode *getOrInsertNamedModuleMetadata(StringRef name);
@@ -350,6 +450,12 @@ public:
   SymbolTableCollection &symbolTable() { return symbolTableCollection; }
 
 private:
+  /// Writes the values `llvm.dbg_location_refs` names into the debug
+  /// intrinsics of `func` recorded by `addDebugLocationRefs`.
+  LogicalResult resolveDebugLocationRefs(LLVMFuncOp func);
+  SmallVector<std::pair<Operation *, llvm::DbgVariableRecord *>>
+      debugLocationRefs;
+
   ModuleTranslation(Operation *module,
                     std::unique_ptr<llvm::Module> llvmModule);
   ~ModuleTranslation();
@@ -389,18 +495,23 @@ private:
   /// Process the llvm.commandline LLVM Metadata, if it exists.
   LogicalResult createCommandlineMetadata();
 
+  /// Writes `!ro_after_init` back, the marker a read-only-after-init pass
+  /// uses to record that it has already run on this module.
+  LogicalResult createRoAfterInitMetadata();
+  /// Writes `!llvm.pseudo_probe_desc` back from the `llvm.pseudo_probe_desc`
+  /// ModuleOp attribute.
+  LogicalResult createPseudoProbeDescMetadata();
+
   /// Process the llvm.dependent_libraries LLVM Metadata, if it exists.
   LogicalResult createDependentLibrariesMetadata();
+
+  /// Process the llvm.cfi_exports LLVM Metadata, if it exists.
+  LogicalResult createCfiExportsMetadata();
 
   /// Translates dialect attributes attached to the given operation.
   LogicalResult
   convertDialectAttributes(Operation *op,
                            ArrayRef<llvm::Instruction *> instructions);
-
-  /// Translates parameter attributes of a call and adds them to the returned
-  /// AttrBuilder. Returns failure if any of the translations failed.
-  FailureOr<llvm::AttrBuilder> convertParameterAttrs(mlir::Location loc,
-                                                     DictionaryAttr paramAttrs);
 
   /// Translates parameter attributes of a function and adds them to the
   /// returned AttrBuilder. Returns failure if any of the translations failed.
@@ -440,6 +551,15 @@ private:
   /// Mappings between original and translated values, used for lookups.
   llvm::StringMap<llvm::Function *> functionMapping;
   DenseMap<Value, llvm::Value *> valueMapping;
+  /// Values whose mapping is a placeholder for a use before the definition.
+  llvm::DenseSet<Value> forwardPlaceholders;
+  /// The body of the function whose blocks are being translated (null
+  /// otherwise), and the placeholders made for it, in the order made.
+  Region *forwardBody = nullptr;
+  llvm::MapVector<Value, llvm::Argument *> placeholders;
+  /// The placeholder for `value`, an operand of the function being
+  /// translated used before its definition; null for any other value.
+  llvm::Value *forwardPlaceholder(Value value);
   DenseMap<Block *, llvm::BasicBlock *> blockMapping;
 
   /// List of not yet consumed MLIR loop handles (represented by an omp.new_cli
@@ -462,6 +582,10 @@ private:
   /// This map is populated lazily.
   DenseMap<AliasScopeAttr, llvm::MDNode *> aliasScopeMetadataMapping;
 
+  /// Distinct type identifier nodes by their `DistinctAttr`; see
+  /// getTypeIdMetadata.
+  DenseMap<DistinctAttr, llvm::MDNode *> distinctTypeIdNodes;
+
   /// Mapping from an alias scope domain attribute to its LLVM metadata.
   /// This map is populated lazily.
   DenseMap<AliasScopeDomainAttr, llvm::MDNode *> aliasDomainMetadataMapping;
@@ -477,7 +601,7 @@ private:
   /// Mapping from llvm.blockaddress operations to their corresponding LLVM
   /// constant placeholders. After all basic blocks are translated, this
   /// mapping is used to replace the placeholders with the LLVM block addresses.
-  DenseMap<BlockAddressOp, llvm::Value *> unresolvedBlockAddressMapping;
+  llvm::MapVector<BlockAddressOp, llvm::Value *> unresolvedBlockAddressMapping;
 
   /// Mapping from a BlockAddressAttr attribute to it's matching LLVM basic
   /// block.
@@ -489,6 +613,37 @@ private:
 
   /// A cache for the symbol tables constructed during symbols lookup.
   SymbolTableCollection symbolTableCollection;
+
+  /// When true, `convertGlobalsAndAliases` builds the global-initializer
+  /// IRBuilder with `StrictGEPTargetFolder` instead of upstream's
+  /// `llvm::TargetFolder`. This preserves the exact GEP no-wrap flags
+  /// that the source dialect emitted (matching Clang/CIR codegen
+  /// behaviour). Default `false` keeps upstream constant-folding for
+  /// Flang, Toy, mlir-runner, GPU `ModuleToObject`, and other in-tree
+  /// consumers. Set via the corresponding parameter on
+  /// `translateModuleToLLVMIR`.
+  bool useStrictGEPFolderForGlobals = false;
+
+  /// The use-list orders of the functions' values, read before the module is
+  /// legalized for export, which adds blocks.
+  DenseMap<Operation *, SmallVector<RecordedUseListOrder, 0>>
+      recordedUseListOrders;
+  /// The values of the functions with constants' use times
+  /// (`llvm.const_use_times_by_value`), numbered as `llvm.use_list_orders`
+  /// numbers them before the module is legalized for export.
+  DenseMap<Operation *, SmallVector<Value, 0>> constTimesNumbering;
+  /// The recorded orders of the functions translated, on their LLVM values.
+  std::vector<LLVMUseListOrder> useListOrders;
+  /// `translateModuleToLLVMIR`'s `movedPassTranslation`: initializers and
+  /// function bodies without DataLayout folding, compile units' globals
+  /// lists as recorded.
+  bool movedPassTranslation = false;
+  /// `translateModuleToLLVMIR`'s `bodiesAsWritten`: function bodies without
+  /// DataLayout folding.
+  bool bodiesAsWritten = false;
+
+public:
+  bool isMovedPassTranslation() const { return movedPassTranslation; }
 };
 
 namespace detail {

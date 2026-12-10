@@ -1,0 +1,137 @@
+// RUN: cir-opt %s -canonicalize -o - | FileCheck %s
+// RUN: cir-opt %s -sccp -o - | FileCheck %s --check-prefix=SCCP
+
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!u8i = !cir.int<u, 8>
+!s64i = !cir.int<s, 64>
+
+module {
+  // ((3 * 4 - 3) % 4 + 4) ^ 4 | 3 & 5, max with 3
+  // CHECK-LABEL: cir.func @binop_fold
+  // CHECK-NEXT:    %[[C:.*]] = cir.const #cir.int<3> : !s32i
+  // CHECK-NEXT:    cir.return %[[C]]
+  cir.func @binop_fold() -> !s32i {
+    %0 = cir.const #cir.int<3> : !s32i
+    %1 = cir.const #cir.int<4> : !s32i
+    %2 = cir.binop(mul, %0, %1) : !s32i
+    %3 = cir.binop(sub, %2, %0) : !s32i
+    %4 = cir.binop(rem, %3, %1) : !s32i
+    %5 = cir.binop(add, %4, %1) : !s32i
+    %6 = cir.binop(xor, %5, %1) : !s32i
+    %7 = cir.binop(or, %6, %0) : !s32i
+    %8 = cir.binop(and, %7, %5) : !s32i
+    %9 = cir.binop(max, %8, %0) : !s32i
+    cir.return %9 : !s32i
+  }
+
+  // Unsigned arithmetic wraps; unsigned division is unsigned.
+  // CHECK-LABEL: cir.func @binop_unsigned
+  // CHECK-NEXT:    %[[C:.*]] = cir.const #cir.int<2147483647> : !u32i
+  // CHECK-NEXT:    cir.return %[[C]]
+  cir.func @binop_unsigned() -> !u32i {
+    %0 = cir.const #cir.int<0> : !u32i
+    %1 = cir.const #cir.int<1> : !u32i
+    %2 = cir.const #cir.int<2> : !u32i
+    %3 = cir.binop(sub, %0, %1) : !u32i
+    %4 = cir.binop(div, %3, %2) : !u32i
+    cir.return %4 : !u32i
+  }
+
+  // Division by zero, INT_MIN / -1, overflow under nsw and sat are not folded.
+  // CHECK-LABEL: cir.func @binop_no_fold
+  // CHECK:         cir.binop(div,
+  // CHECK:         cir.binop(div,
+  // CHECK:         cir.binop(add, {{.*}}) nsw
+  // CHECK:         cir.binop(add, {{.*}}) sat
+  cir.func @binop_no_fold() -> !s32i {
+    %0 = cir.const #cir.int<1> : !s32i
+    %1 = cir.const #cir.int<0> : !s32i
+    %2 = cir.binop(div, %0, %1) : !s32i
+    %3 = cir.const #cir.int<-2147483648> : !s32i
+    %4 = cir.const #cir.int<-1> : !s32i
+    %5 = cir.binop(div, %3, %4) : !s32i
+    %6 = cir.const #cir.int<2147483647> : !s32i
+    %7 = cir.binop(add, %6, %0) nsw : !s32i
+    %8 = cir.binop(add, %6, %0) sat : !s32i
+    %9 = cir.binop(add, %2, %5) : !s32i
+    %10 = cir.binop(add, %9, %7) : !s32i
+    %11 = cir.binop(add, %10, %8) : !s32i
+    cir.return %11 : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @binop_bool
+  // CHECK-NEXT:    %[[C:.*]] = cir.const #true
+  // CHECK-NEXT:    cir.return %[[C]]
+  cir.func @binop_bool() -> !cir.bool {
+    %0 = cir.const #cir.bool<true> : !cir.bool
+    %1 = cir.const #cir.bool<false> : !cir.bool
+    %2 = cir.binop(and, %0, %1) : !cir.bool
+    %3 = cir.binop(xor, %2, %0) : !cir.bool
+    cir.return %3 : !cir.bool
+  }
+
+  // CHECK-LABEL: cir.func @shift_fold
+  // CHECK-NEXT:    %[[C:.*]] = cir.const #cir.int<-4> : !s32i
+  // CHECK-NEXT:    cir.return %[[C]]
+  cir.func @shift_fold() -> !s32i {
+    %0 = cir.const #cir.int<1> : !s32i
+    %1 = cir.const #cir.int<4> : !s32i
+    %2 = cir.shift(left, %0 : !s32i, %1 : !s32i) -> !s32i
+    %3 = cir.const #cir.int<-64> : !s32i
+    %4 = cir.shift(right, %3 : !s32i, %1 : !s32i) -> !s32i
+    cir.return %4 : !s32i
+  }
+
+  // A shift by the width or more is poison and stays.
+  // CHECK-LABEL: cir.func @shift_no_fold
+  // CHECK:         cir.shift(left,
+  cir.func @shift_no_fold() -> !s32i {
+    %0 = cir.const #cir.int<1> : !s32i
+    %1 = cir.const #cir.int<32> : !s32i
+    %2 = cir.shift(left, %0 : !s32i, %1 : !s32i) -> !s32i
+    cir.return %2 : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @cmp_fold
+  // CHECK-NEXT:    %[[C:.*]] = cir.const #true
+  // CHECK-NEXT:    cir.return %[[C]]
+  cir.func @cmp_fold() -> !cir.bool {
+    %0 = cir.const #cir.int<-1> : !s32i
+    %1 = cir.const #cir.int<1> : !s32i
+    %2 = cir.cmp(lt, %0, %1) : !s32i, !cir.bool
+    %3 = cir.const #cir.int<4294967295> : !u32i
+    %4 = cir.const #cir.int<1> : !u32i
+    %5 = cir.cmp(gt, %3, %4) : !u32i, !cir.bool
+    %6 = cir.cmp(eq, %2, %5) : !cir.bool, !cir.bool
+    cir.return %6 : !cir.bool
+  }
+
+  // CHECK-LABEL: cir.func @cmp_null
+  // CHECK-NEXT:    %[[C:.*]] = cir.const #false
+  // CHECK-NEXT:    cir.return %[[C]]
+  cir.func @cmp_null() -> !cir.bool {
+    %0 = cir.const #cir.ptr<null> : !cir.ptr<!s32i>
+    %1 = cir.const #cir.ptr<null> : !cir.ptr<!s32i>
+    %2 = cir.cmp(ne, %0, %1) : !cir.ptr<!s32i>, !cir.bool
+    cir.return %2 : !cir.bool
+  }
+
+  // The branch on a value SCCP proves constant is decided: the false edge is
+  // dead, so the block argument has one live incoming value and is a
+  // constant too.
+  // SCCP-LABEL: cir.func @branch_decided
+  // SCCP:         %[[C:.*]] = cir.const #cir.int<1> : !s32i
+  // SCCP:         cir.return %[[C]] : !s32i
+  cir.func @branch_decided(%arg0: !s32i) -> !s32i {
+    %0 = cir.const #cir.int<1> : !s32i
+    %1 = cir.cmp(eq, %0, %0) : !s32i, !cir.bool
+    cir.brcond %1 ^bb1, ^bb2
+  ^bb1:
+    cir.br ^bb3(%0 : !s32i)
+  ^bb2:
+    cir.br ^bb3(%arg0 : !s32i)
+  ^bb3(%2: !s32i):
+    cir.return %2 : !s32i
+  }
+}

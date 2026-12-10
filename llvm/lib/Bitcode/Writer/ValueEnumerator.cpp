@@ -12,6 +12,7 @@
 
 #include "ValueEnumerator.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/BasicBlock.h"
@@ -336,6 +337,45 @@ static UseListOrderStack predictUseListOrder(const Module &M) {
   return Stack;
 }
 
+static thread_local std::vector<UseListOrder> *ExplicitOrders = nullptr;
+
+ExplicitUseListOrders::ExplicitUseListOrders(std::vector<UseListOrder> &Orders)
+    : Previous(ExplicitOrders) {
+  ExplicitOrders = &Orders;
+}
+
+ExplicitUseListOrders::~ExplicitUseListOrders() { ExplicitOrders = Previous; }
+
+std::vector<UseListOrder> *ExplicitUseListOrders::current() {
+  return ExplicitOrders;
+}
+
+void llvm::sortUseListsAsBitcodeReaderWould(Module &M) {
+  // The writer's prediction, unchanged, and the order it numbers users in
+  // (the same map: orderModule depends only on the module).
+  OrderMap OM = orderModule(M);
+  for (const UseListOrder &Order : predictUseListOrder(M)) {
+    // The writer counts the uses whose user it writes; Shuffle[I] is the
+    // current place, among those, of the use the reader gives I-th.
+    Value *V = const_cast<Value *>(Order.V);
+    SmallVector<const Use *, 16> Counted;
+    for (const Use &U : V->uses())
+      if (OM.lookup(U.getUser()).first)
+        Counted.push_back(&U);
+    assert(Counted.size() == Order.Shuffle.size() && "Wrong size");
+    DenseMap<const Use *, unsigned> Key;
+    for (size_t I = 0, E = Order.Shuffle.size(); I != E; ++I)
+      Key[Counted[Order.Shuffle[I]]] = I;
+    // Uses the writer does not count keep their order, after the others.
+    unsigned Next = Counted.size();
+    for (const Use &U : V->uses())
+      Key.try_emplace(&U, Next++);
+    V->sortUseList([&](const Use &L, const Use &R) {
+      return Key.lookup(&L) < Key.lookup(&R);
+    });
+  }
+}
+
 static bool isIntOrIntVectorValue(const std::pair<const Value*, unsigned> &V) {
   return V.first->getType()->isIntOrIntVectorTy();
 }
@@ -343,8 +383,12 @@ static bool isIntOrIntVectorValue(const std::pair<const Value*, unsigned> &V) {
 ValueEnumerator::ValueEnumerator(const Module &M,
                                  bool ShouldPreserveUseListOrder)
     : ShouldPreserveUseListOrder(ShouldPreserveUseListOrder) {
-  if (ShouldPreserveUseListOrder)
-    UseListOrders = predictUseListOrder(M);
+  if (ShouldPreserveUseListOrder) {
+    if (std::vector<UseListOrder> *Explicit = ExplicitUseListOrders::current())
+      UseListOrders = std::move(*Explicit);
+    else
+      UseListOrders = predictUseListOrder(M);
+  }
 
   // Enumerate the global variables.
   for (const GlobalVariable &GV : M.globals()) {

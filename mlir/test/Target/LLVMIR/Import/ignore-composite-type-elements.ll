@@ -4,7 +4,7 @@
 ; DICompositeType.
 
 ; CHECK-NOT: di_derive_type
-; CHECK: #{{.+}} = #llvm.di_composite_type<tag = DW_TAG_class_type, name = "class">
+; CHECK: #{{.+}} = #llvm.di_composite_type<tag = DW_TAG_class_type, name = "class", id = distinct[{{[0-9]+}}]<>, uniqued = true>
 ; CHECK-NOT: di_derive_type
 
 define void @composite_type() !dbg !3 {
@@ -27,7 +27,7 @@ define void @composite_type() !dbg !3 {
 ; // -----
 
 ; CHECK: #{{.+}} = #llvm.di_composite_type<tag = DW_TAG_array_type, name = "vector",
-; CHECK-SAME: baseType = #{{.*}}, flags = Vector, elements = #llvm.di_subrange<count = 4 : i64>
+; CHECK-SAME: baseType = #{{.*}}, flags = Vector, elements = [#llvm.di_subrange<count = 4 : i64>]
 
 define void @composite_type() !dbg !3 {
   ret void

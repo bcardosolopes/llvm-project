@@ -1,0 +1,290 @@
+// RUN: cir-opt %s -cir-flatten-cfg -o - | FileCheck %s
+//
+// A `continue` or `break` wrapped in scopes that yield values: once the loop
+// or switch lowers it to a branch, the branch leaves the scopes' regions. Each
+// scope with such a branch is flattened before the greedy driver can erase an
+// enclosing scope whose result is unused, which used to send the erasure's
+// block walk out of the region into an unbounded recursion.
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func private @after()
+  cir.func private @use(!s32i)
+
+  // The scope that yields a value is used only by the scope around it, whose
+  // result is unused. The loop body always continues.
+  // CHECK-LABEL: cir.func @continue_in_value_scopes(
+  // CHECK-NOT:     cir.scope
+  // CHECK:       ^[[COND:bb[0-9]+]]:
+  // CHECK-NEXT:    cir.brcond %arg0 ^[[BODY:bb[0-9]+]], ^[[EXIT:bb[0-9]+]]
+  // CHECK-NOT:     cir.call @after
+  // CHECK:         cir.br ^[[COND]]
+  // CHECK:       ^[[EXIT]]:
+  // CHECK-NEXT:    cir.return
+  cir.func @continue_in_value_scopes(%c: !cir.bool, %x: !s32i) {
+    cir.while {
+      cir.condition(%c)
+    } do {
+      %0 = cir.scope {
+        %1 = cir.scope {
+          cir.scope {
+            cir.continue
+          }
+          cir.yield %x : !s32i
+        } : !s32i
+        cir.yield %1 : !s32i
+      } : !s32i
+      cir.call @after() : () -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // The same with `break`, which branches to the loop's exit.
+  // CHECK-LABEL: cir.func @break_in_value_scopes(
+  // CHECK-NOT:     cir.scope
+  // CHECK:         cir.brcond %arg0 ^{{bb[0-9]+}}, ^[[EXIT:bb[0-9]+]]
+  // CHECK-NOT:     cir.call @after
+  // CHECK:         cir.br ^[[EXIT]]
+  // CHECK:       ^[[EXIT]]:
+  // CHECK-NEXT:    cir.return
+  cir.func @break_in_value_scopes(%c: !cir.bool, %x: !s32i) {
+    cir.while {
+      cir.condition(%c)
+    } do {
+      %0 = cir.scope {
+        %1 = cir.scope {
+          cir.scope {
+            cir.break
+          }
+          cir.yield %x : !s32i
+        } : !s32i
+        cir.yield %1 : !s32i
+      } : !s32i
+      cir.call @after() : () -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // A `break` out of a switch case, under an `if`: the break goes to the
+  // switch's exit and the other path calls @after.
+  // CHECK-LABEL: cir.func @switch_break_in_value_scopes(
+  // CHECK-NOT:     cir.scope
+  // CHECK:         cir.switch.flat %arg1 : !s32i, ^[[EXIT:bb[0-9]+]] [
+  // CHECK-NEXT:      1: ^[[CASE:bb[0-9]+]]
+  // CHECK:       ^[[CASE]]:
+  // CHECK-NEXT:    cir.brcond %arg0 ^[[THEN:bb[0-9]+]], ^[[ELSE:bb[0-9]+]]
+  // CHECK:       ^[[THEN]]:
+  // CHECK:         cir.br ^[[EXIT]]
+  // CHECK:       ^[[ELSE]]:
+  // CHECK-NEXT:    cir.call @after()
+  // CHECK:       ^[[EXIT]]:
+  // CHECK-NEXT:    cir.return
+  cir.func @switch_break_in_value_scopes(%c: !cir.bool, %x: !s32i) {
+    cir.switch(%x : !s32i) {
+      cir.case(equal, [#cir.int<1> : !s32i]) {
+        cir.if %c {
+          %0 = cir.scope {
+            %1 = cir.scope {
+              cir.scope {
+                cir.break
+              }
+              cir.yield %x : !s32i
+            } : !s32i
+            cir.yield %1 : !s32i
+          } : !s32i
+        }
+        cir.call @after() : () -> ()
+        cir.yield
+      }
+      cir.yield
+    }
+    cir.return
+  }
+
+  // A conditional `continue` in the used scope's own blocks: its yield can
+  // still be reached, and it passes no value to the block after the unused
+  // scope.
+  // CHECK-LABEL: cir.func @conditional_continue(
+  // CHECK-NOT:     cir.scope
+  // CHECK:       ^[[COND:bb[0-9]+]]:
+  // CHECK-NEXT:    cir.brcond %arg0 ^[[BODY:bb[0-9]+]], ^[[EXIT:bb[0-9]+]]
+  // CHECK:       ^[[BODY]]:
+  // CHECK-NEXT:    cir.brcond %arg1 ^[[CONT:bb[0-9]+]], ^[[STAY:bb[0-9]+]]
+  // CHECK:       ^[[CONT]]:
+  // CHECK-NEXT:    cir.br ^[[COND]]{{$}}
+  // CHECK:         cir.call @after()
+  // CHECK-NEXT:    cir.br ^[[COND]]{{$}}
+  // CHECK:       ^[[EXIT]]:
+  // CHECK-NEXT:    cir.return
+  cir.func @conditional_continue(%c: !cir.bool, %d: !cir.bool, %x: !s32i) {
+    cir.while {
+      cir.condition(%c)
+    } do {
+      %0 = cir.scope {
+        %1 = cir.scope {
+          cir.brcond %d ^bb1, ^bb2
+        ^bb1:
+          cir.continue
+        ^bb2:
+          cir.yield %x : !s32i
+        } : !s32i
+        cir.yield %1 : !s32i
+      } : !s32i
+      cir.call @after() : () -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // A conditional `continue` and `break` in a switch case in a loop: the
+  // continue goes to the loop's condition, the break to the switch's exit.
+  // CHECK-LABEL: cir.func @switch_continue_and_break(
+  // CHECK-NOT:     cir.scope
+  // CHECK:       ^[[COND:bb[0-9]+]]:
+  // CHECK-NEXT:    cir.brcond %arg0
+  // CHECK:         cir.switch.flat %arg3 : !s32i, ^[[SWEXIT:bb[0-9]+]] [
+  // CHECK:         cir.brcond %arg1 ^[[CONT:bb[0-9]+]], ^[[NEXT:bb[0-9]+]]
+  // CHECK:       ^[[CONT]]:
+  // CHECK-NEXT:    cir.br ^[[COND]]{{$}}
+  // CHECK:       ^[[NEXT]]:
+  // CHECK-NEXT:    cir.brcond %arg2 ^[[BRK:bb[0-9]+]], ^{{bb[0-9]+}}
+  // CHECK:       ^[[BRK]]:
+  // CHECK-NEXT:    cir.br ^[[SWEXIT]]{{$}}
+  // CHECK:         cir.call @after()
+  // CHECK:       ^[[SWEXIT]]:
+  // CHECK-NEXT:    cir.br ^[[COND]]{{$}}
+  cir.func @switch_continue_and_break(%c: !cir.bool, %d: !cir.bool, %e: !cir.bool, %x: !s32i) {
+    cir.while {
+      cir.condition(%c)
+    } do {
+      cir.switch(%x : !s32i) {
+        cir.case(equal, [#cir.int<1> : !s32i]) {
+          %0 = cir.scope {
+            %1 = cir.scope {
+              cir.brcond %d ^bb1, ^bb2
+            ^bb1:
+              cir.continue
+            ^bb2:
+              cir.brcond %e ^bb3, ^bb4
+            ^bb3:
+              cir.break
+            ^bb4:
+              cir.yield %x : !s32i
+            } : !s32i
+            cir.yield %1 : !s32i
+          } : !s32i
+          cir.call @after() : () -> ()
+          cir.yield
+        }
+        cir.yield
+      }
+      cir.yield
+    }
+    cir.return
+  }
+
+  // The outer scope holds a call, so it is not dead, but once the driver
+  // flattens it the used scope inside loses its only use and would be erased
+  // as dead with its escaping branch.
+  // CHECK-LABEL: cir.func @call_in_outer_scope(
+  // CHECK-NOT:     cir.scope
+  // CHECK:       ^[[COND:bb[0-9]+]]:
+  // CHECK-NEXT:    cir.brcond %arg0 ^[[BODY:bb[0-9]+]], ^[[EXIT:bb[0-9]+]]
+  // CHECK:       ^[[BODY]]:
+  // CHECK-NEXT:    cir.call @after()
+  // CHECK-NEXT:    cir.brcond %arg1 ^[[CONT:bb[0-9]+]], ^{{bb[0-9]+}}
+  // CHECK:       ^[[CONT]]:
+  // CHECK-NEXT:    cir.br ^[[COND]]{{$}}
+  // CHECK:       ^[[EXIT]]:
+  // CHECK-NEXT:    cir.return
+  cir.func @call_in_outer_scope(%c: !cir.bool, %d: !cir.bool, %x: !s32i) {
+    cir.while {
+      cir.condition(%c)
+    } do {
+      %0 = cir.scope {
+        cir.call @after() : () -> ()
+        %1 = cir.scope {
+          cir.brcond %d ^bb1, ^bb2
+        ^bb1:
+          cir.continue
+        ^bb2:
+          cir.yield %x : !s32i
+        } : !s32i
+        cir.yield %1 : !s32i
+      } : !s32i
+      cir.yield
+    }
+    cir.return
+  }
+
+  // The used scope's only user is an op that is dead once the outer scope
+  // drops its yield.
+  // CHECK-LABEL: cir.func @used_by_dead_op(
+  // CHECK-NOT:     cir.scope
+  // CHECK:       ^[[COND:bb[0-9]+]]:
+  // CHECK-NEXT:    cir.brcond %arg0 ^[[BODY:bb[0-9]+]], ^[[EXIT:bb[0-9]+]]
+  // CHECK:       ^[[BODY]]:
+  // CHECK-NEXT:    cir.brcond %arg1 ^[[CONT:bb[0-9]+]], ^{{bb[0-9]+}}
+  // CHECK:       ^[[CONT]]:
+  // CHECK-NEXT:    cir.br ^[[COND]]{{$}}
+  // CHECK:         cir.call @after()
+  // CHECK:       ^[[EXIT]]:
+  // CHECK-NEXT:    cir.return
+  cir.func @used_by_dead_op(%c: !cir.bool, %d: !cir.bool, %x: !s32i) {
+    cir.while {
+      cir.condition(%c)
+    } do {
+      %0 = cir.scope {
+        %1 = cir.scope {
+          cir.brcond %d ^bb1, ^bb2
+        ^bb1:
+          cir.continue
+        ^bb2:
+          cir.yield %x : !s32i
+        } : !s32i
+        %2 = cir.binop(add, %1, %1) : !s32i
+        cir.yield %2 : !s32i
+      } : !s32i
+      cir.call @after() : () -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // When the outer result is used, its value comes through a block argument;
+  // the path that continues passes none.
+  // CHECK-LABEL: cir.func @continue_with_used_result(
+  // CHECK-NOT:     cir.scope
+  // CHECK:       ^[[COND:bb[0-9]+]]:
+  // CHECK-NEXT:    cir.brcond %arg0 ^[[BODY:bb[0-9]+]], ^[[EXIT:bb[0-9]+]]
+  // CHECK:       ^[[BODY]]:
+  // CHECK-NEXT:    cir.brcond %arg0 ^[[CONT:bb[0-9]+]], ^[[STAY:bb[0-9]+]]
+  // CHECK:       ^[[CONT]]:
+  // CHECK-NEXT:    cir.br ^[[COND]]{{$}}
+  // CHECK:       ^[[STAY]]:
+  // CHECK-NEXT:    cir.br ^[[J:bb[0-9]+]](%arg1 : !s32i)
+  // CHECK:       ^[[J]](%[[V:.*]]: !s32i):
+  // CHECK:         cir.call @use(%{{.*}}) : (!s32i) -> ()
+  // CHECK:       ^[[EXIT]]:
+  // CHECK-NEXT:    cir.return
+  cir.func @continue_with_used_result(%c: !cir.bool, %x: !s32i) {
+    cir.while {
+      cir.condition(%c)
+    } do {
+      %0 = cir.scope {
+        %1 = cir.scope {
+          cir.if %c {
+            cir.continue
+          }
+          cir.yield %x : !s32i
+        } : !s32i
+        cir.yield %1 : !s32i
+      } : !s32i
+      cir.call @use(%0) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+}

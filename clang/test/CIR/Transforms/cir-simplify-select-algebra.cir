@@ -1,0 +1,90 @@
+// RUN: cir-opt %s --cir-simplify="enable-select-algebra=true" -o - | FileCheck %s --check-prefix=ON
+// RUN: cir-opt %s --cir-simplify -o - | FileCheck %s --check-prefix=OFF
+//
+// Verifies `--cir-simplify="enable-select-algebra=true"` (off by default,
+// zero change when omitted):
+// 1. Swaps negated conditions (`select(!c, t, f) -> select(c, f, t)`) and
+//    flattens nested same-condition / negated-condition selects.
+// 2. Simplifies constant-condition and identical-arm selects.
+// 3. Simplifies exact integer `min`/`max`/`clamp` select trees (`min(x, INT_MAX)`,
+//    `max(min(x, y), y) -> y`, redundant nested constant clamps), leaving FP
+//    `NaN`/`-0.0` clamps, `optnone` functions, and `cir.goto` functions untouched.
+
+!s32i = !cir.int<s, 32>
+!f32 = !cir.float
+#true = #cir.bool<true> : !cir.bool
+
+module {
+  // ON-LABEL: cir.func dso_local @select_neg_and_nested
+  // ON: cir.select if %arg0 then %arg1 else %arg3
+  // OFF-LABEL: cir.func dso_local @select_neg_and_nested
+  // OFF: cir.select if %{{.*}} then %arg2 else %arg1
+  // OFF: cir.select if %arg0 then %{{.*}} else %arg3
+  cir.func dso_local @select_neg_and_nested(%c: !cir.bool, %a: !s32i, %b: !s32i, %d: !s32i) -> !s32i {
+    %nc = cir.unary(not, %c) : !cir.bool, !cir.bool
+    %inner = cir.select if %nc then %b else %a : (!cir.bool, !s32i, !s32i) -> !s32i
+    %outer = cir.select if %c then %inner else %d : (!cir.bool, !s32i, !s32i) -> !s32i
+    cir.return %outer : !s32i
+  }
+
+  // ON-LABEL: cir.func dso_local @const_cond_and_same_arm
+  // ON-NOT: cir.select
+  // ON: cir.return %arg1 : !s32i
+  // OFF-LABEL: cir.func dso_local @const_cond_and_same_arm
+  // OFF: cir.select
+  // OFF: cir.select
+  cir.func dso_local @const_cond_and_same_arm(%c: !cir.bool, %x: !s32i, %y: !s32i) -> !s32i {
+    %t = cir.const #true
+    %r0 = cir.select if %t then %x else %y : (!cir.bool, !s32i, !s32i) -> !s32i
+    %r1 = cir.select if %c then %r0 else %r0 : (!cir.bool, !s32i, !s32i) -> !s32i
+    cir.return %r1 : !s32i
+  }
+
+  // ON-LABEL: cir.func dso_local @int_minmax_and_clamp
+  // ON-NOT: cir.select
+  // ON: cir.return %arg1 : !s32i
+  cir.func dso_local @int_minmax_and_clamp(%x: !s32i, %y: !s32i) -> !s32i {
+    %imax = cir.const #cir.int<2147483647> : !s32i
+    %c0 = cir.cmp(lt, %x, %imax) : !s32i, !cir.bool
+    %m0 = cir.select if %c0 then %x else %imax : (!cir.bool, !s32i, !s32i) -> !s32i
+    %c1 = cir.cmp(lt, %m0, %y) : !s32i, !cir.bool
+    %m1 = cir.select if %c1 then %m0 else %y : (!cir.bool, !s32i, !s32i) -> !s32i
+    %c2 = cir.cmp(gt, %m1, %y) : !s32i, !cir.bool
+    %m2 = cir.select if %c2 then %m1 else %y : (!cir.bool, !s32i, !s32i) -> !s32i
+    cir.return %m2 : !s32i
+  }
+
+  // ON-LABEL: cir.func dso_local @redundant_upper_clamp
+  // ON: %[[M1:.*]] = cir.select if %{{.*}} then %arg0 else %{{.*}} : (!cir.bool, !s32i, !s32i) -> !s32i
+  // ON-NOT: cir.select
+  // ON: cir.return %[[M1]] : !s32i
+  cir.func dso_local @redundant_upper_clamp(%x: !s32i) -> !s32i {
+    %c10 = cir.const #cir.int<10> : !s32i
+    %c20 = cir.const #cir.int<20> : !s32i
+    %k1 = cir.cmp(lt, %x, %c10) : !s32i, !cir.bool
+    %m1 = cir.select if %k1 then %x else %c10 : (!cir.bool, !s32i, !s32i) -> !s32i
+    %k2 = cir.cmp(lt, %m1, %c20) : !s32i, !cir.bool
+    %m2 = cir.select if %k2 then %m1 else %c20 : (!cir.bool, !s32i, !s32i) -> !s32i
+    cir.return %m2 : !s32i
+  }
+
+  // Negative: FP min/max clamp MUST stay untouched (NaN/-0.0!).
+  // ON-LABEL: cir.func dso_local @fp_clamp_kept
+  // ON: cir.select if %{{.*}} then %arg0 else %arg1
+  // ON: cir.select if %{{.*}} then %{{.*}} else %arg1
+  cir.func dso_local @fp_clamp_kept(%x: !f32, %y: !f32) -> !f32 {
+    %c1 = cir.cmp(lt, %x, %y) : !f32, !cir.bool
+    %m1 = cir.select if %c1 then %x else %y : (!cir.bool, !f32, !f32) -> !f32
+    %c2 = cir.cmp(gt, %m1, %y) : !f32, !cir.bool
+    %m2 = cir.select if %c2 then %m1 else %y : (!cir.bool, !f32, !f32) -> !f32
+    cir.return %m2 : !f32
+  }
+
+  // Negative: `optnone` MUST stay untouched!
+  // ON-LABEL: cir.func optnone dso_local @optnone_kept
+  // ON: cir.select if %arg0 then %arg1 else %arg1
+  cir.func optnone dso_local @optnone_kept(%c: !cir.bool, %x: !s32i) -> !s32i {
+    %r = cir.select if %c then %x else %x : (!cir.bool, !s32i, !s32i) -> !s32i
+    cir.return %r : !s32i
+  }
+}

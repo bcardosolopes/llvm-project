@@ -1,0 +1,42 @@
+// RUN: cir-opt %s -cir-structured-inline="loops-only=false" -o - | FileCheck %s
+// RUN: cir-opt %s -cir-structured-inline="loops-only=false" -cir-call-conv-lowering -o - \
+// RUN:   | FileCheck %s --check-prefix=CC
+
+// The callee's return slot becomes an ordinary local of the caller. Its store
+// sits in a nested scope that keeps a local, so it is not forwarded, and the
+// copy loses the `return_slot` flag: lowering takes a flagged alloca for the
+// function's own return slot, and in this void caller it would drop the
+// store.
+
+!s32i = !cir.int<s, 32>
+
+module attributes {cir.triple = "aarch64-unknown-linux-android26"} {
+  cir.func private @sink(!cir.bool)
+  cir.func private @touch(!cir.ptr<!s32i>)
+
+  cir.func linkonce_odr @differ(%a: !s32i, %b: !s32i) -> !cir.bool {
+    %0 = cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["__retval", return_slot] {alignment = 1 : i64}
+    cir.scope {
+      %1 = cir.alloca !s32i, !cir.ptr<!s32i>, ["tmp"] {alignment = 4 : i64}
+      cir.call @touch(%1) : (!cir.ptr<!s32i>) -> ()
+      %2 = cir.cmp(ne, %a, %b) : !s32i, !cir.bool
+      cir.store %2, %0 : !cir.bool, !cir.ptr<!cir.bool>
+    }
+    %3 = cir.load %0 : !cir.ptr<!cir.bool>, !cir.bool
+    cir.return %3 : !cir.bool
+  }
+
+  // CHECK-LABEL: cir.func @use
+  // CHECK-NOT: return_slot
+  // CHECK: cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["__retval"] {alignment
+  // CHECK-NOT: cir.call @differ
+  // CC-LABEL: cir.func @use
+  // CC: %[[SLOT:.*]] = cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["__retval"] {alignment
+  // CC: %[[NE:.*]] = cir.cmp(ne,
+  // CC: cir.store %[[NE]], %[[SLOT]]
+  cir.func @use(%a: !s32i, %b: !s32i) {
+    %0 = cir.call @differ(%a, %b) : (!s32i, !s32i) -> !cir.bool
+    cir.call @sink(%0) : (!cir.bool) -> ()
+    cir.return
+  }
+}

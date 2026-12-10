@@ -1,4 +1,5 @@
 // RUN: mlir-opt %s --verify-roundtrip | mlir-opt | FileCheck %s
+// RUN: mlir-opt -emit-bytecode %s | mlir-opt | FileCheck %s
 
 // CHECK-DAG: #[[FILE:.*]] = #llvm.di_file<"debuginfo.mlir" in "/test/">
 #file = #llvm.di_file<"debuginfo.mlir" in "/test/">
@@ -50,13 +51,16 @@
   line = 10, sizeInBits = 128, alignInBits = 32
 >
 
-// CHECK-DAG: #[[COMP1:.*]] = #llvm.di_composite_type<tag = DW_TAG_array_type, name = "array1", file = #[[FILE]], scope = #[[FILE]], baseType = #[[INT0]], allocated = {{.*}}, elements = #llvm.di_subrange<count = 4 : i64>>
+// CHECK-DAG: #[[COMP1:.*]] = #llvm.di_composite_type<tag = DW_TAG_array_type, name = "array1", file = #[[FILE]], scope = #[[FILE]], baseType = #[[INT0]], allocated = {{.*}}, annotations = [#llvm.di_annotation<name = "foo", value = "bar">], elements = [#llvm.di_subrange<count = 4 : i64>]>
 #comp1 = #llvm.di_composite_type<
   tag = DW_TAG_array_type, name = "array1", file = #file,
   scope = #file, baseType = #int0,
   // Specify the subrange count.
   allocated = <[DW_OP_push_object_address, DW_OP_deref]>,
-  elements = #llvm.di_subrange<count = 4>
+  // A node array with another populated field after it. Printed bare the two
+  // would run together, so the brackets are what makes this read back.
+  annotations = [#llvm.di_annotation<name = "foo", value = "bar">],
+  elements = [#llvm.di_subrange<count = 4>]
 >
 
 // CHECK-DAG: #[[TOPLEVEL:.*]] = #llvm.di_namespace<name = "toplevel", exportSymbols = true>
@@ -75,13 +79,14 @@
   exportSymbols = false
 >
 
-// CHECK-DAG: #[[COMP2:.*]] = #llvm.di_composite_type<tag = DW_TAG_class_type, name = "class_name", file = #[[FILE]], scope = #[[NESTED]], flags = "TypePassByReference|NonTrivial">
+// CHECK-DAG: #[[COMP2:.*]] = #llvm.di_composite_type<tag = DW_TAG_class_type, name = "class_name", file = #[[FILE]], scope = #[[NESTED]], flags = "TypePassByReference|NonTrivial", identifier = "_ZTSN8toplevel6nested10class_nameE">
 #comp2 = #llvm.di_composite_type<
   tag = DW_TAG_class_type, name = "class_name", file = #file, scope = #nested_namespace,
-  flags = "TypePassByReference|NonTrivial"
+  flags = "TypePassByReference|NonTrivial",
+  identifier = "_ZTSN8toplevel6nested10class_nameE"
 >
 
-// CHECK-DAG: #[[COMP3:.+]] = #llvm.di_composite_type<{{.*}}, name = "expr_elements2"{{.*}}elements = #llvm.di_generic_subrange<count = #llvm.di_expression<[DW_OP_push_object_address, DW_OP_plus_uconst(16), DW_OP_deref]>, lowerBound = #llvm.di_expression<[DW_OP_push_object_address, DW_OP_plus_uconst(24), DW_OP_deref]>, stride = #llvm.di_expression<[DW_OP_push_object_address, DW_OP_plus_uconst(32), DW_OP_deref]>>>
+// CHECK-DAG: #[[COMP3:.+]] = #llvm.di_composite_type<{{.*}}, name = "expr_elements2"{{.*}}elements = [#llvm.di_generic_subrange<count = #llvm.di_expression<[DW_OP_push_object_address, DW_OP_plus_uconst(16), DW_OP_deref]>, lowerBound = #llvm.di_expression<[DW_OP_push_object_address, DW_OP_plus_uconst(24), DW_OP_deref]>, stride = #llvm.di_expression<[DW_OP_push_object_address, DW_OP_plus_uconst(32), DW_OP_deref]>>]>
 #exp1 =  #llvm.di_expression<[DW_OP_push_object_address, DW_OP_plus_uconst(16), DW_OP_deref]>
 #exp2 =  #llvm.di_expression<[DW_OP_push_object_address, DW_OP_plus_uconst(24), DW_OP_deref]>
 #exp3 =  #llvm.di_expression<[DW_OP_push_object_address, DW_OP_plus_uconst(32), DW_OP_deref]>
@@ -109,7 +114,8 @@
 // CHECK-DAG: #[[SP0:.*]] = #llvm.di_subprogram<compileUnit = #[[CU]], scope = #[[ANONYMOUS_NS]], name = "addr", linkageName = "addr", file = #[[FILE]], line = 3, scopeLine = 3, subprogramFlags = "Definition|Optimized", type = #[[SPTYPE0]]>
 #sp0 = #llvm.di_subprogram<
   compileUnit = #cu, scope = #anonymous_namespace, name = "addr", linkageName = "addr",
-  file = #file, line = 3, scopeLine = 3, subprogramFlags = "Definition|Optimized", type = #spType0
+  file = #file, line = 3, scopeLine = 3,
+  subprogramFlags = "Definition|Optimized", type = #spType0
 >
 
 // CHECK-DAG: #[[SP1:.*]] = #llvm.di_subprogram<scope = #[[COMP2]], file = #[[FILE]], type = #[[SPTYPE1]]>
@@ -125,11 +131,19 @@
   apinotes = "/", line = 42, isDecl = true
 >
 
-// CHECK-DAG: #[[SP2:.*]] = #llvm.di_subprogram<compileUnit = #[[CU]], scope = #[[MODULE]], name = "value", file = #[[FILE]], subprogramFlags = Definition, type = #[[SPTYPE2]], annotations = #llvm.di_annotation<name = "foo", value = "bar">
+// CHECK-DAG: #[[IMPORTED:.*]] = #llvm.di_imported_entity<tag = DW_TAG_imported_module, scope = #[[SP1]], entity = #[[MODULE]]>
+#imported = #llvm.di_imported_entity<tag = DW_TAG_imported_module, scope = #sp1, entity = #module>
+
+// An annotation value may be a string or an integer; IRPGO debug info profile
+// correlation relies on the integer form for "CFG Hash" and "Num Counters".
+// CHECK-DAG: #[[SP2:.*]] = #llvm.di_subprogram<compileUnit = #[[CU]], scope = #[[MODULE]], name = "value", file = #[[FILE]], subprogramFlags = Definition, type = #[[SPTYPE2]], retainedNodes = [#[[IMPORTED]]], annotations = [#llvm.di_annotation<name = "foo", value = "bar">, #llvm.di_annotation<name = "count", value = 42 : i32>]
 #sp2 = #llvm.di_subprogram<
   compileUnit = #cu, scope = #module, name = "value",
   file = #file, subprogramFlags = "Definition", type = #spType2,
-  annotations = #llvm.di_annotation<name = "foo", value = "bar">
+  // Two node arrays in a row, the shape LLVM emits for an annotated function.
+  retainedNodes = [#imported],
+  annotations = [#llvm.di_annotation<name = "foo", value = "bar">,
+                 #llvm.di_annotation<name = "count", value = 42 : i32>]
 >
 
 // CHECK-DAG: #[[SP3:.*]] = #llvm.di_subprogram<scope = #[[PTR2]], file = #[[FILE]], type = #[[SPTYPE1]]>
@@ -137,6 +151,21 @@
   // Omit the optional parameters.
   scope = #ptr2, file = #file, type = #spType1
 >
+
+// CHECK-DAG: #[[SP4DECL:.*]] = #llvm.di_subprogram<scope = #[[COMP2]], name = "method", file = #[[FILE]], line = 5, flags = Prototyped>
+#sp4Decl = #llvm.di_subprogram<
+  scope = #comp2, name = "method", file = #file, line = 5, flags = Prototyped
+>
+
+// CHECK-DAG: #[[SP4:.*]] = #llvm.di_subprogram<compileUnit = #[[CU]], scope = #[[COMP2]], name = "method", file = #[[FILE]], line = 7, flags = "Prototyped|AllCallsDescribed", subprogramFlags = Definition, declaration = #[[SP4DECL]]>
+#sp4 = #llvm.di_subprogram<
+  compileUnit = #cu, scope = #comp2, name = "method", file = #file, line = 7,
+  subprogramFlags = Definition, declaration = #sp4Decl,
+  flags = "Prototyped|AllCallsDescribed"
+>
+
+// CHECK-DAG: #[[VAR4:.*]] = #llvm.di_local_variable<scope = #[[SP4]], name = "arg4">
+#var4 = #llvm.di_local_variable<scope = #sp4, name = "arg4">
 
 // CHECK-DAG: #[[BLOCK0:.*]] = #llvm.di_lexical_block<scope = #[[SP0]], line = 1, column = 2>
 #block0 = #llvm.di_lexical_block<scope = #sp0, line = 1, column = 2>
@@ -149,6 +178,11 @@
 
 // CHECK-DAG: #[[BLOCK3:.*]] = #llvm.di_lexical_block<scope = #[[SP3]]>
 #block3 = #llvm.di_lexical_block<scope = #sp3>
+
+// CHECK-DAG: #[[BLOCK4:.*]] = #llvm.di_lexical_block<scope = #[[SP0]], line = 2, column = 4, id = distinct[{{[0-9]+}}]<>>
+#block4 = #llvm.di_lexical_block<
+  scope = #sp0, line = 2, column = 4, id = distinct[1]<>
+>
 
 // CHECK-DAG: #[[VAR0:.*]] = #llvm.di_local_variable<scope = #[[BLOCK0]], name = "alloc", file = #[[FILE]], line = 6, arg = 1, alignInBits = 32, type = #[[INT0]]>
 #var0 = #llvm.di_local_variable<
@@ -180,6 +214,9 @@
 // CHECK-DAG: #[[LABEL2:.*]] =  #llvm.di_label<scope = #[[BLOCK2]]>
 #label2 = #llvm.di_label<scope = #block2>
 
+// CHECK-DAG: #[[LABEL3:.*]] =  #llvm.di_label<scope = #[[BLOCK4]]>
+#label3 = #llvm.di_label<scope = #block4>
+
 // CHECK-DAG: #llvm.di_common_block<scope = #[[SP1]], name = "block", file = #[[FILE]], line = 3>
 #di_common_block = #llvm.di_common_block<scope = #sp1, name = "block", file = #file, line = 3>
 #global_var = #llvm.di_global_variable<scope = #di_common_block, name = "a",
@@ -198,6 +235,25 @@ llvm.mlir.global @data() {dbg_exprs = [#var_expression, #var_expression1]} : i64
 // CHECK-DAG: #[[GV1]] = #llvm.di_global_variable<{{.*}}name = "a"{{.*}}>
 // CHECK-DAG: #[[GV2]] = #llvm.di_global_variable<{{.*}}name = "b"{{.*}}>
 
+// A global variable carries annotations too, and IRPGO debug info profile
+// correlation puts the function name, CFG hash and counter count of a
+// __profc_* counter there and nowhere else. Both value kinds have to survive
+// the bytecode round trip as well as the textual one -- the bytecode encoding
+// spells its fields out separately from the ODS definition, in
+// mlir/include/mlir/Dialect/LLVMIR/LLVMDialectBytecode.td.
+#global_var2 = #llvm.di_global_variable<scope = #cu, name = "__profc_fn",
+ file = #file, line = 4, type = #int0, isDefined = true,
+ annotations = [#llvm.di_annotation<name = "Function Name", value = "fn">,
+                #llvm.di_annotation<name = "CFG Hash", value = 742261418966908927 : i64>,
+                #llvm.di_annotation<name = "Num Counters", value = 2 : i32>]>
+#var_expression2 = #llvm.di_global_variable_expression<var = #global_var2,
+ expr = <>>
+llvm.mlir.global @counters() {dbg_exprs = [#var_expression2]} : i64
+
+// CHECK-DAG: llvm.mlir.global external @counters() {{{.*}}dbg_exprs = [#[[EXP3:.*]]]} : i64
+// CHECK-DAG: #[[EXP3]] = #llvm.di_global_variable_expression<var = #[[GV3:.*]], expr = <>>
+// CHECK-DAG: #[[GV3]] = #llvm.di_global_variable<{{.*}}name = "__profc_fn"{{.*}}annotations = [#llvm.di_annotation<name = "Function Name", value = "fn">, #llvm.di_annotation<name = "CFG Hash", value = 742261418966908927 : i64>, #llvm.di_annotation<name = "Num Counters", value = 2 : i32>]>
+
 
 // CHECK: llvm.func @addr(%[[ARG:.*]]: i64)
 llvm.func @addr(%arg: i64) {
@@ -207,6 +263,8 @@ llvm.func @addr(%arg: i64) {
 
   // CHECK: llvm.intr.dbg.declare #[[VAR0]] = %[[ALLOC]]
   llvm.intr.dbg.declare #var0 = %alloc : !llvm.ptr
+  // CHECK: llvm.intr.dbg.label #[[LABEL3]]
+  llvm.intr.dbg.label #label3
   llvm.return
 }
 
@@ -218,9 +276,18 @@ llvm.func @value(%arg1: i32, %arg2: i32, %arg3 : i32) {
   llvm.intr.dbg.value #var2 = %arg2 : i32
   // CHECK: llvm.intr.dbg.value #[[VAR3]] = %[[ARG3]]
   llvm.intr.dbg.value #var3 = %arg3 : i32
+  // CHECK: llvm.intr.dbg.value #[[VAR2]] #llvm.di_expression<[DW_OP_LLVM_arg(0), DW_OP_LLVM_arg(1), DW_OP_plus, DW_OP_stack_value]> = %[[ARG2]] : i32, args = %[[ARG3]], %[[ARG1]] : i32, i32
+  llvm.intr.dbg.value #var2 #llvm.di_expression<[DW_OP_LLVM_arg(0), DW_OP_LLVM_arg(1), DW_OP_plus, DW_OP_stack_value]> = %arg2 : i32, args = %arg3, %arg1 : i32, i32
   // CHECK: llvm.intr.dbg.label #[[LABEL1]]
   llvm.intr.dbg.label #label1
   // CHECK: llvm.intr.dbg.label #[[LABEL2]]
   llvm.intr.dbg.label #label2
+  llvm.return
+}
+
+// CHECK: llvm.func @method(%[[ARG4:.*]]: i32)
+llvm.func @method(%arg4: i32) {
+  // CHECK: llvm.intr.dbg.value #[[VAR4]] = %[[ARG4]]
+  llvm.intr.dbg.value #var4 = %arg4 : i32
   llvm.return
 }

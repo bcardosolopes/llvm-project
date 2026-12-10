@@ -1,0 +1,138 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-dead-slots{keep-source-slots=true}))' --verify-each -o - | FileCheck %s
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-dead-slots))' --verify-each -o - | FileCheck %s --check-prefix=ERASE
+//
+// With keep-source-slots, cir-dead-slots erases only compiler temporaries:
+// locals that are not `init` and have no name, a name with a dot or a name
+// with two leading underscores, and that no parameter is stored into. A local
+// that may be a source variable or a parameter stays, written or not, for the
+// lowering of a compile that describes its variables from the allocas that
+// survive it.
+//
+// Without it, every local that nothing reads goes, and so does a local that
+// only the copy out of an erased local read.
+//
+// ERASE-LABEL: cir.func @written(
+// ERASE-NEXT:    cir.binop
+// ERASE-NEXT:    cir.return
+// ERASE-LABEL: cir.func @parameters(
+// ERASE-NEXT:    cir.const
+// ERASE-NEXT:    cir.return
+// ERASE-LABEL: cir.func @copied_parameter(
+// ERASE-NEXT:    cir.return
+// A coroutine keeps the rule of keep-source-slots: its parameter's slot
+// stays, and the temporary goes.
+// ERASE-LABEL: cir.func coroutine @coroutine(
+// ERASE-NEXT:    %[[S:.*]] = cir.alloca !u64i, !cir.ptr<!u64i>, [""]
+// ERASE-NEXT:    cir.store %arg0, %[[S]]
+// ERASE-NEXT:    cir.const
+// ERASE-NEXT:    cir.return
+// So does a function with a cir.await but without the coroutine flag.
+// ERASE-LABEL: cir.func @await_without_flag(
+// ERASE-NEXT:    %[[S:.*]] = cir.alloca !u64i, !cir.ptr<!u64i>, [""]
+// ERASE-NEXT:    cir.store %arg0, %[[S]]
+// ERASE-NEXT:    cir.await
+// ERASE-LABEL: cir.func @unwritten(
+// ERASE-NEXT:    cir.return
+
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+!rec_A = !cir.record<struct "A" {!u64i}>
+module {
+  // CHECK-LABEL: cir.func @written(
+  // CHECK:         cir.alloca !s32i, !cir.ptr<!s32i>, ["unused"]
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.store %{{.*}}, %{{.*}} : !s32i, !cir.ptr<!s32i>
+  // CHECK-NOT:     cir.store
+  // CHECK:         cir.return
+  cir.func @written(%arg0: !s32i) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["unused"] {alignment = 4 : i64}
+    %1 = cir.alloca !s32i, !cir.ptr<!s32i>, ["agg.tmp0"] {alignment = 4 : i64}
+    %2 = cir.alloca !s32i, !cir.ptr<!s32i>, ["__retval"] {alignment = 4 : i64}
+    %3 = cir.alloca !s32i, !cir.ptr<!s32i>, [""] {alignment = 4 : i64}
+    %4 = cir.binop(add, %arg0, %arg0) : !s32i
+    cir.store %4, %0 : !s32i, !cir.ptr<!s32i>
+    cir.store %4, %1 : !s32i, !cir.ptr<!s32i>
+    cir.store %4, %2 : !s32i, !cir.ptr<!s32i>
+    cir.store %4, %3 : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+
+  // A declared variable or parameter without a name is `init`, and a
+  // temporary that a parameter is stored into, as CallConvLowering's prolog
+  // makes, describes the parameter: both stay.
+  // CHECK-LABEL: cir.func @parameters(
+  // CHECK:         cir.alloca !s32i, !cir.ptr<!s32i>, ["", init]
+  // CHECK:         cir.alloca !u64i, !cir.ptr<!u64i>, [""]
+  // CHECK-NOT:     cir.alloca
+  cir.func @parameters(%arg0: !s32i, %arg1: !u64i) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["", init] {alignment = 4 : i64}
+    %1 = cir.alloca !u64i, !cir.ptr<!u64i>, [""] {alignment = 8 : i64}
+    %2 = cir.alloca !u64i, !cir.ptr<!u64i>, [""] {alignment = 8 : i64}
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    cir.store %arg1, %1 : !u64i, !cir.ptr<!u64i>
+    %3 = cir.const #cir.int<1> : !u64i
+    cir.store %3, %2 : !u64i, !cir.ptr<!u64i>
+    cir.return
+  }
+
+  // A record whose coerced type is larger than the record comes into a
+  // temporary and is copied into the slot the debug info describes as the
+  // parameter: the slot stays. A copy from a parameter's memory or from
+  // another local does not keep a slot.
+  // CHECK-LABEL: cir.func @copied_parameter(
+  // CHECK:         %[[T:.*]] = cir.alloca !rec_A, !cir.ptr<!rec_A>, ["tmp0"]
+  // CHECK:         %[[P:.*]] = cir.alloca !rec_A, !cir.ptr<!rec_A>, [""]
+  // CHECK:         cir.alloca !rec_A, !cir.ptr<!rec_A>, ["agg.tmp1"]
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.copy %[[T]] to %[[P]]
+  // CHECK-NOT:     cir.copy
+  cir.func @copied_parameter(%arg0: !u64i, %arg1: !cir.ptr<!rec_A>) {
+    %0 = cir.alloca !rec_A, !cir.ptr<!rec_A>, ["tmp0"] {alignment = 8 : i64}
+    %1 = cir.alloca !rec_A, !cir.ptr<!rec_A>, [""] {alignment = 8 : i64}
+    %2 = cir.alloca !rec_A, !cir.ptr<!rec_A>, [""] {alignment = 8 : i64}
+    %4 = cir.alloca !rec_A, !cir.ptr<!rec_A>, ["agg.tmp1"] {alignment = 8 : i64}
+    %5 = cir.alloca !rec_A, !cir.ptr<!rec_A>, [""] {alignment = 8 : i64}
+    %3 = cir.cast bitcast %0 : !cir.ptr<!rec_A> -> !cir.ptr<!u64i>
+    cir.store %arg0, %3 : !u64i, !cir.ptr<!u64i>
+    cir.copy %0 to %1 : !cir.ptr<!rec_A>
+    cir.copy %arg1 to %2 : !cir.ptr<!rec_A>
+    cir.copy %4 to %5 : !cir.ptr<!rec_A>
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func coroutine @coroutine(
+  // CHECK:         cir.alloca !u64i, !cir.ptr<!u64i>, [""]
+  // CHECK-NOT:     cir.alloca
+  cir.func coroutine @coroutine(%arg0: !u64i) {
+    %0 = cir.alloca !u64i, !cir.ptr<!u64i>, [""] {alignment = 8 : i64}
+    %1 = cir.alloca !u64i, !cir.ptr<!u64i>, ["agg.tmp0"] {alignment = 8 : i64}
+    cir.store %arg0, %0 : !u64i, !cir.ptr<!u64i>
+    %2 = cir.const #cir.int<1> : !u64i
+    cir.store %2, %1 : !u64i, !cir.ptr<!u64i>
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @await_without_flag(
+  // CHECK:         cir.alloca !u64i, !cir.ptr<!u64i>, [""]
+  cir.func @await_without_flag(%arg0: !u64i, %arg1: !cir.bool) {
+    %0 = cir.alloca !u64i, !cir.ptr<!u64i>, [""] {alignment = 8 : i64}
+    cir.store %arg0, %0 : !u64i, !cir.ptr<!u64i>
+    cir.await(user, ready : {
+      cir.condition(%arg1)
+    }, suspend : {
+      cir.yield
+    }, resume : {
+      cir.yield
+    },)
+    cir.return
+  }
+
+  // A declared variable that nothing writes stays too.
+  // CHECK-LABEL: cir.func @unwritten(
+  // CHECK:         cir.alloca !s32i, !cir.ptr<!s32i>, ["never"]
+  // CHECK:         cir.return
+  cir.func @unwritten() {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["never"] {alignment = 4 : i64}
+    cir.return
+  }
+}

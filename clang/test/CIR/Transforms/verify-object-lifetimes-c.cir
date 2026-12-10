@@ -1,0 +1,18 @@
+// RUN: cir-opt %s -cir-verify-object-lifetimes -verify-diagnostics
+// expected-no-diagnostics
+
+// C lets a function fall off its end when the caller does not use the
+// value, so a C module may read a return value it never stored.
+
+!s32i = !cir.int<s, 32>
+module attributes {cir.lang = #cir.lang<c>} {
+  cir.func @read_unstored_return_value(%arg0: !cir.bool) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["__retval"] {alignment = 4 : i64}
+    cir.if %arg0 {
+      %1 = cir.const #cir.int<1> : !s32i
+      cir.store %1, %0 : !s32i, !cir.ptr<!s32i>
+    }
+    %2 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %2 : !s32i
+  }
+}

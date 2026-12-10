@@ -1,0 +1,46 @@
+// RUN: %python -c "print('module {'); [print('  cir.func @h%%d() {\n    cir.return\n  }' %% i) for i in range(20000)]; print('}')" > %t.filler.cir
+// RUN: cir-link -j 1 %t.filler.cir %s \
+// RUN:   %S/Inputs/odr-events-window-overlap-b.cir \
+// RUN:   %S/Inputs/odr-events-window-overlap-c.cir \
+// RUN:   %S/Inputs/odr-events-window-overlap-d.cir \
+// RUN:   --odr-events=%t.one.json -o %t.one.cir
+// RUN: cir-link -j 3 %t.filler.cir %s \
+// RUN:   %S/Inputs/odr-events-window-overlap-b.cir \
+// RUN:   %S/Inputs/odr-events-window-overlap-c.cir \
+// RUN:   %S/Inputs/odr-events-window-overlap-d.cir \
+// RUN:   --odr-events=%t.three.json -o %t.three.cir
+// RUN: cir-link -j 3 -cir-link-transfer-windows=3 \
+// RUN:   -cir-link-transfer-reverse-order %t.filler.cir %s \
+// RUN:   %S/Inputs/odr-events-window-overlap-b.cir \
+// RUN:   %S/Inputs/odr-events-window-overlap-c.cir \
+// RUN:   %S/Inputs/odr-events-window-overlap-d.cir \
+// RUN:   --odr-events=%t.ahead.json -o %t.ahead.cir
+// RUN: cmp %t.one.json %t.three.json
+// RUN: cmp %t.one.cir %t.three.cir
+// RUN: cmp %t.one.json %t.ahead.json
+// RUN: cmp %t.one.cir %t.ahead.cir
+// RUN: FileCheck %s --input-file=%t.three.json
+
+// With -j 3 the inputs merge in two windows: 20,000 empty functions, this
+// file and b, then c and d. The merge of the first window records the choice
+// between the two @f, and the record of that choice prints both copies,
+// whose parameter is a pointer to "R". "R" is incomplete in the first
+// window; c, in the second window, brings its body. While a window merges,
+// the next one is read into the shared context, which is where c completes
+// "R", and the empty functions give that read time to finish first. So when
+// choices are recorded, the second window is read only after the first is
+// merged: the record of the choice prints "R" as the first window has it, as
+// a one-input-at-a-time link does, and printing never reads a record while
+// it is being completed.
+
+// CHECK: "symbol": "f"
+
+!s32i = !cir.int<s, 32>
+!rec_R = !cir.record<struct "R" incomplete>
+
+module {
+  cir.func @f(%arg0: !cir.ptr<!rec_R>) -> !s32i {
+    %0 = cir.const #cir.int<1> : !s32i
+    cir.return %0 : !s32i
+  }
+}

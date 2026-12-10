@@ -1,0 +1,77 @@
+// RUN: cir-opt %s -cir-call-conv-lowering -o %t.cir
+// RUN: FileCheck %s --input-file=%t.cir
+
+// A coroutine's record parameter that no local takes over, used after a
+// suspend. On aarch64 a record over 16 bytes is passed in memory the caller
+// owns (Indirect), and a lazily started coroutine's ramp returns at its
+// first suspend, so that memory may be gone when the body resumes. The
+// coroutine reads the parameter once, in the ramp, into `param.entry`, and
+// each call gets a copy of that value, before the suspend and after it. A
+// function that is not a coroutine copies from the slot at each call.
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!rec_BIG = !cir.record<struct "BIG" {!s64i, !s64i, !s64i}>
+!rec_HG = !cir.record<struct "HG" {!cir.array<!s32i x 18>}>
+module attributes {cir.triple = "aarch64-unknown-linux-android26",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @useBig(!rec_BIG)
+  cir.func private @useHG(!rec_HG)
+
+  // CHECK-LABEL: cir.func coroutine @coBig(
+  // CHECK: %[[E:.*]] = cir.load {{.*}} : !cir.ptr<!rec_BIG>, !rec_BIG
+  // CHECK: cir.store {{.*}}%[[E]], %[[P:[0-9]+]] : !rec_BIG
+  // CHECK: %[[V:.*]] = cir.load {{.*}}%[[P]] : !cir.ptr<!rec_BIG>, !rec_BIG
+  // CHECK-NOT: cir.copy
+  // CHECK: cir.store {{.*}}%[[V]], %[[C1:[0-9]+]] : !rec_BIG
+  // CHECK-NEXT: cir.call @useBig(%[[C1]])
+  // CHECK: cir.await(user
+  // CHECK-NOT: cir.copy
+  // CHECK: cir.store {{.*}}%[[V]], %[[C2:[0-9]+]] : !rec_BIG
+  // CHECK-NEXT: cir.call @useBig(%[[C2]])
+  // CHECK: cir.return
+  cir.func coroutine @coBig(%arg0: !rec_BIG, %arg1: !cir.bool) {
+    cir.call @useBig(%arg0) : (!rec_BIG) -> ()
+    cir.await(user, ready : {
+      cir.condition(%arg1)
+    }, suspend : {
+      cir.yield
+    }, resume : {
+      cir.yield
+    },)
+    cir.call @useBig(%arg0) : (!rec_BIG) -> ()
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func coroutine @coHG(
+  // CHECK: %[[E:.*]] = cir.load {{.*}} : !cir.ptr<!rec_HG>, !rec_HG
+  // CHECK: cir.store {{.*}}%[[E]], %[[P:[0-9]+]] : !rec_HG
+  // CHECK: %[[V:.*]] = cir.load {{.*}}%[[P]] : !cir.ptr<!rec_HG>, !rec_HG
+  // CHECK: cir.await(user
+  // CHECK-NOT: cir.copy
+  // CHECK: cir.store {{.*}}%[[V]], %[[C:[0-9]+]] : !rec_HG
+  // CHECK-NEXT: cir.call @useHG(%[[C]])
+  // CHECK: cir.return
+  cir.func coroutine @coHG(%arg0: !rec_HG, %arg1: !cir.bool) {
+    cir.await(user, ready : {
+      cir.condition(%arg1)
+    }, suspend : {
+      cir.yield
+    }, resume : {
+      cir.yield
+    },)
+    cir.call @useHG(%arg0) : (!rec_HG) -> ()
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @notCoroutine(
+  // CHECK-NOT: param.entry
+  // CHECK: cir.copy %{{[0-9]+}} to %[[C:[0-9]+]]
+  // CHECK-NEXT: cir.call @useBig(%[[C]])
+  // CHECK: cir.return
+  cir.func @notCoroutine(%arg0: !rec_BIG) {
+    cir.call @useBig(%arg0) : (!rec_BIG) -> ()
+    cir.call @useBig(%arg0) : (!rec_BIG) -> ()
+    cir.return
+  }
+}

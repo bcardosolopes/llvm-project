@@ -1,0 +1,10 @@
+!s8i = !cir.int<s, 8>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+!rec_V3 = !cir.record<struct "V3" padded {!cir.float, !cir.float, !cir.float, !cir.array<!u8i x 4>}>
+!rec_Str = !cir.record<struct "Str" {!cir.ptr<!void>, !cir.ptr<!void>, !cir.ptr<!void>}>
+!rec_U = !cir.record<union "U" padded storage 1 {!rec_V3, !rec_Str, !s8i, !cir.array<!u8i x 8>}>
+
+module {
+  cir.global external @b = #cir.zero : !rec_U
+}

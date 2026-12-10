@@ -1,0 +1,51 @@
+// RUN: cir-opt %s -cir-call-conv-lowering -o - \
+// RUN:   | cir-translate --cir-to-llvmir -o %t.ll
+// RUN: opt -passes=verify -disable-output %t.ll
+// RUN: FileCheck %s < %t.ll
+
+// A record parameter passed straight to calls that take it in memory, with
+// the calls lowered after the function's prolog (the callee is declared
+// after the caller). No local took over the slot, so nothing writes it: each
+// call gets its own copy of it, filled right before the call with a memcpy.
+// The callee owns that memory and may write it, so two calls, or one call in
+// a loop, must not share it.
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!rec_B = !cir.record<struct "B" {!s64i, !s64i, !s64i}>
+module attributes {cir.triple = "aarch64-unknown-linux-android26",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  // CHECK-LABEL: define void @twoCalls(ptr dead_on_return noundef %0)
+  // CHECK: %[[S:[0-9]+]] = load ptr, ptr
+  // CHECK-NOT: load %struct.B
+  // CHECK: %[[C1:[0-9]+]] = alloca %struct.B
+  // CHECK-NEXT: %[[C2:[0-9]+]] = alloca %struct.B
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 8 %[[C1]], ptr align 8 %[[S]], i64 24, i1 false)
+  // CHECK-NEXT: call void @sinkB(ptr dead_on_return noundef %[[C1]])
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 8 %[[C2]], ptr align 8 %[[S]], i64 24, i1 false)
+  // CHECK-NEXT: call void @sinkB(ptr dead_on_return noundef %[[C2]])
+  cir.func @twoCalls(%arg0: !rec_B) {
+    cir.call @sinkB(%arg0) : (!rec_B) -> ()
+    cir.call @sinkB(%arg0) : (!rec_B) -> ()
+    cir.return
+  }
+
+  // CHECK-LABEL: define void @inLoop(ptr dead_on_return noundef %0, i1 noundef %1)
+  // CHECK: %[[S:[0-9]+]] = load ptr, ptr
+  // CHECK-NOT: load %struct.B
+  // CHECK: br i1 %1, label %[[BODY:[0-9]+]]
+  // CHECK: [[BODY]]:
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 8 %[[C:[0-9]+]], ptr align 8 %[[S]], i64 24, i1 false)
+  // CHECK-NEXT: call void @sinkB(ptr dead_on_return noundef %[[C]])
+  cir.func @inLoop(%arg0: !rec_B, %arg1: !cir.bool) {
+    cir.while {
+      cir.condition(%arg1)
+    } do {
+      cir.call @sinkB(%arg0) : (!rec_B) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  cir.func private @sinkB(!rec_B)
+}

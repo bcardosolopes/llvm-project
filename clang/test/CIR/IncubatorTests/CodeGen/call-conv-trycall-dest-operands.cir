@@ -1,0 +1,47 @@
+// RUN: cir-opt -cir-call-conv-lowering %s -o %t.cir
+// RUN: FileCheck --input-file=%t.cir %s
+
+// The calling-convention lowering rebuilds a cir.try_call whose result it
+// coerces. The rebuilt try_call passes the same values to its destinations.
+
+!s32i = !cir.int<s, 32>
+!rec_Small = !cir.record<struct "Small" {!s32i, !s32i}>
+#fn_attr = #cir<extra({mustprogress})>
+
+module @test attributes {
+  cir.lang = #cir.lang<cxx>,
+  cir.triple = "aarch64-unknown-linux-gnu",
+  dlti.dl_spec = #dlti.dl_spec<
+    i8 = dense<[8, 32]> : vector<2xi64>,
+    i16 = dense<[16, 32]> : vector<2xi64>,
+    i32 = dense<32> : vector<2xi64>,
+    i64 = dense<64> : vector<2xi64>,
+    i128 = dense<128> : vector<2xi64>,
+    !llvm.ptr = dense<64> : vector<4xi64>,
+    i1 = dense<8> : vector<2xi64>,
+    f16 = dense<16> : vector<2xi64>,
+    f64 = dense<64> : vector<2xi64>,
+    f128 = dense<128> : vector<2xi64>,
+    "dlti.endianness" = "little",
+    "dlti.stack_alignment" = 128 : i64
+  >
+} {
+  cir.func private @__gxx_personality_v0(...) -> i32
+  cir.func private @_Z10make_smalli(!s32i) -> !rec_Small extra(#fn_attr)
+  cir.func private @_Z3usei(!s32i) extra(#fn_attr)
+
+  // CHECK-LABEL: @_Z4testii
+  // CHECK:         cir.try_call @_Z10make_smalli(%arg0) ^bb1(%arg0 : !s32i), ^bb2(%arg1 : !s32i) : (!s32i) -> !u64i
+  cir.func @_Z4testii(%a: !s32i, %b: !s32i) -> !s32i personality(@__gxx_personality_v0) extra(#fn_attr) {
+    %0 = cir.alloca !rec_Small, !cir.ptr<!rec_Small>, ["s", init] {alignment = 4 : i64}
+    %1 = cir.try_call @_Z10make_smalli(%a) ^bb1(%a : !s32i), ^bb2(%b : !s32i) : (!s32i) -> !rec_Small
+  ^bb1(%x: !s32i):
+    cir.store align(4) %1, %0 : !rec_Small, !cir.ptr<!rec_Small>
+    cir.call @_Z3usei(%x) : (!s32i) -> ()
+    cir.return %x : !s32i
+  ^bb2(%y: !s32i):
+    %e, %t = cir.eh.inflight_exception cleanup
+    cir.call @_Z3usei(%y) : (!s32i) -> ()
+    cir.resume.flat %e, %t
+  }
+}

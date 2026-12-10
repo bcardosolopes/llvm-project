@@ -1,0 +1,37 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir-structured-ipsccp)' \
+// RUN:   | FileCheck %s --check-prefixes=CHECK,G
+// RUN: sed -e '/cir.debug/d' %s \
+// RUN:   | cir-opt -pass-pipeline='builtin.module(cir-structured-ipsccp)' \
+// RUN:   | FileCheck %s
+//
+// A value ipsccp knows to be constant that only debug values use: its debug
+// values take the constant (-g), and the code is the same as without them
+// (the CHECK lines hold for both runs; G lines only with debug ops).
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func private @use(!s32i)
+
+  // CHECK-LABEL: cir.func @known_ternary(
+  // G-NEXT:        %[[K:.+]] = cir.const #cir.int<7> : !s32i
+  // CHECK-NEXT:    %[[C:.+]] = cir.const #cir.int<7> : !s32i
+  // CHECK-NEXT:    cir.ternary(%arg0, true {
+  // CHECK-NEXT:      cir.yield %[[C]] : !s32i
+  // CHECK-NEXT:    }, false {
+  // CHECK-NEXT:      cir.yield %[[C]] : !s32i
+  // CHECK-NEXT:    }) : (!cir.bool) -> !s32i
+  // G-NEXT:        cir.debug.value %[[K]] {varInfo = "x"} : !s32i
+  // CHECK-NEXT:    cir.call @use(%arg1) : (!s32i) -> ()
+  // CHECK-NEXT:    cir.return
+  cir.func @known_ternary(%arg0: !cir.bool, %arg1: !s32i) {
+    %c = cir.const #cir.int<7> : !s32i
+    %0 = cir.ternary(%arg0, true {
+      cir.yield %c : !s32i
+    }, false {
+      cir.yield %c : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.debug.value %0 {varInfo = "x"} : !s32i
+    cir.call @use(%arg1) : (!s32i) -> ()
+    cir.return
+  }
+}

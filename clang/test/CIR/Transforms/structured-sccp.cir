@@ -1,0 +1,585 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp))' -o %t.cir
+// RUN: FileCheck %s --input-file=%t.cir
+// The one-pass propagation and the solver give the same output.
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp{solver-only=true}))' -o %t.solver.cir
+// RUN: diff %t.cir %t.solver.cir
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp{solver-only=true}))' -mlir-pass-statistics -o /dev/null 2>&1 | FileCheck %s --check-prefix=SOLVER
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp{max-iterations=1}))' -o - | FileCheck %s --check-prefix=ONE
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp))' -mlir-pass-statistics -o /dev/null 2>&1 | FileCheck %s --check-prefix=STATS
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp),cir-hoist-allocas,cir-flatten-cfg)' --verify-each -o /dev/null
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp{remarks=true}))' -mlir-print-op-on-diagnostic=false -o /dev/null 2>&1 | FileCheck %s --check-prefix=REMARK
+//
+// cir-structured-sccp on hand-written structured ClangIR: integer
+// arithmetic, shifts and comparisons fold, constant conditions pick a region
+// of cir.if and cir.ternary, constant-false loops go, values joined through
+// region results fold, and functions with gotos, or with a cir.try whose
+// handler regions have no blocks, are left alone.
+
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!s8i = !cir.int<s, 8>
+#false = #cir.bool<false> : !cir.bool
+#true = #cir.bool<true> : !cir.bool
+
+module {
+  cir.func private @use(!s32i)
+  cir.func private @cond() -> !cir.bool
+  cir.func private @use8(!s8i)
+  cir.func private @useb(!cir.bool)
+  cir.func private @useu(!u32i)
+  cir.func private @g() -> !s32i
+  cir.func private @gb() -> !cir.bool
+  cir.func private @use200(!cir.int<s, 200>)
+  cir.func private @pure(!s32i) -> !s32i
+
+  // 2 + 3 == 5 decides the cir.if: its then region, one block without a
+  // slot, replaces it, and its result is that region's value.
+  // CHECK-LABEL: cir.func @fold_if(
+  // CHECK-NEXT:    cir.call @use(%arg0)
+  // CHECK-NEXT:    cir.return %arg0
+  cir.func @fold_if(%arg0: !s32i, %arg1: !s32i) -> !s32i {
+    %two = cir.const #cir.int<2> : !s32i
+    %three = cir.const #cir.int<3> : !s32i
+    %five = cir.const #cir.int<5> : !s32i
+    %sum = cir.binop(add, %two, %three) : !s32i
+    %eq = cir.cmp(eq, %sum, %five) : !s32i, !cir.bool
+    %r = cir.if %eq -> !s32i {
+      cir.call @use(%arg0) : (!s32i) -> ()
+      cir.yield %arg0 : !s32i
+    } else {
+      cir.call @use(%arg1) : (!s32i) -> ()
+      cir.yield %arg1 : !s32i
+    }
+    cir.return %r : !s32i
+  }
+
+  // The chain that only the erased region used goes with it, link by link.
+  // CHECK-LABEL: cir.func @dead_chain(
+  // CHECK-NEXT:    cir.return
+  cir.func @dead_chain(%arg0: !s32i) {
+    %one = cir.const #cir.int<1> : !s32i
+    %a = cir.binop(add, %arg0, %one) : !s32i
+    %b = cir.binop(mul, %a, %a) : !s32i
+    %c = cir.binop(xor, %b, %arg0) : !s32i
+    %f = cir.const #false
+    cir.if %f {
+      cir.call @use(%c) : (!s32i) -> ()
+    }
+    cir.return
+  }
+
+  // A false condition without an else erases the cir.if.
+  // CHECK-LABEL: cir.func @erase_if(
+  // CHECK-NEXT:    cir.return
+  cir.func @erase_if(%arg0: !s32i) {
+    %f = cir.const #false
+    cir.if %f {
+      cir.call @use(%arg0) : (!s32i) -> ()
+    }
+    cir.return
+  }
+
+  // Both regions yield 7: the result folds although the condition does not.
+  // CHECK-LABEL: cir.func @join_results(
+  // CHECK:         %[[SEVEN:.*]] = cir.const #cir.int<7> : !s32i
+  // CHECK:         cir.if %arg0 -> !s32i {
+  // CHECK:           cir.call @use(
+  // CHECK:         } else {
+  // CHECK-NEXT:      cir.yield %[[SEVEN]] : !s32i
+  // CHECK:         cir.return %[[SEVEN]]
+  cir.func @join_results(%arg0: !cir.bool) -> !s32i {
+    %r = cir.if %arg0 -> !s32i {
+      %a = cir.const #cir.int<7> : !s32i
+      cir.call @use(%a) : (!s32i) -> ()
+      cir.yield %a : !s32i
+    } else {
+      %b = cir.const #cir.int<3> : !s32i
+      %c = cir.const #cir.int<4> : !s32i
+      %d = cir.binop(add, %b, %c) : !s32i
+      cir.yield %d : !s32i
+    }
+    cir.return %r : !s32i
+  }
+
+  // A region that holds a stack slot keeps its own scope.
+  // CHECK-LABEL: cir.func @slot_stays_scoped(
+  // CHECK-NOT:     cir.if
+  // CHECK:         cir.scope {
+  // CHECK-NEXT:      cir.alloca !s32i
+  // CHECK-NEXT:      cir.store %arg0
+  cir.func @slot_stays_scoped(%arg0: !s32i) {
+    %t = cir.const #true
+    cir.if %t {
+      %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init] {alignment = 4 : i64}
+      cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+      %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+      cir.call @use(%1) : (!s32i) -> ()
+    }
+    cir.return
+  }
+
+  // A region that returns goes into a cir.scope too.
+  // CHECK-LABEL: cir.func @returning_region(
+  // CHECK-NOT:     cir.if
+  // CHECK:         cir.scope {
+  // CHECK-NEXT:      cir.return %arg0
+  cir.func @returning_region(%arg0: !s32i) -> !s32i {
+    %t = cir.const #true
+    cir.if %t {
+      cir.return %arg0 : !s32i
+    }
+    %z = cir.const #cir.int<0> : !s32i
+    cir.return %z : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @fold_ternary(
+  // CHECK-NEXT:    cir.return %arg1
+  cir.func @fold_ternary(%arg0: !s32i, %arg1: !s32i) -> !s32i {
+    %one = cir.const #cir.int<1> : !s32i
+    %two = cir.const #cir.int<2> : !s32i
+    %lt = cir.cmp(gt, %one, %two) : !s32i, !cir.bool
+    %r = cir.ternary(%lt, true {
+      cir.yield %arg0 : !s32i
+    }, false {
+      cir.yield %arg1 : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.return %r : !s32i
+  }
+
+  // while (false) and for (; false;) go; a false condition that calls a
+  // function first stays, even one whose summary says it touches no memory.
+  // CHECK-LABEL: cir.func @false_loops(
+  // CHECK-NEXT:    cir.while {
+  // CHECK-NEXT:      cir.call @cond()
+  // CHECK:         } do {
+  // CHECK:         }
+  // CHECK-NEXT:    cir.while {
+  // CHECK-NEXT:      cir.call @pure(%arg0)
+  // CHECK:         } do {
+  // CHECK:         }
+  // CHECK-NEXT:    cir.return
+  cir.func @false_loops(%arg0: !s32i) {
+    cir.while {
+      %f = cir.const #false
+      cir.condition(%f)
+    } do {
+      cir.call @use(%arg0) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.for : cond {
+      %zero = cir.const #cir.int<0> : !s32i
+      %ne = cir.cmp(ne, %zero, %zero) : !s32i, !cir.bool
+      cir.condition(%ne)
+    } body {
+      cir.call @use(%arg0) : (!s32i) -> ()
+      cir.yield
+    } step {
+      cir.yield
+    }
+    cir.while {
+      %c = cir.call @cond() : () -> !cir.bool
+      %f = cir.const #false
+      cir.condition(%f)
+    } do {
+      cir.call @use(%arg0) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.while {
+      %p = cir.call @pure(%arg0) {cir.call_effects = {free = array<i32>, mod = array<i32>, ref = array<i32>, returns = array<i32>, stores = array<i32>, version = 3 : i64}} : (!s32i) -> !s32i
+      %f = cir.const #false
+      cir.condition(%f)
+    } do {
+      cir.yield
+    }
+    cir.return
+  }
+
+  // do { ... } while (0) becomes its body, unless the body breaks out of it;
+  // a break of a loop nested in the body does not count.
+  // CHECK-LABEL: cir.func @do_while_zero(
+  // CHECK-NEXT:    cir.call @use(%arg0)
+  // CHECK-NEXT:    cir.do {
+  // CHECK:           cir.break
+  // CHECK:         } while {
+  // CHECK:         }
+  // CHECK-NEXT:    cir.while {
+  // CHECK:           cir.break
+  // CHECK-NEXT:    }
+  // CHECK-NEXT:    cir.return
+  cir.func @do_while_zero(%arg0: !s32i, %arg1: !cir.bool) {
+    cir.do {
+      cir.call @use(%arg0) : (!s32i) -> ()
+      cir.yield
+    } while {
+      %f = cir.const #false
+      cir.condition(%f)
+    }
+    cir.do {
+      cir.if %arg1 {
+        cir.break
+      }
+      cir.call @use(%arg0) : (!s32i) -> ()
+      cir.yield
+    } while {
+      %f = cir.const #false
+      cir.condition(%f)
+    }
+    cir.do {
+      cir.while {
+        cir.condition(%arg1)
+      } do {
+        cir.break
+      }
+      cir.yield
+    } while {
+      %f = cir.const #false
+      cir.condition(%f)
+    }
+    cir.return
+  }
+
+  // Undefined operations do not fold, nor does a saturating add; an nsw
+  // overflow, which is poison, folds to the wrapped value; unsigned and
+  // signed compares and shifts differ.
+  // CHECK-LABEL: cir.func @arith_edges(
+  // CHECK-DAG:     %[[WRAP:.*]] = cir.const #cir.int<-128> : !s8i
+  // CHECK-DAG:     %[[TRUE:.*]] = cir.const #true
+  // CHECK-DAG:     %[[FALSE:.*]] = cir.const #false
+  // CHECK-DAG:     %[[SHR:.*]] = cir.const #cir.int<-2> : !s32i
+  // CHECK-DAG:     %[[LSHR:.*]] = cir.const #cir.int<2147483646> : !u32i
+  // CHECK:         %[[DIV:.*]] = cir.binop(div, %{{.*}}, %{{.*}}) : !s32i
+  // CHECK:         %[[REM:.*]] = cir.binop(rem, %{{.*}}, %{{.*}}) : !s32i
+  // CHECK:         %[[SHL:.*]] = cir.shift(left, %{{.*}} : !s32i, %{{.*}} : !s32i) -> !s32i
+  // CHECK:         %[[SAT:.*]] = cir.binop(add, %{{.*}}, %{{.*}}) sat : !s8i
+  // CHECK:         %[[NEG:.*]] = cir.shift(left, %{{.*}} : !s32i, %{{.*}} : !s32i) -> !s32i
+  // CHECK:         %[[NEG8:.*]] = cir.shift(left, %{{.*}} : !cir.int<s, 200>, %{{.*}} : !s8i) -> !cir.int<s, 200>
+  // CHECK:         cir.call @use(%[[DIV]])
+  // CHECK:         cir.call @use(%[[REM]])
+  // CHECK:         cir.call @use(%[[SHL]])
+  // CHECK:         cir.call @use8(%[[WRAP]])
+  // CHECK:         cir.call @useb(%[[TRUE]])
+  // CHECK:         cir.call @useb(%[[FALSE]])
+  // CHECK:         cir.call @use(%[[SHR]])
+  // CHECK:         cir.call @useu(%[[LSHR]])
+  // CHECK:         cir.call @use8(%[[SAT]])
+  // CHECK:         cir.call @use(%[[NEG]])
+  // CHECK:         cir.call @use200(%[[NEG8]])
+  cir.func @arith_edges() {
+    %zero = cir.const #cir.int<0> : !s32i
+    %one = cir.const #cir.int<1> : !s32i
+    %m1 = cir.const #cir.int<-1> : !s32i
+    %min = cir.const #cir.int<-2147483648> : !s32i
+    %w = cir.const #cir.int<32> : !s32i
+    %div = cir.binop(div, %one, %zero) : !s32i
+    %rem = cir.binop(rem, %min, %m1) : !s32i
+    %shl = cir.shift(left, %one : !s32i, %w : !s32i) -> !s32i
+    %max8 = cir.const #cir.int<127> : !s8i
+    %one8 = cir.const #cir.int<1> : !s8i
+    %wrap = cir.binop(add, %max8, %one8) nsw : !s8i
+    %sat = cir.binop(add, %max8, %one8) sat : !s8i
+    %neg = cir.shift(left, %one : !s32i, %m1 : !s32i) -> !s32i
+    %one200 = cir.const #cir.int<1> : !cir.int<s, 200>
+    %m100 = cir.const #cir.int<-100> : !s8i
+    %neg8 = cir.shift(left, %one200 : !cir.int<s, 200>, %m100 : !s8i) -> !cir.int<s, 200>
+    %umax = cir.const #cir.int<4294967295> : !u32i
+    %uone = cir.const #cir.int<1> : !u32i
+    %ugt = cir.cmp(gt, %umax, %uone) : !u32i, !cir.bool
+    %sgt = cir.cmp(gt, %m1, %one) : !s32i, !cir.bool
+    %m4 = cir.const #cir.int<-4> : !s32i
+    %shr = cir.shift(right, %m4 : !s32i, %one : !s32i) -> !s32i
+    %um4 = cir.const #cir.int<4294967292> : !u32i
+    %lshr = cir.shift(right, %um4 : !u32i, %one : !s32i) -> !u32i
+    cir.call @use(%div) : (!s32i) -> ()
+    cir.call @use(%rem) : (!s32i) -> ()
+    cir.call @use(%shl) : (!s32i) -> ()
+    cir.call @use8(%wrap) : (!s8i) -> ()
+    cir.call @useb(%ugt) : (!cir.bool) -> ()
+    cir.call @useb(%sgt) : (!cir.bool) -> ()
+    cir.call @use(%shr) : (!s32i) -> ()
+    cir.call @useu(%lshr) : (!u32i) -> ()
+    cir.call @use8(%sat) : (!s8i) -> ()
+    cir.call @use(%neg) : (!s32i) -> ()
+    cir.call @use200(%neg8) : (!cir.int<s, 200>) -> ()
+    cir.return
+  }
+
+  // Folding the first cir.if makes the second one's condition constant,
+  // which a second round of analysis finds.
+  // CHECK-LABEL: cir.func @needs_two_rounds(
+  // CHECK-NEXT:    cir.call @use(%arg0)
+  // CHECK-NEXT:    cir.return
+  // ONE-LABEL: cir.func @needs_two_rounds(
+  // ONE:         cir.if
+  cir.func @needs_two_rounds(%arg0: !s32i, %arg1: !cir.bool) {
+    %t = cir.const #true
+    %r = cir.if %t -> !s32i {
+      %a = cir.const #cir.int<1> : !s32i
+      cir.yield %a : !s32i
+    } else {
+      %b = cir.const #cir.int<2> : !s32i
+      cir.yield %b : !s32i
+    }
+    %one = cir.const #cir.int<1> : !s32i
+    %eq = cir.cmp(eq, %r, %one) : !s32i, !cir.bool
+    cir.if %eq {
+      cir.call @use(%arg0) : (!s32i) -> ()
+    } else {
+      cir.call @use(%one) : (!s32i) -> ()
+    }
+    cir.return
+  }
+
+  // A constant brcond becomes a br, and the block it no longer reaches goes.
+  // CHECK-LABEL: cir.func @brcond_in_scope(
+  // CHECK:         cir.scope {
+  // CHECK-NEXT:      cir.br ^bb1
+  // CHECK-NEXT:    ^bb1:
+  // CHECK-NEXT:      cir.call @use(%arg0)
+  // CHECK-NOT:     ^bb2
+  cir.func @brcond_in_scope(%arg0: !s32i) {
+    cir.scope {
+      %t = cir.const #true
+      cir.brcond %t ^bb1, ^bb2
+    ^bb1:
+      cir.call @use(%arg0) : (!s32i) -> ()
+      cir.yield
+    ^bb2:
+      %z = cir.const #cir.int<0> : !s32i
+      cir.call @use(%z) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // A loop left only by a break in a cir.if stays, and so does what follows
+  // it.
+  // CHECK-LABEL: cir.func @break_in_if(
+  // CHECK:         cir.while {
+  // CHECK:           cir.break
+  // CHECK:         cir.call @use(%arg0)
+  cir.func @break_in_if(%arg0: !s32i, %arg1: !cir.bool) {
+    cir.while {
+      %t = cir.const #true
+      cir.condition(%t)
+    } do {
+      cir.if %arg1 {
+        cir.break
+      }
+      cir.yield
+    }
+    cir.call @use(%arg0) : (!s32i) -> ()
+    cir.return
+  }
+
+  // A constant cir.switch.flat becomes a cir.br; the blocks it no longer
+  // reaches go.
+  // CHECK-LABEL: cir.func @switch_flat(
+  // CHECK-NEXT:    cir.br ^bb1
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    %[[ZERO:.*]] = cir.const #cir.int<0> : !s32i
+  // CHECK-NEXT:    cir.call @use(%[[ZERO]])
+  // CHECK-NEXT:    cir.return
+  // CHECK-NEXT:  }
+  cir.func @switch_flat(%arg0: !s32i) {
+    %two = cir.const #cir.int<2> : !s32i
+    cir.switch.flat %two : !s32i, ^bb1 [
+      1: ^bb2,
+      2: ^bb3
+    ]
+  ^bb1:
+    cir.return
+  ^bb2:
+    cir.call @use(%arg0) : (!s32i) -> ()
+    cir.return
+  ^bb3:
+    %z = cir.const #cir.int<0> : !s32i
+    cir.call @use(%z) : (!s32i) -> ()
+    cir.return
+  }
+
+  // A constant scope result folds, and the scope, which then does nothing,
+  // goes.
+  // CHECK-LABEL: cir.func @scope_result(
+  // CHECK-NEXT:    %[[THREE:.*]] = cir.const #cir.int<3> : !s32i
+  // CHECK-NEXT:    cir.call @use(%[[THREE]])
+  cir.func @scope_result(%arg0: !s32i) {
+    %r = cir.scope {
+      %a = cir.const #cir.int<3> : !s32i
+      cir.yield %a : !s32i
+    } : !s32i
+    cir.call @use(%r) : (!s32i) -> ()
+    cir.return
+  }
+
+  // ({ (void)__atomic_load_n(p, __ATOMIC_SEQ_CST); 5; }): the result is 5,
+  // but the scope stays, for its ordered load.
+  // CHECK-LABEL: cir.func @atomic_load_in_scope(
+  // CHECK:         cir.scope {
+  // CHECK-NEXT:      cir.load {{.*}}atomic(seq_cst)
+  // CHECK:         cir.return %{{.*}} : !s32i
+  cir.func @atomic_load_in_scope(%p: !cir.ptr<!s32i>) -> !s32i {
+    %r = cir.scope {
+      %v = cir.load align(4) atomic(seq_cst) %p : !cir.ptr<!s32i>, !s32i
+      %five = cir.const #cir.int<5> : !s32i
+      cir.yield %five : !s32i
+    } : !s32i
+    cir.return %r : !s32i
+  }
+
+  // ({ while (1) {} 5; }): the result is 5, but the scope stays, for the
+  // loop that never ends; so does a call whose summary says it touches no
+  // memory, alone or in a scope whose result folds, since it may not return
+  // either.
+  // CHECK-LABEL: cir.func @scope_with_endless_loop(
+  // CHECK:         cir.scope {
+  // CHECK-NEXT:      cir.while {
+  // CHECK:         cir.call @pure(%arg0)
+  // CHECK:         cir.scope {
+  // CHECK-NEXT:      cir.call @pure(%arg0)
+  // CHECK:         cir.return
+  cir.func @scope_with_endless_loop(%arg0: !s32i) -> !s32i {
+    %r = cir.scope {
+      cir.while {
+        %t = cir.const #true
+        cir.condition(%t)
+      } do {
+        cir.yield
+      }
+      %five = cir.const #cir.int<5> : !s32i
+      cir.yield %five : !s32i
+    } : !s32i
+    %c = cir.call @pure(%arg0) {cir.call_effects = {free = array<i32>, mod = array<i32>, ref = array<i32>, returns = array<i32>, stores = array<i32>, version = 3 : i64}} : (!s32i) -> !s32i
+    %q = cir.scope {
+      %d = cir.call @pure(%arg0) {cir.call_effects = {free = array<i32>, mod = array<i32>, ref = array<i32>, returns = array<i32>, stores = array<i32>, version = 3 : i64}} : (!s32i) -> !s32i
+      %six = cir.const #cir.int<6> : !s32i
+      cir.yield %six : !s32i
+    } : !s32i
+    %sum = cir.binop(add, %r, %q) : !s32i
+    cir.return %sum : !s32i
+  }
+
+  // A fold to a value that is not an operand: int_to_bool(bool_to_int(c))
+  // is c, the compare of a ternary result. That result is 10 until the
+  // false region is visited, so c must not keep the constant it had then.
+  // CHECK-LABEL: cir.func @fold_to_value_cast(
+  // CHECK:         %[[T:.*]] = cir.ternary
+  // CHECK:         %[[GT:.*]] = cir.cmp(gt, %[[T]], %{{.*}})
+  // CHECK:         %[[I:.*]] = cir.cast bool_to_int %[[GT]]
+  // CHECK:         %[[C:.*]] = cir.cast int_to_bool %[[I]]
+  // CHECK:         cir.call @useb(%[[C]])
+  cir.func @fold_to_value_cast(%x: !cir.bool, %y: !cir.bool) {
+    %t = cir.ternary(%x, true {
+      %ten = cir.const #cir.int<10> : !s32i
+      cir.yield %ten : !s32i
+    }, false {
+      %n = cir.ternary(%y, true {
+        %a = cir.call @g() : () -> !s32i
+        cir.yield %a : !s32i
+      }, false {
+        %b = cir.call @g() : () -> !s32i
+        cir.yield %b : !s32i
+      }) : (!cir.bool) -> !s32i
+      cir.yield %n : !s32i
+    }) : (!cir.bool) -> !s32i
+    %seven = cir.const #cir.int<7> : !s32i
+    %gt = cir.cmp(gt, %t, %seven) : !s32i, !cir.bool
+    %i = cir.cast bool_to_int %gt : !cir.bool -> !s32i
+    %c = cir.cast int_to_bool %i : !s32i -> !cir.bool
+    cir.call @useb(%c) : (!cir.bool) -> ()
+    cir.return
+  }
+
+  // The same through not(not(b)) and complex.real(complex.create(t, i)).
+  // CHECK-LABEL: cir.func @fold_to_value_not(
+  // CHECK:         %[[N1:.*]] = cir.unary(not, %{{.*}})
+  // CHECK:         %[[NN:.*]] = cir.unary(not, %[[N1]])
+  // CHECK:         cir.call @useb(%[[NN]])
+  // CHECK:         %[[RE:.*]] = cir.complex.real
+  // CHECK:         cir.call @use(%[[RE]])
+  cir.func @fold_to_value_not(%c: !cir.bool, %y: !cir.bool) {
+    %b = cir.if %c -> !cir.bool {
+      %n = cir.ternary(%y, true {
+        %a = cir.call @gb() : () -> !cir.bool
+        cir.yield %a : !cir.bool
+      }, false {
+        %a = cir.call @gb() : () -> !cir.bool
+        cir.yield %a : !cir.bool
+      }) : (!cir.bool) -> !cir.bool
+      cir.yield %n : !cir.bool
+    } else {
+      %u = cir.const #cir.undef : !cir.bool
+      cir.yield %u : !cir.bool
+    }
+    %n1 = cir.unary(not, %b) : !cir.bool, !cir.bool
+    %nn = cir.unary(not, %n1) : !cir.bool, !cir.bool
+    cir.call @useb(%nn) : (!cir.bool) -> ()
+    %t = cir.ternary(%y, true {
+      %ten = cir.const #cir.int<10> : !s32i
+      cir.yield %ten : !s32i
+    }, false {
+      %m = cir.ternary(%c, true {
+        %p = cir.call @g() : () -> !s32i
+        cir.yield %p : !s32i
+      }, false {
+        %q = cir.call @g() : () -> !s32i
+        cir.yield %q : !s32i
+      }) : (!cir.bool) -> !s32i
+      cir.yield %m : !s32i
+    }) : (!cir.bool) -> !s32i
+    %im = cir.call @g() : () -> !s32i
+    %z = cir.complex.create %t, %im : !s32i -> !cir.complex<!s32i>
+    %re = cir.complex.real %z : !cir.complex<!s32i> -> !s32i
+    cir.call @use(%re) : (!s32i) -> ()
+    cir.return
+  }
+
+  // A cir.try without handlers has handler regions without blocks, which
+  // the dead-code analysis cannot enter: the function is left alone.
+  // CHECK-LABEL: cir.func @try_without_handlers(
+  // CHECK:         cir.if
+  // REMARK: remark: not simplified: control flow at cir.try
+  cir.func @try_without_handlers(%arg0: !s32i) {
+    %t = cir.const #true
+    cir.if %t {
+      cir.call @use(%arg0) : (!s32i) -> ()
+    }
+    "cir.try"() ({
+      cir.call exception @use(%arg0) : (!s32i) -> ()
+      cir.yield
+    }, {
+    }, {
+    }) : () -> ()
+    cir.return
+  }
+
+  // A function with a goto is left alone.
+  // CHECK-LABEL: cir.func @has_goto(
+  // REMARK: remark: not simplified: control flow at cir.goto
+  // CHECK:         cir.if
+  // CHECK:         cir.goto "out"
+  cir.func @has_goto(%arg0: !s32i) {
+    %t = cir.const #true
+    cir.if %t {
+      cir.call @use(%arg0) : (!s32i) -> ()
+    }
+    cir.goto "out"
+  ^bb1:
+    cir.label "out"
+    cir.return
+  }
+}
+
+// STATS: StructuredSCCP
+// STATS-DAG: (S) 3 blocks-erased
+// STATS-DAG: (S) 2 branches-folded
+// STATS-DAG: (S) 7 ifs-folded
+// STATS-DAG: (S) 2 loops-erased
+// STATS-DAG: (S) 2 loops-unwrapped
+// STATS-DAG: (S) 2 skipped-functions
+// STATS-DAG: (S) 27 solver-free-rounds
+// STATS-DAG: (S) 1 ternaries-folded
+// STATS-DAG: (S) 17 values-replaced
+
+// SOLVER: StructuredSCCP
+// SOLVER-DAG: (S) 0 solver-free-rounds
+// SOLVER-DAG: (S) 17 values-replaced

@@ -1,0 +1,14 @@
+// RUN: not cir-opt %s --mlir-very-unsafe-disable-verifier-on-parsing \
+// RUN:   --verify-each=0 -cir-goto-solver -o /dev/null 2>&1 | FileCheck %s
+//
+// A goto whose label an earlier pass lost is a compile error, not a failed
+// assertion or, without assertions, a read past the end of the label map.
+// The verifier rejects such a goto, so the input skips it.
+
+cir.func @missing_label() {
+  cir.goto "missing"
+^bb1:
+  cir.return
+}
+
+// CHECK: error: 'cir.goto' op goto label not found: missing

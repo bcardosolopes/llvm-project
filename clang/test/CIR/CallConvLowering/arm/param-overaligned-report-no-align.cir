@@ -1,0 +1,29 @@
+// RUN: cir-translate --cir-to-llvmir -cir-call-conv-report-moved-loads %s \
+// RUN:   -o /dev/null 2>&1 | FileCheck %s
+
+// The report line for a parameter local kept because of its alignment,
+// when the local has no alignment attribute: its alignment is its type's
+// ABI alignment from the data layout (8), above the 4 that the record's
+// layout facts give the byval memory.
+
+// CHECK: CIROVERALIGN	noAlignAttr	!cir.record<struct "W" {{.*}}>	8	4{{$}}
+
+!s64i = !cir.int<s, 64>
+!rec_W = !cir.record<struct "W" {!s64i, !cir.array<!s64i x 9>}>
+module attributes {cir.triple = "armv7a-unknown-linux-android26",
+                   cir.stage = "cir-prepare",
+                   cir.target_abi = "aapcs-linux",
+                   cir.record_layout = {W = array<i64: 640, 32, 32, 0, 0>},
+                   dlti.dl_spec = #dlti.dl_spec<i64 = dense<[64, 128]> : vector<2xi64>,
+                                                "dlti.endianness" = "little">} {
+  cir.func @noAlignAttr(%arg0: !rec_W) {
+    %0 = cir.alloca !rec_W, !cir.ptr<!rec_W>, ["u", init]
+    cir.store %arg0, %0 : !rec_W, !cir.ptr<!rec_W>
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_W> -> !cir.ptr<!s64i>
+    %2 = cir.const #cir.int<5> : !s64i
+    cir.store %2, %1 : !s64i, !cir.ptr<!s64i>
+    cir.call @sinkW(%arg0) : (!rec_W) -> ()
+    cir.return
+  }
+  cir.func private @sinkW(!rec_W)
+}

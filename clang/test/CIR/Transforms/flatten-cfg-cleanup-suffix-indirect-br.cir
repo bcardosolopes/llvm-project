@@ -1,0 +1,85 @@
+// RUN: cir-opt --cir-flatten-cfg %s -o - | FileCheck %s
+
+// cir-flatten-cfg shares the common end of cleanup-only landing pads. A unit
+// of the shared end can take more than one block, and each edge that leaves
+// it for the next shared block hands the exception pair on through its
+// successor operands. Here the shared unit leaves through a `cir.indirect_br`:
+// its edge to the next shared block takes the pair as well as the branch to
+// it from the other block of the unit.
+
+// CHECK-LABEL: cir.func @share_indirect_br(
+// CHECK:         %[[E0:[a-z_0-9]+]], %[[T0:[a-z_0-9]+]] = cir.eh.inflight_exception cleanup
+// CHECK-NEXT:    cir.call @_ZN1SD1Ev(%arg2)
+// CHECK-NEXT:    cir.br ^[[SHARED:bb[0-9]+]](%[[E0]], %[[T0]] : !cir.ptr<!void>, !u32i)
+// CHECK:         %[[E1:[a-z_0-9]+]], %[[T1:[a-z_0-9]+]] = cir.eh.inflight_exception cleanup
+// CHECK-NEXT:    cir.br ^[[SHARED]](%[[E1]], %[[T1]] : !cir.ptr<!void>, !u32i)
+// CHECK-NEXT:  ^[[SHARED]](%[[E:[0-9]+]]: !cir.ptr<!void>, %[[T:[0-9]+]]: !u32i):
+// CHECK-NEXT:    cir.indirect_br %arg3 : !cir.ptr<!void>, [
+// CHECK-NEXT:    ^[[DTOR_B:bb[0-9]+]],
+// CHECK-NEXT:    ^[[TAIL:bb[0-9]+]](%[[E]], %[[T]] : !cir.ptr<!void>, !u32i)
+// CHECK-NEXT:    ]
+// CHECK-NEXT:  ^[[TAIL]](%[[E2:[0-9]+]]: !cir.ptr<!void>, %[[T2:[0-9]+]]: !u32i):
+// CHECK-NEXT:    cir.call @_ZN1SD1Ev(%arg0)
+// CHECK-NEXT:    cir.resume.flat %[[E2]], %[[T2]]
+// CHECK-NEXT:  ^[[DTOR_B]]:
+// CHECK-NEXT:    cir.call @_ZN1SD1Ev(%arg1)
+// CHECK-NEXT:    cir.br ^[[TAIL]](%[[E]], %[[T]] : !cir.ptr<!void>, !u32i)
+
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!void = !cir.void
+!rec_S = !cir.record<struct "S" {!s32i}>
+module {
+  cir.func private @__gxx_personality_v0(...) -> !s32i
+  cir.func private @may_throw()
+  cir.func private @_ZN1SD1Ev(!cir.ptr<!rec_S>)
+
+  cir.func @share_indirect_br(%a: !cir.ptr<!rec_S>, %b: !cir.ptr<!rec_S>, %c: !cir.ptr<!rec_S>, %addr: !cir.ptr<!void>) personality(@__gxx_personality_v0) {
+    cir.try synthetic cleanup {
+      cir.call exception @may_throw() : () -> () cleanup {
+        cir.call @_ZN1SD1Ev(%c) nothrow : (!cir.ptr<!rec_S>) -> ()
+        cir.scope {
+          cir.br ^bb1
+        ^bb1:
+          cir.indirect_br %addr : !cir.ptr<!void>, [
+          ^bb2,
+          ^bb3
+          ]
+        ^bb2:
+          cir.call @_ZN1SD1Ev(%b) nothrow : (!cir.ptr<!rec_S>) -> ()
+          cir.br ^bb3
+        ^bb3:
+          cir.yield
+        }
+        cir.call @_ZN1SD1Ev(%a) nothrow : (!cir.ptr<!rec_S>) -> ()
+        cir.yield
+      }
+      cir.yield
+    } unwind {
+      cir.resume
+    }
+    cir.try synthetic cleanup {
+      cir.call exception @may_throw() : () -> () cleanup {
+        cir.scope {
+          cir.br ^bb1
+        ^bb1:
+          cir.indirect_br %addr : !cir.ptr<!void>, [
+          ^bb2,
+          ^bb3
+          ]
+        ^bb2:
+          cir.call @_ZN1SD1Ev(%b) nothrow : (!cir.ptr<!rec_S>) -> ()
+          cir.br ^bb3
+        ^bb3:
+          cir.yield
+        }
+        cir.call @_ZN1SD1Ev(%a) nothrow : (!cir.ptr<!rec_S>) -> ()
+        cir.yield
+      }
+      cir.yield
+    } unwind {
+      cir.resume
+    }
+    cir.return
+  }
+}

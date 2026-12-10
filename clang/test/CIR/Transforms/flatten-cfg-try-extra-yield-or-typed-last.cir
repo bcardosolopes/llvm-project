@@ -1,0 +1,159 @@
+// RUN: cir-opt --cir-flatten-cfg %s -split-input-file -verify-diagnostics -o /dev/null
+// RUN: not cir-opt --cir-flatten-cfg %s -split-input-file -o /dev/null 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=FAIL
+
+// CIRGen ends each catch handler in one `cir.yield` and ends each try with a
+// catch-all or unwind handler. Hand-written CIR that yields more than once
+// from a typed, catch-all, forwarding or dead ObjC catch handler, or whose
+// try ends with a typed handler, failed an assertion in cir-flatten-cfg. A
+// build without assertions left a `cir.yield` or a dispatch block without a
+// terminator in the output. cir-flatten-cfg now reports each as an error and
+// fails.
+
+// The pass fails (not a crash) and reports each try.
+// FAIL-COUNT-5: error: 'cir.try' op has a
+
+// A typed handler that yields twice.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+module {
+  cir.global "private" constant external @_ZTIi : !cir.ptr<!u8i>
+  cir.func private @use(!s32i)
+  cir.func @type_two_yields(%x: !s32i, %b: !cir.bool) {
+    cir.scope {
+      // expected-error @+1 {{'cir.try' op has a catch handler with more than one 'cir.yield'}}
+      cir.try {
+        cir.call exception @use(%x) : (!s32i) -> ()
+        cir.yield
+      } catch [type #cir.global_view<@_ZTIi> : !cir.ptr<!u8i>] {
+        %0 = cir.catch_param : !cir.ptr<!void>
+        cir.brcond %b ^bb1, ^bb2
+      ^bb1:
+        cir.yield
+      ^bb2:
+        cir.yield
+      } unwind {
+        cir.resume
+      }
+    }
+    cir.return
+  }
+}
+
+// -----
+
+// A catch-all that yields twice.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+module {
+  cir.global "private" constant external @_ZTIi : !cir.ptr<!u8i>
+  cir.func private @use(!s32i)
+  cir.func @all_two_yields(%x: !s32i, %b: !cir.bool) {
+    cir.scope {
+      // expected-error @+1 {{'cir.try' op has a catch handler with more than one 'cir.yield'}}
+      cir.try {
+        cir.call exception @use(%x) : (!s32i) -> ()
+        cir.yield
+      } catch all {
+        %0 = cir.catch_param : !cir.ptr<!void>
+        cir.brcond %b ^bb1, ^bb2
+      ^bb1:
+        cir.yield
+      ^bb2:
+        cir.yield
+      }
+    }
+    cir.return
+  }
+}
+
+// -----
+
+// A forwarding catch-all, without a `cir.catch_param`, that yields twice.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+module {
+  cir.global "private" constant external @_ZTIi : !cir.ptr<!u8i>
+  cir.func private @use(!s32i)
+  cir.func @forward_two_yields(%x: !s32i, %b: !cir.bool) {
+    cir.scope {
+      // expected-error @+1 {{'cir.try' op has a catch handler with more than one 'cir.yield'}}
+      cir.try {
+        cir.call exception @use(%x) : (!s32i) -> ()
+        cir.yield
+      } catch [type #cir.global_view<@_ZTIi> : !cir.ptr<!u8i>] {
+        %0 = cir.catch_param : !cir.ptr<!void>
+        cir.yield
+      } catch all {
+        cir.brcond %b ^bb1, ^bb2
+      ^bb1:
+        cir.yield
+      ^bb2:
+        cir.yield
+      }
+    }
+    cir.return
+  }
+}
+
+// -----
+
+// A dead ObjC catch that yields twice.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+module {
+  cir.global "private" constant external @_ZTIi : !cir.ptr<!u8i>
+  cir.func private @use(!s32i)
+  cir.func @dead_two_yields(%x: !s32i, %b: !cir.bool) {
+    cir.scope {
+      // expected-error @+1 {{'cir.try' op has a catch handler with more than one 'cir.yield'}}
+      cir.try {
+        cir.call @use(%x) nothrow : (!s32i) -> ()
+        cir.yield
+      } catch [type #cir.global_view<@_ZTIi> : !cir.ptr<!u8i>] {
+        %0 = cir.catch_param : !cir.ptr<!void>
+        cir.brcond %b ^bb1, ^bb2
+      ^bb1:
+        cir.yield
+      ^bb2:
+        cir.yield
+      } unwind {
+        cir.resume
+      } {cir.objc_dead_catches}
+    }
+    cir.return
+  }
+}
+
+// -----
+
+// A try whose last handler is typed.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+module {
+  cir.global "private" constant external @_ZTIi : !cir.ptr<!u8i>
+  cir.func private @use(!s32i)
+  cir.func @typed_last(%x: !s32i) {
+    cir.scope {
+      // expected-error @+1 {{'cir.try' op has a typed last handler and no catch-all or unwind handler}}
+      cir.try {
+        cir.call exception @use(%x) : (!s32i) -> ()
+        cir.yield
+      } catch [type #cir.global_view<@_ZTIi> : !cir.ptr<!u8i>] {
+        %0 = cir.catch_param : !cir.ptr<!void>
+        cir.yield
+      }
+    }
+    cir.return
+  }
+}

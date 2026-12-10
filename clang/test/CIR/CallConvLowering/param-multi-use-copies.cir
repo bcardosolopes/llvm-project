@@ -1,0 +1,69 @@
+// RUN: cir-opt %s --split-input-file -cir-call-conv-lowering -o - \
+// RUN:   | cir-translate --split-input-file --cir-to-llvmir -o %t.ll
+// RUN: FileCheck %s < %t.ll
+
+// A record parameter that no local takes over, stored into two members of
+// `this` (`Context(Config c) : config_(c), features_(c)`). Nothing writes
+// the parameter's slot after the prolog, so each store copies from the slot
+// with a memcpy, as classic CodeGen does, and nothing loads the whole
+// record: LLVM would split such a load and its stores into one access per
+// member.
+
+!s32i = !cir.int<s, 32>
+!rec_Cfg = !cir.record<struct "Cfg" {!cir.array<!s32i x 25>}>
+!rec_Features = !cir.record<struct "Features" {!rec_Cfg, !s32i}>
+!rec_Context = !cir.record<struct "Context" {!rec_Cfg, !rec_Features}>
+module attributes {cir.triple = "aarch64-unknown-linux-android26",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  // Passed in memory the callee owns.
+  // CHECK-LABEL: define void @context(ptr {{.*}}%0, ptr dead_on_return noundef %1)
+  // CHECK: %[[S:[0-9]+]] = load ptr, ptr
+  // CHECK-NOT: load %struct.Cfg
+  // CHECK: %[[A:.*]] = getelementptr inbounds nuw %struct.Context, ptr %{{.*}}, i32 0, i32 0
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 4 %[[A]], ptr align 4 %[[S]], i64 100, i1 false)
+  // CHECK: %[[F:.*]] = getelementptr inbounds nuw %struct.Features, ptr %{{.*}}, i32 0, i32 0
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 4 %[[F]], ptr align 4 %[[S]], i64 100, i1 false)
+  // CHECK-NOT: load %struct.Cfg
+  // CHECK: ret void
+  cir.func @context(%arg0: !cir.ptr<!rec_Context>, %arg1: !rec_Cfg) {
+    %0 = cir.alloca !cir.ptr<!rec_Context>, !cir.ptr<!cir.ptr<!rec_Context>>, ["this", init] {alignment = 8 : i64}
+    cir.store %arg0, %0 : !cir.ptr<!rec_Context>, !cir.ptr<!cir.ptr<!rec_Context>>
+    %1 = cir.load %0 : !cir.ptr<!cir.ptr<!rec_Context>>, !cir.ptr<!rec_Context>
+    %2 = cir.get_member %1[0] {name = "config_"} : !cir.ptr<!rec_Context> -> !cir.ptr<!rec_Cfg>
+    cir.store %arg1, %2 : !rec_Cfg, !cir.ptr<!rec_Cfg>
+    %3 = cir.get_member %1[1] {name = "features_"} : !cir.ptr<!rec_Context> -> !cir.ptr<!rec_Features>
+    %4 = cir.get_member %3[0] {name = "config"} : !cir.ptr<!rec_Features> -> !cir.ptr<!rec_Cfg>
+    cir.store %arg1, %4 : !rec_Cfg, !cir.ptr<!rec_Cfg>
+    cir.return
+  }
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+!rec_Cfg = !cir.record<struct "Cfg" {!cir.array<!s32i x 25>}>
+!rec_Features = !cir.record<struct "Features" {!rec_Cfg, !s32i}>
+!rec_Context = !cir.record<struct "Context" {!rec_Cfg, !rec_Features}>
+module attributes {cir.triple = "armv7-none-linux-androideabi29",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  // Passed `byval`.
+  // CHECK-LABEL: define void @context(ptr {{.*}}%0, ptr noundef byval(%struct.Cfg) align 4 %1)
+  // CHECK-NOT: load %struct.Cfg
+  // CHECK: %[[A:.*]] = getelementptr inbounds nuw %struct.Context, ptr %{{.*}}, i32 0, i32 0
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 4 %[[A]], ptr align 4 %1, i64 100, i1 false)
+  // CHECK: %[[F:.*]] = getelementptr inbounds nuw %struct.Features, ptr %{{.*}}, i32 0, i32 0
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 4 %[[F]], ptr align 4 %1, i64 100, i1 false)
+  // CHECK-NOT: load %struct.Cfg
+  // CHECK: ret void
+  cir.func @context(%arg0: !cir.ptr<!rec_Context>, %arg1: !rec_Cfg) {
+    %0 = cir.alloca !cir.ptr<!rec_Context>, !cir.ptr<!cir.ptr<!rec_Context>>, ["this", init] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !cir.ptr<!rec_Context>, !cir.ptr<!cir.ptr<!rec_Context>>
+    %1 = cir.load %0 : !cir.ptr<!cir.ptr<!rec_Context>>, !cir.ptr<!rec_Context>
+    %2 = cir.get_member %1[0] {name = "config_"} : !cir.ptr<!rec_Context> -> !cir.ptr<!rec_Cfg>
+    cir.store %arg1, %2 : !rec_Cfg, !cir.ptr<!rec_Cfg>
+    %3 = cir.get_member %1[1] {name = "features_"} : !cir.ptr<!rec_Context> -> !cir.ptr<!rec_Features>
+    %4 = cir.get_member %3[0] {name = "config"} : !cir.ptr<!rec_Features> -> !cir.ptr<!rec_Cfg>
+    cir.store %arg1, %4 : !rec_Cfg, !cir.ptr<!rec_Cfg>
+    cir.return
+  }
+}

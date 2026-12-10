@@ -485,6 +485,16 @@ define void @atomic_rmw(ptr %ptr1, i32 %val1, ptr %ptr2, float %val2) {
 
 ; // -----
 
+; compiler-rt's __atomic_fetch_add_16 and friends use 128-bit atomicrmw.
+; CHECK-LABEL: @atomic_rmw_i128
+define i128 @atomic_rmw_i128(ptr %ptr, i128 %val) {
+  ; CHECK:  llvm.atomicrmw add %{{.*}}, %{{.*}} seq_cst {alignment = 16 : i64} : !llvm.ptr, i128
+  %1 = atomicrmw add ptr %ptr, i128 %val seq_cst, align 16
+  ret i128 %1
+}
+
+; // -----
+
 ; CHECK-LABEL: @atomic_cmpxchg
 ; CHECK-SAME:  %[[PTR1:[a-zA-Z0-9]+]]
 ; CHECK-SAME:  %[[VAL1:[a-zA-Z0-9]+]]
@@ -694,6 +704,18 @@ define void @call_will_return() {
 ; CHECK: llvm.call @f() {will_return}
   call void @f() willreturn
   ret void
+}
+
+; // -----
+
+; CHECK: llvm.func @f()
+declare void @f()
+
+; CHECK-LABEL: @call_noreturn
+define void @call_noreturn() {
+; CHECK: llvm.call @f() {no_return}
+  call void @f() noreturn
+  unreachable
 }
 
 ; // -----

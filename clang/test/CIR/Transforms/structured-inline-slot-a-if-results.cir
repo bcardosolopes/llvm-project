@@ -1,0 +1,69 @@
+// RUN: cir-opt %s -cir-structured-inline='policy=slot-a remarks=true' \
+// RUN:   -o %t.cir 2>&1 | FileCheck %s --check-prefix=REMARK
+// RUN: FileCheck --input-file=%t.cir %s
+//
+// A nested return in a `cir.if` that yields values cannot become an exit of
+// the inlined body: the exit would end the region with a `cir.yield` that
+// gives none of the values the `cir.if` results need. Such an always_inline
+// callee stays a call; with no results, it is inlined.
+
+!s32i = !cir.int<s, 32>
+
+module {
+  cir.func always_inline linkonce_odr @ifResultsReturn(%c: !cir.bool, %a: !s32i) -> !s32i {
+    %r = cir.if %c -> !s32i {
+      cir.return %a : !s32i
+    } else {
+      %z = cir.const #cir.int<0> : !s32i
+      cir.yield %z : !s32i
+    }
+    cir.return %r : !s32i
+  }
+
+  // REMARK-DAG: remark: [CIR-PASS-MISSED:cir-structured-inline] kept ifResultsReturn: return in a region the inlined body cannot leave
+  // CHECK-LABEL: cir.func @callIfResults(
+  // CHECK: cir.call @ifResultsReturn(
+  cir.func @callIfResults(%c: !cir.bool, %a: !s32i) -> !s32i {
+    %r = cir.call @ifResultsReturn(%c, %a) : (!cir.bool, !s32i) -> !s32i
+    cir.return %r : !s32i
+  }
+
+  // A return in a scope inside such a `cir.if` stays a call too.
+  cir.func always_inline linkonce_odr @ifResultsScopeReturn(%c: !cir.bool, %a: !s32i) -> !s32i {
+    %r = cir.if %c -> !s32i {
+      cir.scope {
+        cir.return %a : !s32i
+      }
+      cir.yield %a : !s32i
+    } else {
+      %z = cir.const #cir.int<0> : !s32i
+      cir.yield %z : !s32i
+    }
+    cir.return %r : !s32i
+  }
+
+  // REMARK-DAG: remark: [CIR-PASS-MISSED:cir-structured-inline] kept ifResultsScopeReturn: return in a region the inlined body cannot leave
+  // CHECK-LABEL: cir.func @callIfResultsScope(
+  // CHECK: cir.call @ifResultsScopeReturn(
+  cir.func @callIfResultsScope(%c: !cir.bool, %a: !s32i) -> !s32i {
+    %r = cir.call @ifResultsScopeReturn(%c, %a) : (!cir.bool, !s32i) -> !s32i
+    cir.return %r : !s32i
+  }
+
+  cir.func always_inline linkonce_odr @ifReturn(%c: !cir.bool, %a: !s32i) -> !s32i {
+    cir.if %c {
+      cir.return %a : !s32i
+    }
+    %z = cir.const #cir.int<0> : !s32i
+    cir.return %z : !s32i
+  }
+
+  // REMARK-DAG: remark: [CIR-PASS:cir-structured-inline] inlined ifReturn (always_inline)
+  // CHECK-LABEL: cir.func @callIf(
+  // CHECK-NOT: cir.call
+  // CHECK: cir.return
+  cir.func @callIf(%c: !cir.bool, %a: !s32i) -> !s32i {
+    %r = cir.call @ifReturn(%c, %a) : (!cir.bool, !s32i) -> !s32i
+    cir.return %r : !s32i
+  }
+}

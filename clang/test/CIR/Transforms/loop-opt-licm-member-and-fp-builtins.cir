@@ -1,0 +1,144 @@
+// RUN: cir-opt %s --cir-loop-opt="transforms=licm" | FileCheck %s
+//
+// Verifies `LoopAnalysis::isPureMathOrBitBuiltinOp`, `hasPoisonFastMathImpl`,
+// and `LoopOpt::stripPoisonFastMathImpl` hoist loop-invariant
+// `cir.extract_member`, `cir.insert_member`, `cir.exp10`, `cir.fmod`,
+// `cir.powi`, and `cir.ldexp` out of `cir.for` loops, strip `nnan`/`ninf`
+// fast-math flags from hoisted `cir.exp10`/`cir.fmod`, keep FP builtins inside
+// `strictfp` functions (while still hoisting `cir.extract_member`), and never
+// hoist a `noundef` call fed by an `nnan` `cir.fmod` out of a 0-trip loop.
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!f32 = !cir.float
+!pair = !cir.record<struct "Cfg" {!f32, !f32, !s32i}>
+
+module {
+  cir.func private @pure_noundef(!f32 {cir.noundef}) -> !f32 extra(#cir<extra({memory = array<i32: 0, 0, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>)
+
+  // 1. Positive: `extract_member` -> `insert_member` -> `exp10` / `fmod` /
+  //    `powi` / `ldexp` chain hoists out of `cir.for`, stripping `nnan`/`ninf`!
+  // CHECK-LABEL: cir.func dso_local @pos_member_and_fp_builtins
+  // CHECK: cir.extract_member %arg0[0]
+  // CHECK: cir.extract_member %arg0[1]
+  // CHECK: cir.extract_member %arg0[2]
+  // CHECK: cir.insert_member %arg0[0]
+  // CHECK: cir.exp10
+  // CHECK-NOT: nnan
+  // CHECK: cir.fmod
+  // CHECK-NOT: nnan
+  // CHECK: cir.powi
+  // CHECK: cir.ldexp
+  // CHECK: cir.for : cond
+  // CHECK-NOT: cir.extract_member
+  // CHECK-NOT: cir.insert_member
+  // CHECK-NOT: cir.exp10
+  // CHECK-NOT: cir.fmod
+  // CHECK-NOT: cir.powi
+  // CHECK-NOT: cir.ldexp
+  cir.func dso_local @pos_member_and_fp_builtins(%cfg: !pair, %dst: !cir.ptr<!f32>, %n: !s64i) {
+    %i = cir.alloca !s64i, !cir.ptr<!s64i>, ["i", init] {alignment = 8 : i64}
+    %c0 = cir.const #cir.int<0> : !s64i
+    cir.store %c0, %i : !s64i, !cir.ptr<!s64i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %cmp = cir.cmp(lt, %iv, %n) : !s64i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %a = cir.extract_member %cfg[0] : !pair -> !f32
+      %b = cir.extract_member %cfg[1] : !pair -> !f32
+      %k = cir.extract_member %cfg[2] : !pair -> !s32i
+      %u = cir.insert_member %cfg[0], %b : !pair, !f32
+      %a2 = cir.extract_member %u[0] : !pair -> !f32
+      %e = cir.exp10 %a nnan|ninf : !f32
+      %m = cir.fmod %a2, %b nnan : !f32
+      %pw = cir.powi %e, %k : (!f32, !s32i) -> !f32
+      %ld = cir.ldexp %m, %k : (!f32, !s32i) -> !f32
+      %sum = cir.binop(add, %pw, %ld) : !f32
+      %p = cir.ptr_stride %dst, %iv : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+      cir.store %sum, %p : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %c1 = cir.const #cir.int<1> : !s64i
+      %next = cir.binop(add, %iv, %c1) : !s64i
+      cir.store %next, %i : !s64i, !cir.ptr<!s64i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 2. Negative: under `strictfp`, FP builtins (`exp10`, `fmod`, `powi`,
+  //    `ldexp`) MUST stay inside `cir.for`!
+  // CHECK-LABEL: cir.func dso_local @neg_strictfp_builtins
+  // CHECK-NOT: cir.exp10
+  // CHECK-NOT: cir.fmod
+  // CHECK-NOT: cir.powi
+  // CHECK-NOT: cir.ldexp
+  // CHECK: cir.for : cond
+  // CHECK: cir.exp10
+  // CHECK: cir.fmod
+  // CHECK: cir.powi
+  // CHECK: cir.ldexp
+  cir.func dso_local @neg_strictfp_builtins(%cfg: !pair, %dst: !cir.ptr<!f32>, %n: !s64i) extra(#cir<extra({strictfp})>) {
+    %i = cir.alloca !s64i, !cir.ptr<!s64i>, ["i", init] {alignment = 8 : i64}
+    %c0 = cir.const #cir.int<0> : !s64i
+    cir.store %c0, %i : !s64i, !cir.ptr<!s64i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %cmp = cir.cmp(lt, %iv, %n) : !s64i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %a = cir.extract_member %cfg[0] : !pair -> !f32
+      %b = cir.extract_member %cfg[1] : !pair -> !f32
+      %k = cir.extract_member %cfg[2] : !pair -> !s32i
+      %e = cir.exp10 %a : !f32
+      %m = cir.fmod %e, %b : !f32
+      %pw = cir.powi %m, %k : (!f32, !s32i) -> !f32
+      %ld = cir.ldexp %pw, %k : (!f32, !s32i) -> !f32
+      %p = cir.ptr_stride %dst, %iv : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+      cir.store %ld, %p : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %c1 = cir.const #cir.int<1> : !s64i
+      %next = cir.binop(add, %iv, %c1) : !s64i
+      cir.store %next, %i : !s64i, !cir.ptr<!s64i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 3. Negative: `nnan` `cir.fmod` feeding a `noundef` call MUST NOT allow
+  //    speculative hoisting of the `noundef` call out of a 0-trip loop!
+  // CHECK-LABEL: cir.func dso_local @neg_nnan_fmod_noundef_call
+  // CHECK-NOT: cir.call @pure_noundef
+  // CHECK: cir.for : cond
+  // CHECK: cir.call @pure_noundef
+  cir.func dso_local @neg_nnan_fmod_noundef_call(%x: !f32 {cir.noundef}, %y: !f32 {cir.noundef}, %dst: !cir.ptr<!f32>, %n: !s64i) {
+    %i = cir.alloca !s64i, !cir.ptr<!s64i>, ["i", init] {alignment = 8 : i64}
+    %c0 = cir.const #cir.int<0> : !s64i
+    cir.store %c0, %i : !s64i, !cir.ptr<!s64i>
+    %m = cir.fmod %x, %y nnan : !f32
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %cmp = cir.cmp(lt, %iv, %n) : !s64i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %r = cir.call @pure_noundef(%m) : (!f32) -> !f32
+      %p = cir.ptr_stride %dst, %iv : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+      cir.store %r, %p : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s64i>, !s64i
+      %c1 = cir.const #cir.int<1> : !s64i
+      %next = cir.binop(add, %iv, %c1) : !s64i
+      cir.store %next, %i : !s64i, !cir.ptr<!s64i>
+      cir.yield
+    }
+    cir.return
+  }
+}

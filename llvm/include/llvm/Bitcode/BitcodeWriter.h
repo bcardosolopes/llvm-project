@@ -15,6 +15,7 @@
 
 #include "llvm/ADT/StringRef.h"
 #include "llvm/IR/ModuleSummaryIndex.h"
+#include "llvm/IR/UseListOrder.h"
 #include "llvm/MC/StringTableBuilder.h"
 #include "llvm/Support/Allocator.h"
 #include "llvm/Support/Compiler.h"
@@ -134,6 +135,32 @@ LLVM_ABI void WriteBitcodeToFile(const Module &M, raw_ostream &Out,
                                  const ModuleSummaryIndex *Index = nullptr,
                                  bool GenerateHash = false,
                                  ModuleHash *ModHash = nullptr);
+
+/// Sorts the use list of every value of \p M into the order the bitcode reader
+/// gives it when it reads \p M written without use-list order. Writing \p M
+/// with use-list order afterwards records only the orders changed in between,
+/// and reads back the same as writing it without use-list order would.
+LLVM_ABI void sortUseListsAsBitcodeReaderWould(Module &M);
+
+/// While one lives, a module this thread writes with use-list order takes
+/// \p Orders (UseListOrder.h: a record per value whose order is not the
+/// reader's, the last function's first, those of no function at the bottom)
+/// instead of the orders the writer reads off the module's use lists. A
+/// caller that knows the orders it wants, relative to the reader's, needs
+/// neither sortUseListsAsBitcodeReaderWould nor the writer's prediction.
+/// The first write consumes (moves out of) \p Orders: install one per write.
+class LLVM_ABI ExplicitUseListOrders {
+public:
+  explicit ExplicitUseListOrders(std::vector<UseListOrder> &Orders);
+  ~ExplicitUseListOrders();
+  ExplicitUseListOrders(const ExplicitUseListOrders &) = delete;
+  ExplicitUseListOrders &operator=(const ExplicitUseListOrders &) = delete;
+  /// The innermost living one's orders, or null.
+  static std::vector<UseListOrder> *current();
+
+private:
+  std::vector<UseListOrder> *Previous;
+};
 
 /// Write the specified thin link bitcode file (i.e., the minimized bitcode
 /// file) to the given raw output stream, where it will be written in a new

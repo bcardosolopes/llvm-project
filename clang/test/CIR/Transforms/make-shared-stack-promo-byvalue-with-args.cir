@@ -1,0 +1,68 @@
+// RUN: cir-opt %s -cir-make-shared-stack-promo -o %t.cir
+// RUN: FileCheck %s --check-prefix=CIR < %t.cir
+//
+// Regression (Bug 2): a make_shared call may have BOTH operands (constructor
+// arguments) AND a non-void result (the shared_ptr returned by value).  This
+// hybrid shape arises in real code (e.g. RocksDB charged_cache.cc, gRPC
+// ev_poll_posix.cc) after earlier CIR/ABI lowering passes.
+//
+// The original code dispatched on `getNumOperands() > 0` to choose the sret
+// path, which mis-identified operand 0 as the destination alloca (it was
+// actually the first constructor argument).  The pass would then erase the
+// call without ever cleaning up the cir.store of the result, leaving a
+// dangling SSA reference and crashing with:
+//   'cir.call' op operation destroyed but still has uses
+//   note: - use: "cir.store"(<<UNKNOWN SSA VALUE>>, ...)
+//
+// Expected behavior: dispatch on `getNumResults() > 0` first, take the
+// by-value path, and either successfully promote OR conservatively bail
+// out -- but NEVER produce dangling uses.
+//
+// In this test the pass now refuses: without the AST on its functions, this
+// CIR does not say that the destructor it calls is std::shared_ptr's, and the
+// constructor argument is passed by value, not as a reference. Either way the
+// call and its result store stay, with no dangling use.
+
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+!voidptr = !cir.ptr<!void>
+!widget = !cir.record<struct "Widget" {!s32i, !s32i, !s32i}>
+!widgetptr = !cir.ptr<!widget>
+!shared_ptr_widget = !cir.record<struct "std::shared_ptr<Widget>" {!cir.ptr<!widget>, !cir.ptr<!u8i>}>
+
+module {
+  cir.func private @_Znwm(!u64i) -> !voidptr
+
+  // make_shared<Widget>(int) -- accepts a constructor argument AND
+  // returns shared_ptr<Widget> by value.  This is the hybrid shape that
+  // tripped Bug 2.
+  cir.func linkonce_odr @_ZSt11make_sharedI6WidgetJiEESt10shared_ptrIT_EDpOT0_(%arg0: !s32i) -> !shared_ptr_widget {
+    %size = cir.const #cir.int<12> : !u64i
+    %raw = cir.call @_Znwm(%size) : (!u64i) -> !voidptr
+    %typed = cir.cast bitcast %raw : !voidptr -> !widgetptr
+    %sp = cir.alloca !shared_ptr_widget, !cir.ptr<!shared_ptr_widget>, ["retval"] {alignment = 8 : i64}
+    %val = cir.load %sp : !cir.ptr<!shared_ptr_widget>, !shared_ptr_widget
+    cir.return %val : !shared_ptr_widget
+  }
+
+  cir.func @_ZNSt10shared_ptrI6WidgetED2Ev(%this: !cir.ptr<!shared_ptr_widget>) {
+    cir.return
+  }
+
+  cir.func @test_byvalue_with_args() {
+    %sp = cir.alloca !shared_ptr_widget, !cir.ptr<!shared_ptr_widget>, ["p"] {alignment = 8 : i64}
+    %arg = cir.const #cir.int<42> : !s32i
+    // Hybrid: 1 operand (constructor arg), 1 result (shared_ptr by value).
+    %result = cir.call @_ZSt11make_sharedI6WidgetJiEESt10shared_ptrIT_EDpOT0_(%arg) : (!s32i) -> !shared_ptr_widget
+    cir.store %result, %sp : !shared_ptr_widget, !cir.ptr<!shared_ptr_widget>
+    cir.call @_ZNSt10shared_ptrI6WidgetED2Ev(%sp) : (!cir.ptr<!shared_ptr_widget>) -> ()
+    cir.return
+  }
+}
+
+// CIR: cir.func @test_byvalue_with_args
+// CIR-NOT: __make_shared_promoted
+// CIR: cir.call @_ZSt11make_sharedI6WidgetJiE
+// CIR: cir.return

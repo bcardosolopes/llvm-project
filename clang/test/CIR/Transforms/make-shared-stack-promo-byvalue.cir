@@ -1,0 +1,54 @@
+// RUN: cir-opt %s -cir-make-shared-stack-promo -o %t.cir 2>&1 | FileCheck %s --check-prefix=REMARK
+// RUN: FileCheck %s --check-prefix=CIR < %t.cir
+//
+// Test: by-value return from make_shared (pre-CallConvLowering form).
+// When the CIR pipeline has not yet lowered calling conventions, make_shared
+// returns the shared_ptr struct by value.  The pass must find the alloca
+// that receives the result via cir.store and run the escape analysis on it.
+//
+// Without the AST on its functions, this CIR names neither T (make_shared's
+// template argument) nor the shared_ptr destructor and accessors, so the pass
+// refuses it before its escape analysis. The transform and the escape
+// analysis are tested from C++ in make-shared-stack-promo-construction.cpp.
+
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+!voidptr = !cir.ptr<!void>
+!widget = !cir.record<struct "Widget" {!s32i, !s32i, !s32i}>
+!widgetptr = !cir.ptr<!widget>
+!shared_ptr_widget = !cir.record<struct "std::shared_ptr<Widget>" {!cir.ptr<!widget>, !cir.ptr<!u8i>}>
+
+module {
+  cir.func private @_Znwm(!u64i) -> !voidptr
+
+  // make_shared returning by value
+  cir.func linkonce_odr @_ZSt11make_sharedI6WidgetJEESt10shared_ptrIT_EDpOT0_() -> !shared_ptr_widget {
+    %size = cir.const #cir.int<12> : !u64i
+    %raw = cir.call @_Znwm(%size) : (!u64i) -> !voidptr
+    %typed = cir.cast bitcast %raw : !voidptr -> !widgetptr
+    %sp = cir.alloca !shared_ptr_widget, !cir.ptr<!shared_ptr_widget>, ["retval"] {alignment = 8 : i64}
+    %val = cir.load %sp : !cir.ptr<!shared_ptr_widget>, !shared_ptr_widget
+    cir.return %val : !shared_ptr_widget
+  }
+
+  cir.func @_ZNSt10shared_ptrI6WidgetED2Ev(%this: !cir.ptr<!shared_ptr_widget>) {
+    cir.return
+  }
+
+  cir.func @test_by_value() {
+    %sp = cir.alloca !shared_ptr_widget, !cir.ptr<!shared_ptr_widget>, ["p"] {alignment = 8 : i64}
+    %result = cir.call @_ZSt11make_sharedI6WidgetJEESt10shared_ptrIT_EDpOT0_() : () -> !shared_ptr_widget
+    cir.store %result, %sp : !shared_ptr_widget, !cir.ptr<!shared_ptr_widget>
+    cir.call @_ZNSt10shared_ptrI6WidgetED2Ev(%sp) : (!cir.ptr<!shared_ptr_widget>) -> ()
+    cir.return
+  }
+}
+
+// REMARK: [CIR-PASS-MISSED:cir-make-shared-stack-promo] cannot promote, constructing the managed object needs its constructor or allocator
+
+// CIR: cir.func @test_by_value
+// CIR-NOT: __make_shared_promoted
+// CIR: cir.call @_ZSt11make_shared
+// CIR: cir.call @_ZNSt10shared_ptrI6WidgetED2Ev

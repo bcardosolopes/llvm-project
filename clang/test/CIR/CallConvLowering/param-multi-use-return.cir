@@ -1,0 +1,132 @@
+// RUN: split-file %s %t
+// RUN: cir-opt %t/aarch64.cir -cir-call-conv-lowering -o - \
+// RUN:   | cir-translate --cir-to-llvmir -o %t/aarch64.ll
+// RUN: opt -passes=verify -disable-output %t/aarch64.ll
+// RUN: FileCheck %s --check-prefix=A64 < %t/aarch64.ll
+// RUN: cir-opt %t/armv7.cir -cir-call-conv-lowering -o - \
+// RUN:   | cir-translate --cir-to-llvmir -o %t/armv7.ll
+// RUN: opt -passes=verify -disable-output %t/armv7.ll
+// RUN: FileCheck %s --check-prefix=ARM < %t/armv7.ll
+// RUN: cir-opt %t/x86_64.cir -cir-call-conv-lowering -o - \
+// RUN:   | cir-translate --cir-to-llvmir -o %t/x86_64.ll
+// RUN: opt -passes=verify -disable-output %t/x86_64.ll
+// RUN: FileCheck %s --check-prefix=X64 < %t/x86_64.ll
+
+// A record parameter returned as it was passed (`cir.return %arg0`) while
+// its own local is written. The return takes the value the caller passed:
+// CallConvLowering coerces it from the entry value's own local, not from the
+// parameter's slot, which `x.a = 5` writes. On armv7 that local becomes the
+// sret memory, filled at entry; the write stays in the slot. A 3-byte record
+// also stored into `__retval` keeps that store and gives valid IR.
+
+// A64-LABEL: define [2 x i64] @retDirect([2 x i64] %0)
+// A64: store [2 x i64] %0, ptr %[[P:.*]], align
+// A64-NEXT: %[[F:.*]] = load %struct.L, ptr %[[P]]
+// A64-NEXT: %[[E:.*]] = alloca %struct.L
+// A64-NEXT: store %struct.L %[[F]], ptr %[[E]]
+// A64: store i64 5, ptr
+// A64-NEXT: %[[R:.*]] = load [2 x i64], ptr %[[E]]
+// A64-NEXT: ret [2 x i64] %[[R]]
+
+// A64-LABEL: define i24 @retC3(i64 %0)
+// A64: %[[F:.*]] = load %struct.C3, ptr %[[P:.*]], align 4
+// A64-NEXT: %[[E:.*]] = alloca %struct.C3
+// A64-NEXT: store %struct.C3 %[[F]], ptr %[[E]]
+// A64: store i8 5, ptr
+// A64: call void @llvm.memcpy.p0.p0.i64(ptr {{.*}}%[[T:.*]], ptr {{.*}}%[[E]], i64 3, i1 false)
+// A64-NEXT: %[[R:.*]] = load i24, ptr %[[T]]
+// A64-NEXT: ret i24 %[[R]]
+
+// ARM-LABEL: define void @retSret(ptr {{.*}}sret(%struct.Big) align 8 %0, [3 x i64] %1)
+// ARM: store [3 x i64] %1, ptr %[[P:.*]], align
+// ARM-NEXT: %[[F:.*]] = load %struct.Big, ptr %[[P]]
+// ARM-NEXT: store %struct.Big %[[F]], ptr %0
+// ARM-NEXT: %[[M:.*]] = getelementptr inbounds nuw %struct.Big, ptr %[[P]], i32 0, i32 0
+// ARM-NEXT: store i64 5, ptr %[[M]]
+// ARM-NEXT: ret void
+
+// X64-LABEL: define { i64, i64 } @retPair(i64 %0, i64 %1)
+// X64: %[[F:.*]] = load %struct.L, ptr %[[P:.*]], align
+// X64-NEXT: %[[E:.*]] = alloca %struct.L
+// X64-NEXT: store %struct.L %[[F]], ptr %[[E]]
+// X64: store i64 5, ptr
+// X64-NEXT: %[[R:.*]] = load { i64, i64 }, ptr %[[E]]
+// X64-NEXT: ret { i64, i64 } %[[R]]
+
+// X64-LABEL: define i24 @retC3(i24 %0)
+// X64: %[[F:.*]] = load %struct.C3, ptr %[[P:.*]], align 4
+// X64-NEXT: %[[E:.*]] = alloca %struct.C3
+// X64-NEXT: store %struct.C3 %[[F]], ptr %[[E]]
+// X64: store i8 5, ptr
+// X64: call void @llvm.memcpy.p0.p0.i64(ptr {{.*}}%[[T:.*]], ptr {{.*}}%[[E]], i64 3, i1 false)
+// X64-NEXT: %[[R:.*]] = load i24, ptr %[[T]]
+// X64-NEXT: ret i24 %[[R]]
+
+//--- aarch64.cir
+!s8i = !cir.int<s, 8>
+!s64i = !cir.int<s, 64>
+!rec_L = !cir.record<struct "L" {!s64i, !s64i}>
+!rec_C3 = !cir.record<struct "C3" {!s8i, !s8i, !s8i}>
+module attributes {cir.triple = "aarch64-unknown-linux-android26",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func @retDirect(%arg0: !rec_L) -> !rec_L {
+    %0 = cir.alloca !rec_L, !cir.ptr<!rec_L>, ["x", init] {alignment = 8 : i64}
+    cir.store %arg0, %0 : !rec_L, !cir.ptr<!rec_L>
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_L> -> !cir.ptr<!s64i>
+    %2 = cir.const #cir.int<5> : !s64i
+    cir.store %2, %1 : !s64i, !cir.ptr<!s64i>
+    cir.return %arg0 : !rec_L
+  }
+  cir.func @retC3(%arg0: !rec_C3) -> !rec_C3 {
+    %0 = cir.alloca !rec_C3, !cir.ptr<!rec_C3>, ["x", init] {alignment = 1 : i64}
+    %1 = cir.alloca !rec_C3, !cir.ptr<!rec_C3>, ["__retval", init, return_slot] {alignment = 1 : i64}
+    cir.store %arg0, %0 : !rec_C3, !cir.ptr<!rec_C3>
+    cir.store %arg0, %1 : !rec_C3, !cir.ptr<!rec_C3>
+    %2 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_C3> -> !cir.ptr<!s8i>
+    %3 = cir.const #cir.int<5> : !s8i
+    cir.store %3, %2 : !s8i, !cir.ptr<!s8i>
+    cir.return %arg0 : !rec_C3
+  }
+}
+
+//--- armv7.cir
+!s64i = !cir.int<s, 64>
+!rec_Big = !cir.record<struct "Big" {!s64i, !s64i, !s64i}>
+module attributes {cir.triple = "armv7-none-linux-androideabi29",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func @retSret(%arg0: !rec_Big) -> !rec_Big {
+    %0 = cir.alloca !rec_Big, !cir.ptr<!rec_Big>, ["x", init] {alignment = 8 : i64}
+    cir.store %arg0, %0 : !rec_Big, !cir.ptr<!rec_Big>
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_Big> -> !cir.ptr<!s64i>
+    %2 = cir.const #cir.int<5> : !s64i
+    cir.store %2, %1 : !s64i, !cir.ptr<!s64i>
+    cir.return %arg0 : !rec_Big
+  }
+}
+
+//--- x86_64.cir
+!s8i = !cir.int<s, 8>
+!s64i = !cir.int<s, 64>
+!rec_L = !cir.record<struct "L" {!s64i, !s64i}>
+!rec_C3 = !cir.record<struct "C3" {!s8i, !s8i, !s8i}>
+module attributes {cir.triple = "x86_64-unknown-linux-gnu",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func @retPair(%arg0: !rec_L) -> !rec_L {
+    %0 = cir.alloca !rec_L, !cir.ptr<!rec_L>, ["x", init] {alignment = 8 : i64}
+    cir.store %arg0, %0 : !rec_L, !cir.ptr<!rec_L>
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_L> -> !cir.ptr<!s64i>
+    %2 = cir.const #cir.int<5> : !s64i
+    cir.store %2, %1 : !s64i, !cir.ptr<!s64i>
+    cir.return %arg0 : !rec_L
+  }
+  cir.func @retC3(%arg0: !rec_C3) -> !rec_C3 {
+    %0 = cir.alloca !rec_C3, !cir.ptr<!rec_C3>, ["x", init] {alignment = 1 : i64}
+    %1 = cir.alloca !rec_C3, !cir.ptr<!rec_C3>, ["__retval", init, return_slot] {alignment = 1 : i64}
+    cir.store %arg0, %0 : !rec_C3, !cir.ptr<!rec_C3>
+    cir.store %arg0, %1 : !rec_C3, !cir.ptr<!rec_C3>
+    %2 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_C3> -> !cir.ptr<!s8i>
+    %3 = cir.const #cir.int<5> : !s8i
+    cir.store %3, %2 : !s8i, !cir.ptr<!s8i>
+    cir.return %arg0 : !rec_C3
+  }
+}

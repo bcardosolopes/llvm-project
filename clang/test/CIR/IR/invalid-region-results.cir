@@ -1,0 +1,57 @@
+// RUN: cir-opt %s -verify-diagnostics -split-input-file
+
+!s32i = !cir.int<s, 32>
+
+cir.func @if_results_without_else(%c: !cir.bool, %a: !s32i) -> !s32i {
+  // expected-error@+1 {{'cir.if' op with results must have an 'else' region}}
+  %r = cir.if %c -> !s32i {
+    cir.yield %a : !s32i
+  }
+  cir.return %r : !s32i
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+
+cir.func @if_yield_too_few(%c: !cir.bool, %a: !s32i) -> !s32i {
+  %r = cir.if %c -> !s32i {
+    cir.yield %a : !s32i
+  } else {
+    // expected-error@+1 {{'cir.yield' op yields  but the enclosing 'cir.if' has results '!cir.int<s, 32>'}}
+    cir.yield
+  }
+  cir.return %r : !s32i
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+
+cir.func @if_yield_wrong_type(%c: !cir.bool, %a: !s32i, %b: !u8i) -> !s32i {
+  %r = cir.if %c -> !s32i {
+    // expected-error@+1 {{'cir.yield' op yields '!cir.int<u, 8>' but the enclosing 'cir.if' has results '!cir.int<s, 32>'}}
+    cir.yield %b : !u8i
+  } else {
+    cir.yield %a : !s32i
+  }
+  cir.return %r : !s32i
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+
+// A block without a terminator gets a diagnostic, not a crash.
+cir.func @if_no_terminator(%c: !cir.bool, %a: !s32i) -> !s32i {
+  %r = "cir.if"(%c) ({
+    cir.br ^bb1
+  ^bb1:
+    // expected-error@+1 {{block with no terminator}}
+    %x = cir.const #cir.int<1> : !s32i
+  }, {
+    cir.yield %a : !s32i
+  }) : (!cir.bool) -> !s32i
+  cir.return %r : !s32i
+}

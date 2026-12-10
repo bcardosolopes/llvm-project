@@ -1,0 +1,100 @@
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir.func(cir-gvn))' \
+// RUN:   | FileCheck %s
+//
+// Verifies `GVN::leafEffects` treats non-side-effect `cir.asm` carrying
+// `cir.asm_readnone` or `cir.asm_readonly` (with empty indirect `out`) as
+// non-writing so load elimination and store-to-load forwarding cross it while
+// leaving the `cir.asm` itself unnumbered:
+// - Positive: load reuse across convergent CUDA PTX `cir.asm {cir.asm_readnone}`
+//   and store-to-load forwarding across `cir.asm {cir.asm_readonly}`.
+// - Negative: duplicate `cir.asm {cir.asm_readnone}` is NOT CSE'd; `cir.asm`
+//   with `side_effects`, unannotated `cir.asm`, and synthetic `cir.asm` with
+//   non-empty `out = [...]` still clobber escaped memory.
+
+!s32i = !cir.int<s, 32>
+!u16i = !cir.int<u, 16>
+!f32 = !cir.float
+
+module {
+  // 1. Positive (CUDA PTX convergent readnone asm): redundant load across
+  //    `cir.asm {cir.asm_readnone}` is eliminated, while two identical
+  //    `cir.asm` ops are NOT CSE'd.
+  // CHECK-LABEL: cir.func dso_local @pos_load_across_readnone_asm
+  // CHECK: cir.load
+  // CHECK: cir.asm
+  // CHECK: cir.asm
+  // CHECK-NOT: cir.load
+  // CHECK: cir.return
+  cir.func dso_local @pos_load_across_readnone_asm(%p: !cir.ptr<!u16i>) -> !f32 {
+    %v1 = cir.load %p : !cir.ptr<!u16i>, !u16i
+    %f1 = cir.asm(x86_att, out = [], in = [%v1 : !u16i], in_out = [],
+        {"{ cvt.f32.bf16 $0, $1;}\0A" "=f,h"}) {cir.asm_readnone, convergent = #cir.convergent} -> !f32
+    %v2 = cir.load %p : !cir.ptr<!u16i>, !u16i
+    %f2 = cir.asm(x86_att, out = [], in = [%v2 : !u16i], in_out = [],
+        {"{ cvt.f32.bf16 $0, $1;}\0A" "=f,h"}) {cir.asm_readnone, convergent = #cir.convergent} -> !f32
+    %sum = cir.binop(add, %f1, %f2) : !f32
+    cir.return %sum : !f32
+  }
+
+  // 2. Positive (readonly asm): store-to-load forwarding crosses
+  //    `cir.asm {cir.asm_readonly}` (the store remains for the asm to read).
+  // CHECK-LABEL: cir.func dso_local @pos_forward_across_readonly_asm
+  // CHECK: cir.store %arg1, %arg0
+  // CHECK: cir.asm
+  // CHECK-NOT: cir.load
+  // CHECK: cir.return
+  cir.func dso_local @pos_forward_across_readonly_asm(%p: !cir.ptr<!s32i>, %v: !s32i) -> !s32i {
+    cir.store %v, %p : !s32i, !cir.ptr<!s32i>
+    %r = cir.asm(x86_att, out = [], in = [%p : !cir.ptr<!s32i>], in_out = [],
+        {"movl ($1), $0" "=r,r"}) {cir.asm_readonly} -> !s32i
+    %re = cir.load %p : !cir.ptr<!s32i>, !s32i
+    %sum = cir.binop(add, %r, %re) : !s32i
+    cir.return %sum : !s32i
+  }
+
+  // 3. Negative: `side_effects` (even with `cir.asm_readnone`) still clobbers!
+  // CHECK-LABEL: cir.func dso_local @neg_side_effects_clobbers
+  // CHECK: cir.load
+  // CHECK: cir.asm
+  // CHECK: cir.load
+  // CHECK: cir.return
+  cir.func dso_local @neg_side_effects_clobbers(%p: !cir.ptr<!s32i>) -> !s32i {
+    %v1 = cir.load %p : !cir.ptr<!s32i>, !s32i
+    %r = cir.asm(x86_att, out = [], in = [%v1 : !s32i], in_out = [],
+        {"bswapl $0" "=r,0"}) side_effects {cir.asm_readnone} -> !s32i
+    %v2 = cir.load %p : !cir.ptr<!s32i>, !s32i
+    %sum = cir.binop(add, %r, %v2) : !s32i
+    cir.return %sum : !s32i
+  }
+
+  // 4. Negative: plain unannotated `cir.asm` still clobbers!
+  // CHECK-LABEL: cir.func dso_local @neg_unannotated_clobbers
+  // CHECK: cir.load
+  // CHECK: cir.asm
+  // CHECK: cir.load
+  // CHECK: cir.return
+  cir.func dso_local @neg_unannotated_clobbers(%p: !cir.ptr<!s32i>) -> !s32i {
+    %v1 = cir.load %p : !cir.ptr<!s32i>, !s32i
+    %r = cir.asm(x86_att, out = [], in = [%v1 : !s32i], in_out = [],
+        {"bswapl $0" "=r,0"}) -> !s32i
+    %v2 = cir.load %p : !cir.ptr<!s32i>, !s32i
+    %sum = cir.binop(add, %r, %v2) : !s32i
+    cir.return %sum : !s32i
+  }
+
+  // 5. Negative: synthetic `cir.asm` with non-empty indirect `out = [%p]`
+  //    clobbers even if `cir.asm_readnone` is force-present!
+  // CHECK-LABEL: cir.func dso_local @neg_indirect_out_clobbers
+  // CHECK: cir.load
+  // CHECK: cir.asm
+  // CHECK: cir.load
+  // CHECK: cir.return
+  cir.func dso_local @neg_indirect_out_clobbers(%p: !cir.ptr<!s32i>) -> !s32i {
+    %v1 = cir.load %p : !cir.ptr<!s32i>, !s32i
+    cir.asm(x86_att, out = [%p : !cir.ptr<!s32i>], in = [], in_out = [],
+        {"movl $$7, $0" "=*m"}) {cir.asm_readnone}
+    %v2 = cir.load %p : !cir.ptr<!s32i>, !s32i
+    %sum = cir.binop(add, %v1, %v2) : !s32i
+    cir.return %sum : !s32i
+  }
+}

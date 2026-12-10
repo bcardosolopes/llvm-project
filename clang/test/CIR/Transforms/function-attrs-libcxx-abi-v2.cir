@@ -1,0 +1,61 @@
+// RUN: cir-opt %s --cir-function-attrs | FileCheck %s
+
+// Verifies `FunctionAttrs.cpp` recognizes libc++ ABI v2 (`std::__2::`, mangled
+// `St3__2`) via `cir::consumeMangledStdLibcxxNamespace`:
+// - Positive: `std::__2::__hash_memory`, `std::__2::basic_string<char/wchar_t>`
+//   search helpers, and `std::__2::chrono::{steady,system}_clock::now()`.
+// - Negative: `std::__2::basic_string::compare` and `std::__cxx11::__hash_memory`
+//   stay unannotated.
+
+// CHECK: #[[HASH_ATTR:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 1, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+// CHECK: #[[STR_ATTR:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 1, 1, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+// CHECK: #[[CLK_ATTR:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 1, 0, 3, 3>, nofree, nosync, nothrow})>
+
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!u64i = !cir.int<u, 64>
+!void = !cir.void
+
+module {
+  // CHECK: cir.func private @_ZNSt3__213__hash_memoryEPKvm(!cir.ptr<!void> {cir.noescape, cir.readonly}, !u64i) -> !u64i extra(#[[HASH_ATTR]])
+  cir.func private @_ZNSt3__213__hash_memoryEPKvm(!cir.ptr<!void>, !u64i) -> !u64i
+
+  // CHECK: cir.func private @_ZNKSt3__212basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findEcm(!cir.ptr<!void> {cir.noescape, cir.readonly}, !s8i, !u64i) -> !u64i extra(#[[STR_ATTR]])
+  cir.func private @_ZNKSt3__212basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findEcm(!cir.ptr<!void>, !s8i, !u64i) -> !u64i
+
+  // CHECK: cir.func private @_ZNKSt3__212basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE4findEPKwmm(!cir.ptr<!void> {cir.noescape, cir.readonly}, !cir.ptr<!s32i> {cir.noescape, cir.readonly}, !u64i, !u64i) -> !u64i extra(#[[STR_ATTR]])
+  cir.func private @_ZNKSt3__212basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE4findEPKwmm(!cir.ptr<!void>, !cir.ptr<!s32i>, !u64i, !u64i) -> !u64i
+
+  // CHECK: cir.func private @_ZNSt3__26chrono12steady_clock3nowEv() -> !s64i extra(#[[CLK_ATTR]])
+  cir.func private @_ZNSt3__26chrono12steady_clock3nowEv() -> !s64i
+
+  // CHECK: cir.func private @_ZNSt3__26chrono12system_clock3nowEv() -> !s64i extra(#[[CLK_ATTR]])
+  cir.func private @_ZNSt3__26chrono12system_clock3nowEv() -> !s64i
+
+  // Negative: `compare` & `__cxx11::__hash_memory` remain unannotated!
+  // CHECK: cir.func private @_ZNKSt3__212basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEPKc(!cir.ptr<!void>, !cir.ptr<!s8i>) -> !s32i{{$}}
+  cir.func private @_ZNKSt3__212basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEPKc(!cir.ptr<!void>, !cir.ptr<!s8i>) -> !s32i
+
+  // CHECK: cir.func private @_ZNSt7__cxx1113__hash_memoryEPKvm(!cir.ptr<!void>, !u64i) -> !u64i{{$}}
+  cir.func private @_ZNSt7__cxx1113__hash_memoryEPKvm(!cir.ptr<!void>, !u64i) -> !u64i
+
+  cir.func dso_local @use_all(%p: !cir.ptr<!void>, %cs: !cir.ptr<!s8i>, %ws: !cir.ptr<!s32i>, %c: !s8i, %n: !u64i) -> !s64i {
+    %0 = cir.call @_ZNSt3__213__hash_memoryEPKvm(%p, %n) : (!cir.ptr<!void>, !u64i) -> !u64i
+    %1 = cir.call @_ZNKSt3__212basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findEcm(%p, %c, %n) : (!cir.ptr<!void>, !s8i, !u64i) -> !u64i
+    %2 = cir.call @_ZNKSt3__212basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE4findEPKwmm(%p, %ws, %n, %n) : (!cir.ptr<!void>, !cir.ptr<!s32i>, !u64i, !u64i) -> !u64i
+    %3 = cir.call @_ZNSt3__26chrono12steady_clock3nowEv() : () -> !s64i
+    %4 = cir.call @_ZNSt3__26chrono12system_clock3nowEv() : () -> !s64i
+    %5 = cir.call @_ZNKSt3__212basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEPKc(%p, %cs) : (!cir.ptr<!void>, !cir.ptr<!s8i>) -> !s32i
+    %6 = cir.call @_ZNSt7__cxx1113__hash_memoryEPKvm(%p, %n) : (!cir.ptr<!void>, !u64i) -> !u64i
+    %s0 = cir.binop(add, %0, %1) : !u64i
+    %s1 = cir.binop(add, %2, %6) : !u64i
+    %s2 = cir.binop(add, %s0, %s1) : !u64i
+    %s3 = cir.cast integral %s2 : !u64i -> !s64i
+    %s4 = cir.binop(add, %3, %4) : !s64i
+    %s5 = cir.cast integral %5 : !s32i -> !s64i
+    %s6 = cir.binop(add, %s3, %s4) : !s64i
+    %s7 = cir.binop(add, %s6, %s5) : !s64i
+    cir.return %s7 : !s64i
+  }
+}

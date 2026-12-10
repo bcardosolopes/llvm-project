@@ -1,0 +1,13 @@
+// LoweringPrepare without an ASTContext: the module attributes give the
+// target, and cir.lowering_prepare_facts gives what they cannot. The pass
+// removes the facts attribute.
+// RUN: cir-opt %s -cir-lowering-prepare -o - | FileCheck %s
+
+// A C++20 module interface unit has an initializer even with nothing to
+// initialize. The facts attribute names it.
+module attributes {cir.triple = "aarch64-unknown-linux-android29", cir.lang = #cir.lang<cxx>, cir.lowering_prepare_facts = {module_initializer = "_ZGIW3foo"}} {
+}
+
+// CHECK: module attributes {cir.global_ctors = [#cir.global_ctor<"_ZGIW3foo", 65535>], cir.lang = #cir.lang<cxx>, cir.stage = "cir-prepare", cir.triple = "aarch64-unknown-linux-android29"} {
+// CHECK: cir.func {{.*}}@_ZGIW3foo() section(".text.startup")
+// CHECK-NEXT: cir.return

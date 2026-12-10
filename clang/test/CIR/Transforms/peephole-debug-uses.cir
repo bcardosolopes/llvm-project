@@ -1,0 +1,55 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-peephole{fold-nots=true}))' -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: sed -e '/cir.debug/d' -e '/#cir.poison/d' %t.g.cir | cir-opt -o %t.g.stripped
+// RUN: sed -e '/cir.debug/d' %s \
+// RUN:   | cir-opt -pass-pipeline='builtin.module(cir.func(cir-peephole{fold-nots=true}))' -o %t.n.cir
+// RUN: diff %t.g.stripped %t.n.cir
+//
+// cir-peephole makes the same code with and without debug ops (-g): a not
+// folds into a compare a debug value also uses, an op only debug values use
+// is dead, and a result's debug values take the common yield with its other
+// uses. Erased values' debug values take poison at the start.
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func private @use(!s32i)
+
+  // A not of a compare a debug value also uses folds into the compare.
+  // CHECK-LABEL: cir.func @fold_not(
+  // CHECK-NEXT:    %[[P:.*]] = cir.const #cir.poison : !cir.bool
+  // CHECK-NEXT:    cir.debug.value %[[P]] {varInfo = "c"} : !cir.bool
+  // CHECK-NEXT:    %[[C:.*]] = cir.cmp(ge, %arg0, %arg1)
+  // CHECK-NEXT:    cir.return %[[C]] : !cir.bool
+  cir.func @fold_not(%arg0: !s32i, %arg1: !s32i) -> !cir.bool {
+    %0 = cir.cmp(lt, %arg0, %arg1) : !s32i, !cir.bool
+    cir.debug.value %0 {varInfo = "c"} : !cir.bool
+    %1 = cir.unary(not, %0) : !cir.bool, !cir.bool
+    cir.return %1 : !cir.bool
+  }
+
+  // CHECK-LABEL: cir.func @dead_arith(
+  // CHECK-NEXT:    %[[P:.*]] = cir.const #cir.poison : !s32i
+  // CHECK-NOT:     cir.binop
+  // CHECK:         cir.debug.value %[[P]] {varInfo = "y"} : !s32i
+  cir.func @dead_arith(%arg0: !s32i) {
+    cir.call @use(%arg0) : (!s32i) -> ()
+    %0 = cir.binop(add, %arg0, %arg0) nsw : !s32i
+    cir.debug.value %0 {varInfo = "y"} : !s32i
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @common_yield(
+  // CHECK-NOT:     cir.ternary
+  // CHECK:         cir.debug.value %arg1 {varInfo = "t"} : !s32i
+  cir.func @common_yield(%arg0: !cir.bool, %arg1: !s32i) {
+    %0 = cir.ternary(%arg0, true {
+      cir.yield %arg1 : !s32i
+    }, false {
+      cir.yield %arg1 : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.debug.value %0 {varInfo = "t"} : !s32i
+    cir.call @use(%arg1) : (!s32i) -> ()
+    cir.return
+  }
+}
+

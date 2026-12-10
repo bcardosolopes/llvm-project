@@ -1,0 +1,144 @@
+// RUN: cir-opt --cir-flatten-cfg %s -o - | FileCheck %s
+
+// cir-flatten-cfg shares the common end of cleanup-only landing pads. It cuts
+// each pad into units at points where only the exception pair is live, and
+// clones shared units into blocks that take the pair as arguments. A block on
+// a loop is never such a point. Here the first pad of each function runs a
+// destroy loop that reads only values from outside the pad, then the cleanup
+// of `obj`; the second pad runs only the cleanup of `obj`, which the two
+// share. The loop stays in the first pad, and its back edge branches to the
+// loop, not to a shared block. Before, a cut point in the loop made the back
+// edge branch to a shared block without the exception pair, and the verifier
+// rejected the output.
+
+// CHECK-LABEL: cir.func @do_loop()
+// CHECK:       cir.try_call @may_throw() ^{{bb[0-9]+}}, ^[[PAD1:bb[0-9]+]]
+// CHECK:       cir.try_call @may_throw() ^{{bb[0-9]+}}, ^[[PAD2:bb[0-9]+]]
+// CHECK:     ^[[PAD1]]:
+// CHECK-NEXT:  %[[EXN:[a-z_0-9]+]], %[[TID:[a-z_0-9]+]] = cir.eh.inflight_exception cleanup
+// CHECK-NEXT:  cir.store
+// CHECK-NEXT:  cir.br ^[[LOOP:bb[0-9]+]]{{$}}
+// CHECK:     ^[[PAD2]]:
+// CHECK-NEXT:  cir.eh.inflight_exception cleanup
+// CHECK-NEXT:  cir.br ^[[TAIL:bb[0-9]+]](
+// CHECK:     ^[[TAIL]](%{{.*}}: !cir.ptr<!void>, %{{.*}}: !u32i):
+// CHECK-NEXT:  cir.call @obj_dtor
+// CHECK-NEXT:  cir.resume.flat
+// CHECK:     ^[[LOOP]]:
+// CHECK:       cir.call @elem_dtor
+// CHECK:       cir.brcond %{{.*}} ^[[LOOP]], ^[[TAIL]](%[[EXN]], %[[TID]] : !cir.ptr<!void>, !u32i)
+// CHECK-NOT:   cir.call @obj_dtor
+
+// CHECK-LABEL: cir.func @while_loop()
+// CHECK:       cir.try_call @may_throw() ^{{bb[0-9]+}}, ^[[PAD1:bb[0-9]+]]
+// CHECK:       cir.try_call @may_throw() ^{{bb[0-9]+}}, ^[[PAD2:bb[0-9]+]]
+// CHECK:     ^[[PAD1]]:
+// CHECK-NEXT:  %[[EXN:[a-z_0-9]+]], %[[TID:[a-z_0-9]+]] = cir.eh.inflight_exception cleanup
+// CHECK-NEXT:  cir.store
+// CHECK-NEXT:  cir.br ^[[COND:bb[0-9]+]]{{$}}
+// CHECK:     ^[[PAD2]]:
+// CHECK-NEXT:  cir.eh.inflight_exception cleanup
+// CHECK-NEXT:  cir.br ^[[TAIL:bb[0-9]+]](
+// CHECK:     ^[[TAIL]](%{{.*}}: !cir.ptr<!void>, %{{.*}}: !u32i):
+// CHECK-NEXT:  cir.call @obj_dtor
+// CHECK-NEXT:  cir.resume.flat
+// CHECK:     ^[[COND]]:
+// CHECK:       cir.brcond %{{.*}} ^[[BODY:bb[0-9]+]], ^[[TAIL]](%[[EXN]], %[[TID]] : !cir.ptr<!void>, !u32i)
+// CHECK:     ^[[BODY]]:
+// CHECK:       cir.call @elem_dtor
+// CHECK:       cir.br ^[[COND]]{{$}}
+// CHECK-NOT:   cir.call @obj_dtor
+
+!s64i = !cir.int<s, 64>
+!u32i = !cir.int<u, 32>
+!u8i = !cir.int<u, 8>
+!rec_V = !cir.record<struct "V" padded {!u8i}>
+
+module {
+  cir.func private @__gxx_personality_v0(...) -> !u32i
+  cir.func private @may_throw()
+  cir.func private @elem_dtor(!cir.ptr<!rec_V>)
+  cir.func private @obj_dtor(!cir.ptr<!rec_V>)
+
+  cir.func @do_loop() personality(@__gxx_personality_v0) {
+    %0 = cir.alloca !cir.array<!rec_V x 2>, !cir.ptr<!cir.array<!rec_V x 2>>, ["arr"] {alignment = 1 : i64}
+    %1 = cir.alloca !rec_V, !cir.ptr<!rec_V>, ["obj"] {alignment = 1 : i64}
+    %2 = cir.alloca !cir.ptr<!rec_V>, !cir.ptr<!cir.ptr<!rec_V>>, ["__array_idx"] {alignment = 8 : i64}
+    %3 = cir.const #cir.int<-1> : !s64i
+    %4 = cir.const #cir.int<2> : !s64i
+    %5 = cir.cast array_to_ptrdecay %0 : !cir.ptr<!cir.array<!rec_V x 2>> -> !cir.ptr<!rec_V>
+    %6 = cir.ptr_stride inbounds %5, %4 : (!cir.ptr<!rec_V>, !s64i) -> !cir.ptr<!rec_V>
+    cir.try synthetic cleanup {
+      cir.call exception @may_throw() : () -> () cleanup {
+        cir.store %6, %2 : !cir.ptr<!rec_V>, !cir.ptr<!cir.ptr<!rec_V>>
+        cir.do {
+          %7 = cir.load %2 : !cir.ptr<!cir.ptr<!rec_V>>, !cir.ptr<!rec_V>
+          %8 = cir.ptr_stride inbounds %7, %3 : (!cir.ptr<!rec_V>, !s64i) -> !cir.ptr<!rec_V>
+          cir.call @elem_dtor(%8) nothrow : (!cir.ptr<!rec_V>) -> ()
+          cir.store %8, %2 : !cir.ptr<!rec_V>, !cir.ptr<!cir.ptr<!rec_V>>
+          cir.yield
+        } while {
+          %7 = cir.load %2 : !cir.ptr<!cir.ptr<!rec_V>>, !cir.ptr<!rec_V>
+          %8 = cir.cmp(ne, %7, %5) : !cir.ptr<!rec_V>, !cir.bool
+          cir.condition(%8)
+        }
+        cir.call @obj_dtor(%1) nothrow : (!cir.ptr<!rec_V>) -> ()
+        cir.yield
+      }
+      cir.yield
+    } unwind {
+      cir.resume
+    }
+    cir.try synthetic cleanup {
+      cir.call exception @may_throw() : () -> () cleanup {
+        cir.call @obj_dtor(%1) nothrow : (!cir.ptr<!rec_V>) -> ()
+        cir.yield
+      }
+      cir.yield
+    } unwind {
+      cir.resume
+    }
+    cir.return
+  }
+
+  cir.func @while_loop() personality(@__gxx_personality_v0) {
+    %0 = cir.alloca !cir.array<!rec_V x 2>, !cir.ptr<!cir.array<!rec_V x 2>>, ["arr"] {alignment = 1 : i64}
+    %1 = cir.alloca !rec_V, !cir.ptr<!rec_V>, ["obj"] {alignment = 1 : i64}
+    %2 = cir.alloca !cir.ptr<!rec_V>, !cir.ptr<!cir.ptr<!rec_V>>, ["__array_idx"] {alignment = 8 : i64}
+    %3 = cir.const #cir.int<-1> : !s64i
+    %4 = cir.const #cir.int<2> : !s64i
+    %5 = cir.cast array_to_ptrdecay %0 : !cir.ptr<!cir.array<!rec_V x 2>> -> !cir.ptr<!rec_V>
+    %6 = cir.ptr_stride inbounds %5, %4 : (!cir.ptr<!rec_V>, !s64i) -> !cir.ptr<!rec_V>
+    cir.try synthetic cleanup {
+      cir.call exception @may_throw() : () -> () cleanup {
+        cir.store %6, %2 : !cir.ptr<!rec_V>, !cir.ptr<!cir.ptr<!rec_V>>
+        cir.while {
+          %7 = cir.load %2 : !cir.ptr<!cir.ptr<!rec_V>>, !cir.ptr<!rec_V>
+          %8 = cir.cmp(ne, %7, %5) : !cir.ptr<!rec_V>, !cir.bool
+          cir.condition(%8)
+        } do {
+          %7 = cir.load %2 : !cir.ptr<!cir.ptr<!rec_V>>, !cir.ptr<!rec_V>
+          %8 = cir.ptr_stride inbounds %7, %3 : (!cir.ptr<!rec_V>, !s64i) -> !cir.ptr<!rec_V>
+          cir.call @elem_dtor(%8) nothrow : (!cir.ptr<!rec_V>) -> ()
+          cir.store %8, %2 : !cir.ptr<!rec_V>, !cir.ptr<!cir.ptr<!rec_V>>
+          cir.yield
+        }
+        cir.call @obj_dtor(%1) nothrow : (!cir.ptr<!rec_V>) -> ()
+        cir.yield
+      }
+      cir.yield
+    } unwind {
+      cir.resume
+    }
+    cir.try synthetic cleanup {
+      cir.call exception @may_throw() : () -> () cleanup {
+        cir.call @obj_dtor(%1) nothrow : (!cir.ptr<!rec_V>) -> ()
+        cir.yield
+      }
+      cir.yield
+    } unwind {
+      cir.resume
+    }
+    cir.return
+  }
+}

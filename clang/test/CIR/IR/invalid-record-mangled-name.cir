@@ -1,0 +1,27 @@
+// RUN: cir-opt %s -verify-diagnostics -split-input-file
+
+!s32i = !cir.int<s, 32>
+// expected-error @below {{'mangled' needs an identified record and a non-empty name}}
+cir.global external @a = #cir.zero : !cir.record<struct mangled "1A" {!s32i}>
+
+// -----
+
+!s32i = !cir.int<s, 32>
+// expected-error @below {{'mangled' needs an identified record and a non-empty name}}
+cir.global external @b = #cir.zero : !cir.record<struct "B" mangled "" {!s32i}>
+
+// -----
+
+// One record, two mangled names.
+!s32i = !cir.int<s, 32>
+cir.global external @c1 = #cir.zero : !cir.record<struct "C" mangled "1C" {!s32i}>
+// expected-error @below {{conflicting mangled name for record "C"}}
+cir.global external @c2 = #cir.zero : !cir.record<struct "C" mangled local "1C" {!s32i}>
+
+// -----
+
+// `mangled` without a string is the record's name, which an anonymous record
+// does not have.
+!s32i = !cir.int<s, 32>
+// expected-error @below {{'mangled' needs an identified record and a non-empty name}}
+cir.global external @d = #cir.zero : !cir.record<struct mangled {!s32i}>

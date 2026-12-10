@@ -1,0 +1,34 @@
+// RUN: cir-opt %s -cir-make-shared-stack-promo -o /dev/null 2>&1 | FileCheck %s
+//
+// Test Phase 1: Escape analysis correctly rejects escaping shared_ptrs.
+// When the shared_ptr is passed to an external function (SideEffect::All),
+// the escape analysis marks it as escaped and promotion is rejected.
+//
+// Without the AST on its functions, this CIR names neither T (make_shared's
+// template argument) nor the shared_ptr destructor and accessors, so the pass
+// refuses it before its escape analysis. The transform and the escape
+// analysis are tested from C++ in make-shared-stack-promo-construction.cpp.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+!shared_ptr_int = !cir.record<struct "std::shared_ptr<int>" {!cir.ptr<!s32i>, !cir.ptr<!u8i>}>
+
+module {
+  cir.func private @_ZSt11make_sharedIiJiEESt10shared_ptrIT_EDpOT0_(
+    !cir.ptr<!shared_ptr_int>, !s32i) -> !void
+
+  // External function that takes a shared_ptr -- this causes escape.
+  cir.func private @consume(!cir.ptr<!shared_ptr_int>) -> !void
+
+  cir.func @test_escape_to_external() {
+    %0 = cir.alloca !shared_ptr_int, !cir.ptr<!shared_ptr_int>, ["p"] {alignment = 8 : i64}
+    %1 = cir.const #cir.int<42> : !s32i
+    cir.call @_ZSt11make_sharedIiJiEESt10shared_ptrIT_EDpOT0_(%0, %1) : (!cir.ptr<!shared_ptr_int>, !s32i) -> ()
+    cir.call @consume(%0) : (!cir.ptr<!shared_ptr_int>) -> ()
+    cir.return
+  }
+}
+
+// The shared_ptr escapes because it's passed to consume() (SideEffect::All).
+// CHECK: [CIR-PASS-MISSED:cir-make-shared-stack-promo] cannot promote, constructing the managed object needs its constructor or allocator

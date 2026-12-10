@@ -1,0 +1,98 @@
+// RUN: cir-opt %s --cir-to-llvm -cir-lower-small-copies | FileCheck %s
+// RUN: cir-opt %s --cir-to-llvm | FileCheck %s --check-prefix=OFF
+
+// With -cir-lower-small-copies, a copy of 1, 2, 4 or 8 bytes that is not
+// volatile becomes a load and a store with the copy's alignments, as LLVM's
+// InstCombine makes of such a memcpy in classic's compile: of an integer of
+// that size when the copied type holds no pointer, and of the pointer when
+// it is one pointer, alone in records and one-element arrays (libc++'s
+// `__destroy_vector`, which holds the vector's address: an integer copy
+// would hide that address from SROA and escape analysis). A copy without an
+// alignment claims none. Volatile copies, and copies of other sizes, stay
+// memcpy calls.
+
+!u8i = !cir.int<u, 8>
+!u16i = !cir.int<u, 16>
+!s32i = !cir.int<s, 32>
+!rec_P = !cir.record<struct "P" {!s32i, !s32i}>
+!rec_T = !cir.record<struct "T" {!u8i, !u8i, !u8i}>
+!rec_Q = !cir.record<struct "Q" {!s32i, !s32i, !s32i, !s32i}>
+!rec_H = !cir.record<struct "H" {!u16i}>
+!rec_V = !cir.record<struct "V" {!s32i, !s32i, !s32i}>
+!rec_D = !cir.record<struct "D" {!cir.ptr<!rec_V>}>
+!rec_G = !cir.record<struct "G" {!rec_D}>
+!rec_U = !cir.record<union "U" {!cir.ptr<!s32i>, !cir.int<s, 64>}>
+module attributes {cir.triple = "aarch64-unknown-linux-android26"} {
+  // CHECK-LABEL: llvm.func @eight
+  // CHECK: %[[V:.*]] = llvm.load %{{.*}} {alignment = 4 : i64} : !llvm.ptr -> i64
+  // CHECK-NEXT: llvm.store %[[V]], %{{.*}} {alignment = 8 : i64} : i64, !llvm.ptr
+  // CHECK-NOT: memcpy
+  // OFF-LABEL: llvm.func @eight
+  // OFF: "llvm.intr.memcpy"
+  cir.func @eight(%arg0: !cir.ptr<!rec_P>, %arg1: !cir.ptr<!rec_P>) {
+    cir.copy %arg0 to %arg1 {dst_alignment = 8 : i64, src_alignment = 4 : i64} : !cir.ptr<!rec_P>
+    cir.return
+  }
+
+  // CHECK-LABEL: llvm.func @two_unaligned
+  // CHECK: %[[V:.*]] = llvm.load %{{.*}} {alignment = 1 : i64} : !llvm.ptr -> i16
+  // CHECK-NEXT: llvm.store %[[V]], %{{.*}} {alignment = 1 : i64} : i16, !llvm.ptr
+  cir.func @two_unaligned(%arg0: !cir.ptr<!rec_H>, %arg1: !cir.ptr<!rec_H>) {
+    cir.copy %arg0 to %arg1 : !cir.ptr<!rec_H>
+    cir.return
+  }
+
+  // CHECK-LABEL: llvm.func @one_pointer
+  // CHECK: %[[V:.*]] = llvm.load %{{.*}} {alignment = 8 : i64} : !llvm.ptr -> !llvm.ptr
+  // CHECK-NEXT: llvm.store %[[V]], %{{.*}} {alignment = 8 : i64} : !llvm.ptr, !llvm.ptr
+  // CHECK-NOT: memcpy
+  cir.func @one_pointer(%arg0: !cir.ptr<!rec_D>, %arg1: !cir.ptr<!rec_D>) {
+    cir.copy %arg0 to %arg1 {dst_alignment = 8 : i64, src_alignment = 8 : i64} : !cir.ptr<!rec_D>
+    cir.return
+  }
+
+  // CHECK-LABEL: llvm.func @nested_pointer
+  // CHECK: llvm.load %{{.*}} {alignment = 8 : i64} : !llvm.ptr -> !llvm.ptr
+  cir.func @nested_pointer(%arg0: !cir.ptr<!rec_G>, %arg1: !cir.ptr<!rec_G>) {
+    cir.copy %arg0 to %arg1 {dst_alignment = 8 : i64, src_alignment = 8 : i64} : !cir.ptr<!rec_G>
+    cir.return
+  }
+
+  // A union of a pointer and an integer holds a pointer but is not one: it
+  // keeps its memcpy.
+  // CHECK-LABEL: llvm.func @pointer_union
+  // CHECK: "llvm.intr.memcpy"
+  cir.func @pointer_union(%arg0: !cir.ptr<!rec_U>, %arg1: !cir.ptr<!rec_U>) {
+    cir.copy %arg0 to %arg1 {dst_alignment = 8 : i64, src_alignment = 8 : i64} : !cir.ptr<!rec_U>
+    cir.return
+  }
+
+  // A vector of pointers holds a pointer too: it keeps its memcpy.
+  // CHECK-LABEL: llvm.func @pointer_vector
+  // CHECK: "llvm.intr.memcpy"
+  cir.func @pointer_vector(%arg0: !cir.ptr<!cir.vector<1 x !cir.ptr<!s32i>>>, %arg1: !cir.ptr<!cir.vector<1 x !cir.ptr<!s32i>>>) {
+    cir.copy %arg0 to %arg1 {dst_alignment = 8 : i64, src_alignment = 8 : i64} : !cir.ptr<!cir.vector<1 x !cir.ptr<!s32i>>>
+    cir.return
+  }
+
+  // CHECK-LABEL: llvm.func @volatile_copy
+  // CHECK: "llvm.intr.memcpy"({{.*}}isVolatile = true
+  cir.func @volatile_copy(%arg0: !cir.ptr<!rec_P>, %arg1: !cir.ptr<!rec_P>) {
+    cir.copy %arg0 to %arg1 volatile {dst_alignment = 4 : i64, src_alignment = 4 : i64} : !cir.ptr<!rec_P>
+    cir.return
+  }
+
+  // CHECK-LABEL: llvm.func @three
+  // CHECK: "llvm.intr.memcpy"
+  cir.func @three(%arg0: !cir.ptr<!rec_T>, %arg1: !cir.ptr<!rec_T>) {
+    cir.copy %arg0 to %arg1 : !cir.ptr<!rec_T>
+    cir.return
+  }
+
+  // CHECK-LABEL: llvm.func @sixteen
+  // CHECK: "llvm.intr.memcpy"
+  cir.func @sixteen(%arg0: !cir.ptr<!rec_Q>, %arg1: !cir.ptr<!rec_Q>) {
+    cir.copy %arg0 to %arg1 {dst_alignment = 4 : i64, src_alignment = 4 : i64} : !cir.ptr<!rec_Q>
+    cir.return
+  }
+}

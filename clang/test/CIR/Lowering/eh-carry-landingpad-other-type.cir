@@ -1,0 +1,31 @@
+// RUN: cir-opt %s -cir-to-llvm -cir-lower-eh-carry-landingpad -o - | FileCheck %s
+
+// A pair that is not the fields of one value of the resume's type keeps the
+// extracts and the rebuilt value.
+module attributes {cir.triple = "aarch64-none-linux-android29"} {
+  llvm.func @__gxx_personality_v0(...) -> i32
+  llvm.func @g()
+  llvm.func @other_struct_type(%q: !llvm.ptr) attributes {personality = @__gxx_personality_v0} {
+    llvm.invoke @g() to ^bb1 unwind ^bb2 : () -> ()
+  ^bb1:
+    %v = llvm.load %q : !llvm.ptr -> !llvm.struct<"pair", (ptr, i32)>
+    %ve = llvm.extractvalue %v[0] : !llvm.struct<"pair", (ptr, i32)>
+    %vs = llvm.extractvalue %v[1] : !llvm.struct<"pair", (ptr, i32)>
+    llvm.br ^bb3(%ve, %vs : !llvm.ptr, i32)
+  ^bb2:
+    %lp = llvm.landingpad cleanup : !llvm.struct<(ptr, i32)>
+    %e = llvm.extractvalue %lp[0] : !llvm.struct<(ptr, i32)>
+    %s = llvm.extractvalue %lp[1] : !llvm.struct<(ptr, i32)>
+    llvm.br ^bb3(%e, %s : !llvm.ptr, i32)
+  ^bb3(%a: !llvm.ptr, %b: i32):
+    %p = llvm.mlir.poison : !llvm.struct<(ptr, i32)>
+    %i0 = llvm.insertvalue %a, %p[0] : !llvm.struct<(ptr, i32)>
+    %i1 = llvm.insertvalue %b, %i0[1] : !llvm.struct<(ptr, i32)>
+    llvm.resume %i1 : !llvm.struct<(ptr, i32)>
+  }
+  // CHECK-LABEL: llvm.func @other_struct_type(
+  // CHECK:       ^{{.*}}(%[[A:.*]]: !llvm.ptr, %[[B:.*]]: i32):
+  // CHECK:         llvm.insertvalue %[[A]]
+  // CHECK:         %[[V:.*]] = llvm.insertvalue %[[B]]
+  // CHECK-NEXT:    llvm.resume %[[V]]
+}

@@ -1,0 +1,123 @@
+// RUN: cir-opt %s -cir-flatten-cfg -o - | FileCheck %s
+// RUN: cir-translate %s -cir-to-llvmir --target x86_64-unknown-linux-gnu --disable-cc-lowering -o - | FileCheck %s --check-prefix=LLVM
+//
+// FlattenCFG turns the results of `cir.if`, `cir.scope` and `cir.ternary`
+// into arguments of the block after the op.
+
+!s32i = !cir.int<s, 32>
+
+module {
+  // CHECK-LABEL: cir.func @if_results(
+  // CHECK:         cir.brcond %arg0 ^bb1, ^bb2
+  // CHECK:       ^bb1:
+  // CHECK:         cir.br ^bb3(%arg1, %arg2 : !s32i, !s32i)
+  // CHECK:       ^bb2:
+  // CHECK:         cir.br ^bb3(%arg2, %arg1 : !s32i, !s32i)
+  // CHECK:       ^bb3(%[[A:.*]]: !s32i, %[[B:.*]]: !s32i):
+  // CHECK:         cir.binop(sub, %[[A]], %[[B]])
+  // LLVM-LABEL: define{{.*}} i32 @if_results(
+  // LLVM:         phi i32
+  // LLVM:         phi i32
+  cir.func @if_results(%c: !cir.bool, %a: !s32i, %b: !s32i) -> !s32i {
+    %r:2 = cir.if %c -> (!s32i, !s32i) {
+      cir.yield %a, %b : !s32i, !s32i
+    } else {
+      cir.yield %b, %a : !s32i, !s32i
+    }
+    %s = cir.binop(sub, %r#0, %r#1) : !s32i
+    cir.return %s : !s32i
+  }
+
+  // A region that returns does not branch to the block after the op.
+  // CHECK-LABEL: cir.func @if_results_return(
+  // CHECK:         cir.brcond %arg0 ^bb1, ^bb2
+  // CHECK:       ^bb1:
+  // CHECK-NEXT:    cir.return %arg1 : !s32i
+  // CHECK:       ^bb2:
+  // CHECK-NEXT:    cir.br ^bb3(%arg2 : !s32i)
+  // CHECK:       ^bb3(%[[A:.*]]: !s32i):
+  // CHECK-NEXT:    cir.return %[[A]] : !s32i
+  cir.func @if_results_return(%c: !cir.bool, %a: !s32i, %b: !s32i) -> !s32i {
+    %r = cir.if %c -> !s32i {
+      cir.return %a : !s32i
+    } else {
+      cir.yield %b : !s32i
+    }
+    cir.return %r : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @scope_results(
+  // CHECK:         %[[X:.*]] = cir.binop(add, %arg0, %arg1)
+  // CHECK:         cir.br ^bb1(%[[X]], %arg0 : !s32i, !s32i)
+  // CHECK:       ^bb1(%[[A:.*]]: !s32i, %[[B:.*]]: !s32i):
+  // CHECK:         cir.binop(sub, %[[A]], %[[B]])
+  cir.func @scope_results(%a: !s32i, %b: !s32i) -> !s32i {
+    %r:2 = cir.scope {
+      %x = cir.binop(add, %a, %b) : !s32i
+      cir.yield %x, %a : !s32i, !s32i
+    } : !s32i, !s32i
+    %s = cir.binop(sub, %r#0, %r#1) : !s32i
+    cir.return %s : !s32i
+  }
+
+  // A scope whose body is only its yield goes away, and its results are the
+  // values it yields.
+  // CHECK-LABEL: cir.func @empty_scope(
+  // CHECK-NEXT:    %[[S:.*]] = cir.binop(sub, %arg0, %arg1)
+  // CHECK-NEXT:    cir.return %[[S]]
+  // LLVM-LABEL: define{{.*}} i32 @empty_scope(
+  // LLVM-NEXT:    sub i32 %0, %1
+  cir.func @empty_scope(%a: !s32i, %b: !s32i) -> !s32i {
+    %r:2 = cir.scope {
+      cir.yield %a, %b : !s32i, !s32i
+    } : !s32i, !s32i
+    %s = cir.binop(sub, %r#0, %r#1) : !s32i
+    cir.return %s : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @ternary_results(
+  // CHECK:         cir.brcond %arg0 ^bb1, ^bb2
+  // CHECK:       ^bb1:
+  // CHECK:         cir.br ^bb3(%arg1, %arg2 : !s32i, !s32i)
+  // CHECK:       ^bb2:
+  // CHECK:         cir.br ^bb3(%arg2, %arg2 : !s32i, !s32i)
+  // CHECK:       ^bb3(%[[A:.*]]: !s32i, %[[B:.*]]: !s32i):
+  // CHECK:         cir.binop(sub, %[[A]], %[[B]])
+  cir.func @ternary_results(%c: !cir.bool, %a: !s32i, %b: !s32i) -> !s32i {
+    %r:2 = cir.ternary(%c, true {
+      cir.yield %a, %b : !s32i, !s32i
+    }, false {
+      cir.yield %b, %b : !s32i, !s32i
+    }) : (!cir.bool) -> (!s32i, !s32i)
+    %s = cir.binop(sub, %r#0, %r#1) : !s32i
+    cir.return %s : !s32i
+  }
+  // A scope with used results whose last block leaves the loop keeps its
+  // results through the block after it.
+  // CHECK-LABEL: cir.func @scope_results_in_loop(
+  // CHECK:         cir.brcond %arg0 ^[[YIELD:bb[0-9]+]], ^[[BREAK:bb[0-9]+]]
+  // CHECK:       ^[[YIELD]]:
+  // CHECK-NEXT:    cir.br ^[[AFTER:bb[0-9]+]](%arg1 : !s32i)
+  // CHECK:       ^[[BREAK]]:
+  // CHECK-NEXT:    cir.br ^[[EXIT:bb[0-9]+]]
+  // CHECK:       ^[[AFTER]](%[[R:.*]]: !s32i):
+  // CHECK-NEXT:    cir.call @use(%[[R]])
+  cir.func private @use(!s32i)
+  cir.func @scope_results_in_loop(%c: !cir.bool, %a: !s32i) {
+    cir.while {
+      %t = cir.const #cir.bool<true> : !cir.bool
+      cir.condition(%t)
+    } do {
+      %r = cir.scope {
+        cir.brcond %c ^bb1, ^bb2
+      ^bb1:
+        cir.yield %a : !s32i
+      ^bb2:
+        cir.break
+      } : !s32i
+      cir.call @use(%r) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+}

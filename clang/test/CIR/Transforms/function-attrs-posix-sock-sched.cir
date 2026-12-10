@@ -1,0 +1,65 @@
+// RUN: cir-opt %s --split-input-file --cir-function-attrs -o - | FileCheck %s
+//
+// Verifies `FunctionAttrs.cpp` annotates 8 disassembly-verified bare POSIX
+// zero-pointer socket/scheduler/priority syscalls (`listen`, `shutdown`,
+// `setsid`, `setpriority` with `inaccessiblemem: readwrite, errnomem: write`,
+// and `sched_get_priority_max`, `sched_get_priority_min`, `sched_getscheduler`,
+// `getpriority` with `inaccessiblemem: read, errnomem: write`), keeping
+// Windows, wrong-signature decoys, and `-fno-builtin` bare.
+
+// 1. Positive (Linux & Darwin): all 8 POSIX syscalls annotated cleanly.
+// CHECK-LABEL: module attributes {cir.triple = "x86_64-unknown-linux-gnu"}
+// CHECK: cir.func private @setsid() -> !s32i extra(
+// CHECK: cir.func private @sched_get_priority_max(!s32i) -> !s32i extra(
+// CHECK: cir.func private @sched_get_priority_min(!s32i) -> !s32i extra(
+// CHECK: cir.func private @sched_getscheduler(!s32i) -> !s32i extra(
+// CHECK: cir.func private @listen(!s32i, !s32i) -> !s32i extra(
+// CHECK: cir.func private @shutdown(!s32i, !s32i) -> !s32i extra(
+// CHECK: cir.func private @getpriority(!s32i, !u32i) -> !s32i extra(
+// CHECK: cir.func private @setpriority(!s32i, !u32i, !s32i) -> !s32i extra(
+// CHECK: cir.func private @listen_wrong(!cir.ptr<!s32i>, !s32i) -> !s32i{{$}}
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  cir.func private @setsid() -> !s32i
+  cir.func private @sched_get_priority_max(!s32i) -> !s32i
+  cir.func private @sched_get_priority_min(!s32i) -> !s32i
+  cir.func private @sched_getscheduler(!s32i) -> !s32i
+  cir.func private @listen(!s32i, !s32i) -> !s32i
+  cir.func private @shutdown(!s32i, !s32i) -> !s32i
+  cir.func private @getpriority(!s32i, !u32i) -> !s32i
+  cir.func private @setpriority(!s32i, !u32i, !s32i) -> !s32i
+  cir.func private @listen_wrong(!cir.ptr<!s32i>, !s32i) -> !s32i
+}
+
+// -----
+
+// 2. Windows: all stay bare!
+// CHECK-LABEL: module attributes {cir.triple = "x86_64-pc-windows-msvc"}
+// CHECK: cir.func private @listen(!s32i, !s32i) -> !s32i{{$}}
+// CHECK: cir.func private @shutdown(!s32i, !s32i) -> !s32i{{$}}
+// CHECK: cir.func private @getpriority(!s32i, !u32i) -> !s32i{{$}}
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+
+module attributes {cir.triple = "x86_64-pc-windows-msvc"} {
+  cir.func private @listen(!s32i, !s32i) -> !s32i
+  cir.func private @shutdown(!s32i, !s32i) -> !s32i
+  cir.func private @getpriority(!s32i, !u32i) -> !s32i
+}
+
+// -----
+
+// 3. Blanket `-fno-builtin`: stays bare!
+// CHECK-LABEL: module attributes {cir.triple = "x86_64-unknown-linux-gnu"}
+// CHECK: cir.func private @shutdown(!s32i, !s32i) -> !s32i{{$}}
+!s32i = !cir.int<s, 32>
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  cir.func private @shutdown(!s32i, !s32i) -> !s32i
+  cir.func dso_local @caller(%a: !s32i, %b: !s32i) -> !s32i extra(#cir<extra({"no-builtins"})>) {
+    %r = cir.call @shutdown(%a, %b) : (!s32i, !s32i) -> !s32i
+    cir.return %r : !s32i
+  }
+}

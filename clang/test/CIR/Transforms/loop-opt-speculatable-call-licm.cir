@@ -1,0 +1,266 @@
+// RUN: cir-opt %s --cir-loop-opt="transforms=licm" | FileCheck %s
+//
+// Verifies `LoopOpt` LICM hoists loop-invariant calls to `speculatable`
+// `memory(none)` + `nothrow` + `willreturn` + `nofree` + `nosync` callees (both
+// declarations and multi-block definitions) and C99 `rintf`, while keeping
+// non-`speculatable`, memory-reading, missing-`willreturn`, `convergent`
+// (callee or callsite), `strictfp` (callee or callsite), and `no-nans-fp-math`
+// calls inside the loop.
+
+!s32i = !cir.int<s, 32>
+!f32 = !cir.float
+
+#spec_pure = #cir<extra({memory = array<i32: 0, 0, 0, 0>, nofree, nosync, nothrow, speculatable, willreturn})>
+#nonspec_pure = #cir<extra({memory = array<i32: 0, 0, 0, 0>, nofree, nosync, nothrow, willreturn})>
+#spec_read = #cir<extra({memory = array<i32: 1, 0, 0, 0>, nofree, nosync, nothrow, speculatable, willreturn})>
+#spec_nowillret = #cir<extra({memory = array<i32: 0, 0, 0, 0>, nofree, nosync, nothrow, speculatable})>
+#spec_conv = #cir<extra({convergent, memory = array<i32: 0, 0, 0, 0>, nofree, nosync, nothrow, speculatable, willreturn})>
+#spec_nnan = #cir<extra({memory = array<i32: 0, 0, 0, 0>, "no-nans-fp-math" = "true", nofree, nosync, nothrow, speculatable, willreturn})>
+#callsite_conv = #cir<extra({convergent = #cir.convergent})>
+#callsite_strictfp = #cir<extra({strictfp})>
+#callsite_nobuiltin = #cir<extra({"no-builtin-rintf", nobuiltin})>
+
+module {
+  cir.func private @spec_gelu(!f32) -> !f32 extra(#spec_pure)
+  cir.func private @spec_noundef_fn(!s32i {cir.noundef}) -> !s32i extra(#spec_pure)
+  cir.func private @spec_range_fn(!s32i {cir.range = [0 : i32, 10 : i32]}) -> !s32i extra(#spec_pure)
+  cir.func private @rintf(!f32) -> !f32
+  cir.func private @may_trap_div(!s32i) -> !s32i extra(#nonspec_pure)
+  cir.func private @spec_reads_mem(!f32) -> !f32 extra(#spec_read)
+  cir.func private @spec_may_loop(!f32) -> !f32 extra(#spec_nowillret)
+  cir.func private @spec_convergent(!f32) -> !f32 extra(#spec_conv)
+  cir.func private @spec_nnan_fn(!f32) -> !f32 extra(#spec_nnan)
+
+  // Multi-block `speculatable` `memory(none)` helper.
+  cir.func internal private @multi_block_clamp(%x: !f32) -> !f32 extra(#spec_pure) {
+    %zero = cir.const #cir.fp<0.000000e+00> : !f32
+    %gt = cir.cmp(gt, %x, %zero) : !f32, !cir.bool
+    cir.if %gt {
+      cir.return %x : !f32
+    }
+    cir.return %zero : !f32
+  }
+
+  // 1. Positive: `spec_gelu`, `multi_block_clamp`, and `rintf` hoist before
+  //    `cir.for`.
+  // CHECK-LABEL: cir.func @hoist_speculatable_and_rintf
+  // CHECK: cir.call @spec_gelu(
+  // CHECK: cir.call @multi_block_clamp(
+  // CHECK: cir.call @rintf(
+  // CHECK: cir.for : cond {
+  // CHECK-NOT: cir.call @spec_gelu
+  // CHECK-NOT: cir.call @multi_block_clamp
+  // CHECK-NOT: cir.call @rintf
+  // CHECK: cir.return
+  cir.func @hoist_speculatable_and_rintf(%n: !s32i, %x: !f32, %out: !cir.ptr<!f32>) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init]
+    %zero = cir.const #cir.int<0> : !s32i
+    %one = cir.const #cir.int<1> : !s32i
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %g = cir.call @spec_gelu(%x) : (!f32) -> !f32
+      %m = cir.call @multi_block_clamp(%x) : (!f32) -> !f32
+      %r = cir.call @rintf(%x) : (!f32) -> !f32
+      %s1 = cir.binop(add, %g, %m) : !f32
+      %s2 = cir.binop(add, %s1, %r) : !f32
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+      cir.store %s2, %p : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 2. Negatives: non-`speculatable`, memory-reading, missing `willreturn`,
+  //    callee/callsite `convergent`, callsite `strictfp`, and `no-nans-fp-math`
+  //    ALL stay inside `cir.for`!
+  // CHECK-LABEL: cir.func @keep_unsafe_calls_in_loop
+  // CHECK-NOT: cir.call @
+  // CHECK: cir.for : cond {
+  // CHECK: cir.call @may_trap_div(
+  // CHECK: cir.call @spec_reads_mem(
+  // CHECK: cir.call @spec_may_loop(
+  // CHECK: cir.call @spec_convergent(
+  // CHECK: cir.call @spec_nnan_fn(
+  // CHECK: cir.call @spec_gelu({{.*}}) : {{.*}} extra(#
+  // CHECK: cir.call @spec_gelu({{.*}}) : {{.*}} extra(#
+  // CHECK: cir.return
+  cir.func @keep_unsafe_calls_in_loop(%n: !s32i, %d: !s32i, %x: !f32,
+                                      %out: !cir.ptr<!f32>, %iout: !cir.ptr<!s32i>) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init]
+    %zero = cir.const #cir.int<0> : !s32i
+    %one = cir.const #cir.int<1> : !s32i
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %q = cir.call @may_trap_div(%d) : (!s32i) -> !s32i
+      %r1 = cir.call @spec_reads_mem(%x) : (!f32) -> !f32
+      %r2 = cir.call @spec_may_loop(%x) : (!f32) -> !f32
+      %r3 = cir.call @spec_convergent(%x) : (!f32) -> !f32
+      %r4 = cir.call @spec_nnan_fn(%x) : (!f32) -> !f32
+      %r5 = cir.call @spec_gelu(%x) : (!f32) -> !f32 extra(#callsite_conv)
+      %r6 = cir.call @spec_gelu(%x) : (!f32) -> !f32 extra(#callsite_strictfp)
+      %a = cir.binop(add, %r1, %r2) : !f32
+      %b = cir.binop(add, %r3, %r4) : !f32
+      %e = cir.binop(add, %r5, %r6) : !f32
+      %s = cir.binop(add, %a, %b) : !f32
+      %t = cir.binop(add, %s, %e) : !f32
+      %pf = cir.ptr_stride %out, %iv : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+      cir.store %t, %pf : !f32, !cir.ptr<!f32>
+      %pi = cir.ptr_stride %iout, %iv : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      cir.store %q, %pi : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 3. Negative (MUST-FIX #1): conditionally initialized local `alloca` before
+  //    a possibly 0-trip loop MUST NOT hoist `spec_gelu`/`rintf`/`spec_noundef_fn`
+  //    or `cir.range`-constrained calls before `cir.for`!
+  // CHECK-LABEL: cir.func @keep_cond_init_and_nobuiltin_in_loop
+  // CHECK-NOT: cir.call @spec_gelu
+  // CHECK-NOT: cir.call @spec_noundef_fn
+  // CHECK-NOT: cir.call @spec_range_fn
+  // CHECK-NOT: cir.call @rintf
+  // CHECK: cir.for : cond {
+  // CHECK: cir.call @spec_gelu(
+  // CHECK: cir.call @spec_noundef_fn(
+  // CHECK: cir.call @spec_range_fn(
+  // CHECK: cir.call @rintf({{.*}}) : {{.*}} extra(#
+  // CHECK: cir.return
+  cir.func @keep_cond_init_and_nobuiltin_in_loop(%n: !s32i, %k: !s32i, %x: !f32,
+                                                 %out: !cir.ptr<!f32>,
+                                                 %iout: !cir.ptr<!s32i>) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init]
+    %cond_x = cir.alloca !f32, !cir.ptr<!f32>, ["cond_x"]
+    %cond_k = cir.alloca !s32i, !cir.ptr<!s32i>, ["cond_k"]
+    %zero = cir.const #cir.int<0> : !s32i
+    %one = cir.const #cir.int<1> : !s32i
+    %pos = cir.cmp(gt, %n, %zero) : !s32i, !cir.bool
+    cir.if %pos {
+      cir.store %x, %cond_x : !f32, !cir.ptr<!f32>
+      cir.store %k, %cond_k : !s32i, !cir.ptr<!s32i>
+    }
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %lx = cir.load %cond_x : !cir.ptr<!f32>, !f32
+      %lk = cir.load %cond_k : !cir.ptr<!s32i>, !s32i
+      %g = cir.call @spec_gelu(%lx) : (!f32) -> !f32
+      %sn = cir.call @spec_noundef_fn(%lk) : (!s32i) -> !s32i
+      %sr = cir.call @spec_range_fn(%k) : (!s32i) -> !s32i
+      %nb = cir.call @rintf(%x) : (!f32) -> !f32 extra(#callsite_nobuiltin)
+      %sf = cir.binop(add, %g, %nb) : !f32
+      %si = cir.binop(add, %sn, %sr) : !s32i
+      %pf = cir.ptr_stride %out, %iv : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+      cir.store %sf, %pf : !f32, !cir.ptr<!f32>
+      %pi = cir.ptr_stride %iout, %iv : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      cir.store %si, %pi : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 4. Negative (V3): `cir.sqrt nnan`, `cir.vec.shuffle` with `-1` poison
+  //    lane, and a nested-region poison store inside the same `cir.if` that
+  //    encloses `cir.for` must NOT hoist `spec_gelu` / `spec_noundef_fn`.
+  // CHECK-LABEL: cir.func @keep_poison_sources_in_loop
+  // CHECK-NOT: cir.call @spec_gelu
+  // CHECK-NOT: cir.call @spec_noundef_fn
+  // CHECK: cir.for : cond {
+  // CHECK: cir.call @spec_gelu(
+  // CHECK: cir.call @spec_noundef_fn(
+  // CHECK: cir.for : cond {
+  // CHECK: cir.call @spec_noundef_fn(
+  // CHECK: cir.return
+  cir.func @keep_poison_sources_in_loop(%outer: !cir.bool, %n: !s32i,
+                                         %k: !s32i, %x: !f32,
+                                         %vec: !cir.vector<4 x !s32i>,
+                                         %fout: !cir.ptr<!f32>,
+                                         %iout: !cir.ptr<!s32i>) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init]
+    %j = cir.alloca !s32i, !cir.ptr<!s32i>, ["j", init]
+    %slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["slot", init]
+    %zero = cir.const #cir.int<0> : !s32i
+    %one = cir.const #cir.int<1> : !s32i
+    %z_idx = cir.const #cir.int<0> : !s32i
+    cir.store %zero, %slot : !s32i, !cir.ptr<!s32i>
+    %sq = cir.sqrt %x nnan : !f32
+    %sh = cir.vec.shuffle(%vec, %vec : !cir.vector<4 x !s32i>) [#cir.int<-1> : !s32i, #cir.int<0> : !s32i, #cir.int<1> : !s32i, #cir.int<2> : !s32i] : !cir.vector<4 x !s32i>
+    %lane = cir.vec.extract %sh[%z_idx : !s32i] : !cir.vector<4 x !s32i>
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %g = cir.call @spec_gelu(%sq) : (!f32) -> !f32
+      %sn = cir.call @spec_noundef_fn(%lane) : (!s32i) -> !s32i
+      %pf = cir.ptr_stride %fout, %iv : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+      cir.store %g, %pf : !f32, !cir.ptr<!f32>
+      %pi = cir.ptr_stride %iout, %iv : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      cir.store %sn, %pi : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.if %outer {
+      %p = cir.const #cir.poison : !s32i
+      cir.store %p, %slot : !s32i, !cir.ptr<!s32i>
+      %pos = cir.cmp(gt, %n, %zero) : !s32i, !cir.bool
+      cir.if %pos {
+        cir.store %k, %slot : !s32i, !cir.ptr<!s32i>
+      }
+      cir.store %zero, %j : !s32i, !cir.ptr<!s32i>
+      cir.for : cond {
+        %jv = cir.load %j : !cir.ptr<!s32i>, !s32i
+        %c = cir.cmp(lt, %jv, %n) : !s32i, !cir.bool
+        cir.condition(%c)
+      } body {
+        %jv = cir.load %j : !cir.ptr<!s32i>, !s32i
+        %ls = cir.load %slot : !cir.ptr<!s32i>, !s32i
+        %sn = cir.call @spec_noundef_fn(%ls) : (!s32i) -> !s32i
+        %pi = cir.ptr_stride %iout, %jv : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+        cir.store %sn, %pi : !s32i, !cir.ptr<!s32i>
+        cir.yield
+      } step {
+        %jv = cir.load %j : !cir.ptr<!s32i>, !s32i
+        %nx = cir.binop(add, %jv, %one) : !s32i
+        cir.store %nx, %j : !s32i, !cir.ptr<!s32i>
+        cir.yield
+      }
+    }
+    cir.return
+  }
+}

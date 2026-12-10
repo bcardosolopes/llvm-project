@@ -1,0 +1,161 @@
+// RUN: cir-opt %s --split-input-file -cir-call-conv-lowering -o %t.cir
+// RUN: cir-translate --split-input-file --cir-to-llvmir %t.cir -o %t.ll
+// RUN: FileCheck %s --input-file=%t.ll
+
+// The variable a record parameter's local records (`cir.debug_local`, as
+// -fclangir-debug-info-at-cirgen writes it) when the block argument has
+// uses besides its init store, as `forward-records` makes them. When the
+// local takes over the parameter's new slot, the variable moves to it, as
+// classic CodeGen declares the parameter. When it does not, the local
+// stays the variable's home, filled from the slot, and the copies the
+// other uses get (`param.copy`, a copy from the slot per use) hold no
+// variable.
+
+!s32i = !cir.int<s, 32>
+!rec_Big = !cir.record<struct "Big" {!cir.array<!s32i x 8>}>
+#file = #llvm.di_file<"t.cpp" in "/">
+#cu = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_C_plus_plus_14, file = #file, isOptimized = false, emissionKind = Full>
+#big = #llvm.di_composite_type<tag = DW_TAG_structure_type, name = "Big", file = #file, line = 1, sizeInBits = 256>
+#fty = #llvm.di_subroutine_type<types = #llvm.di_null_type, #big>
+#spA = #llvm.di_subprogram<id = distinct[1]<>, compileUnit = #cu, scope = #file, name = "take_over", file = #file, line = 4, subprogramFlags = Definition, type = #fty>
+#spB = #llvm.di_subprogram<id = distinct[2]<>, compileUnit = #cu, scope = #file, name = "own_local", file = #file, line = 8, subprogramFlags = Definition, type = #fty>
+#spC = #llvm.di_subprogram<id = distinct[3]<>, compileUnit = #cu, scope = #file, name = "own_local_one_use", file = #file, line = 12, subprogramFlags = Definition, type = #fty>
+#bA = #llvm.di_local_variable<scope = #spA, name = "b", file = #file, line = 4, arg = 1, type = #big>
+#bB = #llvm.di_local_variable<scope = #spB, name = "b", file = #file, line = 8, arg = 1, type = #big>
+#bC = #llvm.di_local_variable<scope = #spC, name = "b", file = #file, line = 12, arg = 1, type = #big>
+#fA = loc(fused<#spA>["t.cpp":4:6])
+#fB = loc(fused<#spB>["t.cpp":8:6])
+#fC = loc(fused<#spC>["t.cpp":12:6])
+#lA = loc(fused<#spA>["t.cpp":4:20])
+#lB = loc(fused<#spB>["t.cpp":8:20])
+#lC = loc(fused<#spC>["t.cpp":12:20])
+module attributes {cir.triple = "aarch64-unknown-linux-android29",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @sink(!rec_Big)
+  cir.func private @use(!cir.ptr<!rec_Big>)
+
+  // Passed Indirect: the variable is where the slot's pointer points.
+  // CHECK-LABEL: define void @take_over(ptr {{.*}}%0)
+  // CHECK: %[[P:[0-9]+]] = alloca ptr
+  // CHECK-NEXT: #dbg_declare(ptr %[[P]], ![[A:[0-9]+]], !DIExpression(DW_OP_deref),
+  // CHECK-NEXT: store ptr %0, ptr %[[P]]
+  // CHECK-NOT: #dbg_
+  // CHECK: call void @sink(
+  // CHECK-NOT: #dbg_
+  // CHECK: ret void
+  // CHECK-LABEL: define void @own_local(ptr {{.*}}%0)
+  // CHECK: #dbg_declare(ptr %[[L:[0-9]+]], ![[B:[0-9]+]], !DIExpression(),
+  // CHECK-NEXT: call void @use(ptr noundef %[[L]])
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 4 %[[L]], ptr
+  // CHECK-NOT: #dbg_
+  // CHECK: call void @llvm.memcpy.p0.p0.i64(ptr align 4 %[[CP:[0-9]+]], ptr
+  // CHECK-NEXT: call void @sink(ptr {{.*}}%[[CP]])
+  // CHECK-NOT: #dbg_
+  // CHECK: ret void
+  // CHECK-LABEL: define void @own_local_one_use(ptr {{.*}}%0)
+  // CHECK: %[[L1:[0-9]+]] = alloca %struct.Big
+  // CHECK-NEXT: #dbg_declare(ptr %[[L1]], ![[C:[0-9]+]], !DIExpression(),
+  // CHECK-NEXT: call void @use(ptr noundef %[[L1]])
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 4 %[[L1]], ptr
+  // CHECK-NOT: #dbg_
+  // CHECK: ret void
+  // CHECK-DAG: ![[A]] = !DILocalVariable(name: "b", arg: 1,
+  // CHECK-DAG: ![[B]] = !DILocalVariable(name: "b", arg: 1,
+  // CHECK-DAG: ![[C]] = !DILocalVariable(name: "b", arg: 1,
+  cir.func @take_over(%arg0: !rec_Big loc(#fA)) attributes {cir.debug_subprogram = #spA} {
+    %0 = cir.alloca !rec_Big, !cir.ptr<!rec_Big>, ["b", init] {alignment = 4 : i64, cir.debug_local = #bA, cir.debug_local_loc = #lA} loc(#fA)
+    cir.store %arg0, %0 : !rec_Big, !cir.ptr<!rec_Big> loc(#fA)
+    cir.call @sink(%arg0) : (!rec_Big) -> () loc(#fA)
+    cir.call @use(%0) : (!cir.ptr<!rec_Big>) -> () loc(#fA)
+    cir.return loc(#fA)
+  } loc(#fA)
+  cir.func @own_local(%arg0: !rec_Big loc(#fB)) attributes {cir.debug_subprogram = #spB} {
+    %0 = cir.alloca !rec_Big, !cir.ptr<!rec_Big>, ["b", init] {alignment = 4 : i64, cir.debug_local = #bB, cir.debug_local_loc = #lB} loc(#fB)
+    cir.call @use(%0) : (!cir.ptr<!rec_Big>) -> () loc(#fB)
+    cir.store %arg0, %0 : !rec_Big, !cir.ptr<!rec_Big> loc(#fB)
+    cir.call @sink(%arg0) : (!rec_Big) -> () loc(#fB)
+    cir.call @use(%0) : (!cir.ptr<!rec_Big>) -> () loc(#fB)
+    cir.return loc(#fB)
+  } loc(#fB)
+  cir.func @own_local_one_use(%arg0: !rec_Big loc(#fC)) attributes {cir.debug_subprogram = #spC} {
+    %0 = cir.alloca !rec_Big, !cir.ptr<!rec_Big>, ["b", init] {alignment = 4 : i64, cir.debug_local = #bC, cir.debug_local_loc = #lC} loc(#fC)
+    cir.call @use(%0) : (!cir.ptr<!rec_Big>) -> () loc(#fC)
+    cir.store %arg0, %0 : !rec_Big, !cir.ptr<!rec_Big> loc(#fC)
+    cir.call @use(%0) : (!cir.ptr<!rec_Big>) -> () loc(#fC)
+    cir.return loc(#fC)
+  } loc(#fC)
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+!rec_Big = !cir.record<struct "Big" {!cir.array<!s32i x 8>}>
+#file = #llvm.di_file<"t.cpp" in "/">
+#cu = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_C_plus_plus_14, file = #file, isOptimized = false, emissionKind = Full>
+#big = #llvm.di_composite_type<tag = DW_TAG_structure_type, name = "Big", file = #file, line = 1, sizeInBits = 256>
+#fty = #llvm.di_subroutine_type<types = #llvm.di_null_type, #big>
+#spA = #llvm.di_subprogram<id = distinct[1]<>, compileUnit = #cu, scope = #file, name = "take_over", file = #file, line = 4, subprogramFlags = Definition, type = #fty>
+#spB = #llvm.di_subprogram<id = distinct[2]<>, compileUnit = #cu, scope = #file, name = "own_local", file = #file, line = 8, subprogramFlags = Definition, type = #fty>
+#spC = #llvm.di_subprogram<id = distinct[3]<>, compileUnit = #cu, scope = #file, name = "own_local_one_use", file = #file, line = 12, subprogramFlags = Definition, type = #fty>
+#bA = #llvm.di_local_variable<scope = #spA, name = "b", file = #file, line = 4, arg = 1, type = #big>
+#bB = #llvm.di_local_variable<scope = #spB, name = "b", file = #file, line = 8, arg = 1, type = #big>
+#bC = #llvm.di_local_variable<scope = #spC, name = "b", file = #file, line = 12, arg = 1, type = #big>
+#fA = loc(fused<#spA>["t.cpp":4:6])
+#fB = loc(fused<#spB>["t.cpp":8:6])
+#fC = loc(fused<#spC>["t.cpp":12:6])
+#lA = loc(fused<#spA>["t.cpp":4:20])
+#lB = loc(fused<#spB>["t.cpp":8:20])
+#lC = loc(fused<#spC>["t.cpp":12:20])
+module attributes {cir.triple = "x86_64-unknown-linux-gnu",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @sink(!rec_Big)
+  cir.func private @use(!cir.ptr<!rec_Big>)
+
+  // Passed byval: the variable is in the caller's copy, as classic CodeGen
+  // declares it.
+  // CHECK-LABEL: define void @take_over(ptr noundef byval(%struct.Big) {{.*}}%0)
+  // CHECK-NEXT: #dbg_declare(ptr %0, ![[A:[0-9]+]], !DIExpression(),
+  // CHECK-NOT: #dbg_
+  // CHECK: ret void
+  // CHECK-LABEL: define void @own_local(ptr noundef byval(%struct.Big) {{.*}}%0)
+  // CHECK: #dbg_declare(ptr %[[L:[0-9]+]], ![[B:[0-9]+]], !DIExpression(),
+  // CHECK-NEXT: call void @use(ptr noundef %[[L]])
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 4 %[[L]], ptr align {{[0-9]+}} %0,
+  // CHECK-NOT: #dbg_
+  // CHECK: call void @llvm.memcpy.p0.p0.i64(ptr align {{[0-9]+}} %[[CP:[0-9]+]], ptr align {{[0-9]+}} %0,
+  // CHECK-NEXT: call void @sink(ptr {{.*}}%[[CP]])
+  // CHECK-NOT: #dbg_
+  // CHECK: ret void
+  // CHECK-LABEL: define void @own_local_one_use(ptr noundef byval(%struct.Big) {{.*}}%0)
+  // CHECK: %[[L1:[0-9]+]] = alloca %struct.Big
+  // CHECK-NEXT: #dbg_declare(ptr %[[L1]], ![[C:[0-9]+]], !DIExpression(),
+  // CHECK-NEXT: call void @use(ptr noundef %[[L1]])
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i64(ptr align 4 %[[L1]], ptr align {{[0-9]+}} %0,
+  // CHECK-NOT: #dbg_
+  // CHECK: ret void
+  // CHECK-DAG: ![[A]] = !DILocalVariable(name: "b", arg: 1,
+  // CHECK-DAG: ![[B]] = !DILocalVariable(name: "b", arg: 1,
+  // CHECK-DAG: ![[C]] = !DILocalVariable(name: "b", arg: 1,
+  cir.func @take_over(%arg0: !rec_Big loc(#fA)) attributes {cir.debug_subprogram = #spA} {
+    %0 = cir.alloca !rec_Big, !cir.ptr<!rec_Big>, ["b", init] {alignment = 4 : i64, cir.debug_local = #bA, cir.debug_local_loc = #lA} loc(#fA)
+    cir.store %arg0, %0 : !rec_Big, !cir.ptr<!rec_Big> loc(#fA)
+    cir.call @sink(%arg0) : (!rec_Big) -> () loc(#fA)
+    cir.call @use(%0) : (!cir.ptr<!rec_Big>) -> () loc(#fA)
+    cir.return loc(#fA)
+  } loc(#fA)
+  cir.func @own_local(%arg0: !rec_Big loc(#fB)) attributes {cir.debug_subprogram = #spB} {
+    %0 = cir.alloca !rec_Big, !cir.ptr<!rec_Big>, ["b", init] {alignment = 4 : i64, cir.debug_local = #bB, cir.debug_local_loc = #lB} loc(#fB)
+    cir.call @use(%0) : (!cir.ptr<!rec_Big>) -> () loc(#fB)
+    cir.store %arg0, %0 : !rec_Big, !cir.ptr<!rec_Big> loc(#fB)
+    cir.call @sink(%arg0) : (!rec_Big) -> () loc(#fB)
+    cir.call @use(%0) : (!cir.ptr<!rec_Big>) -> () loc(#fB)
+    cir.return loc(#fB)
+  } loc(#fB)
+  cir.func @own_local_one_use(%arg0: !rec_Big loc(#fC)) attributes {cir.debug_subprogram = #spC} {
+    %0 = cir.alloca !rec_Big, !cir.ptr<!rec_Big>, ["b", init] {alignment = 4 : i64, cir.debug_local = #bC, cir.debug_local_loc = #lC} loc(#fC)
+    cir.call @use(%0) : (!cir.ptr<!rec_Big>) -> () loc(#fC)
+    cir.store %arg0, %0 : !rec_Big, !cir.ptr<!rec_Big> loc(#fC)
+    cir.call @use(%0) : (!cir.ptr<!rec_Big>) -> () loc(#fC)
+    cir.return loc(#fC)
+  } loc(#fC)
+}

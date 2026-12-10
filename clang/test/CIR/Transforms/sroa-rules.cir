@@ -1,0 +1,202 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-sroa))' -o - | FileCheck %s
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-sroa{refuse-unsplit-copies=false whole-copy-slices=false}))' -o - | FileCheck %s --check-prefix=OFF
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-sroa,cir-structured-mem2reg))' -o - | FileCheck %s --check-prefix=MEM2REG
+//
+// The two rules of cir-sroa keep whole the locals whose split would only add
+// copies. With the rules off (OFF), every local here splits.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!rec_P = !cir.record<struct "P" {!s32i, !s32i}>
+!rec_Addr = !cir.record<struct "Addr" {!cir.array<!u8i x 8>}>
+!rec_H = !cir.record<struct "H" {!cir.ptr<!s32i>}>
+module {
+  cir.global external @g = #cir.int<0> : !s32i
+  cir.global external @gp = #cir.zero : !rec_P
+
+  // refuse-unsplit-copies: the copy goes to a global, which stays whole, so
+  // `p` stays whole and the copy stays one copy.
+  // CHECK-LABEL: cir.func @copy_to_global(
+  // CHECK:         %[[P:.*]] = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"]
+  // CHECK:         %[[G:.*]] = cir.get_global @gp
+  // CHECK:         cir.copy %[[P]] to %[[G]]
+  // OFF-LABEL:   cir.func @copy_to_global(
+  // OFF-NOT:       cir.alloca !rec_P
+  // OFF:           cir.alloca !s32i, !cir.ptr<!s32i>, ["p.x"]
+  // OFF:           cir.alloca !s32i, !cir.ptr<!s32i>, ["p.y"]
+  // OFF-NOT:       cir.copy {{.*}} : !cir.ptr<!rec_P>
+  // OFF:           cir.return
+  cir.func @copy_to_global() {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 4 : i64}
+    %c1 = cir.const #cir.int<1> : !s32i
+    %c2 = cir.const #cir.int<2> : !s32i
+    %1 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %c1, %1 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.get_member %0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %c2, %2 : !s32i, !cir.ptr<!s32i>
+    %g = cir.get_global @gp : !cir.ptr<!rec_P>
+    cir.copy %0 to %g : !cir.ptr<!rec_P>
+    cir.return
+  }
+
+  // refuse-unsplit-copies, the exception: a copy from an argument's memory
+  // splits `p`, so mem2reg reads the argument's members.
+  // CHECK-LABEL: cir.func @copy_from_argument(
+  // CHECK-NOT:     cir.alloca !rec_P
+  // CHECK:         cir.return
+  // MEM2REG-LABEL: cir.func @copy_from_argument(
+  // MEM2REG-NOT:     cir.alloca
+  // MEM2REG-NOT:     cir.copy
+  // MEM2REG:         cir.get_member %arg0[0]
+  // MEM2REG:         cir.return
+  cir.func @copy_from_argument(%src: !cir.ptr<!rec_P>) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 4 : i64}
+    cir.copy %src to %0 : !cir.ptr<!rec_P>
+    %1 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %2 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    cir.return %2 : !s32i
+  }
+
+  // The same through a pointer loaded from an argument: the memory the
+  // argument reaches includes what a pointer loaded from it points to.
+  // CHECK-LABEL: cir.func @copy_through_loaded_pointer(
+  // CHECK-NOT:     cir.alloca !rec_P
+  // CHECK:         cir.return
+  // OFF-LABEL:   cir.func @copy_through_loaded_pointer(
+  // OFF-NOT:       cir.alloca !rec_P
+  // OFF:           cir.return
+  cir.func @copy_through_loaded_pointer(%pp: !cir.ptr<!cir.ptr<!rec_P>>) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 4 : i64}
+    %1 = cir.load %pp : !cir.ptr<!cir.ptr<!rec_P>>, !cir.ptr<!rec_P>
+    cir.copy %1 to %0 : !cir.ptr<!rec_P>
+    %2 = cir.get_member %0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %3 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    cir.return %3 : !s32i
+  }
+
+  // refuse-unsplit-copies, in turn: `p` stays whole for its copy to the
+  // global, so `q`, copied to `p`, stays whole too.
+  // CHECK-LABEL: cir.func @refused_in_turn(
+  // CHECK:         %[[Q:.*]] = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["q"]
+  // CHECK:         %[[P:.*]] = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"]
+  // CHECK:         cir.copy %[[Q]] to %[[P]]
+  // CHECK:         cir.copy %[[P]] to %{{.*}}
+  // OFF-LABEL:   cir.func @refused_in_turn(
+  // OFF-NOT:       cir.alloca !rec_P
+  // OFF:           cir.alloca !s32i, !cir.ptr<!s32i>, ["q.x"]
+  // OFF:           cir.alloca !s32i, !cir.ptr<!s32i>, ["p.y"]
+  // OFF:           cir.return
+  cir.func @refused_in_turn() {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["q"] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 4 : i64}
+    %c1 = cir.const #cir.int<1> : !s32i
+    %2 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %c1, %2 : !s32i, !cir.ptr<!s32i>
+    %3 = cir.get_member %0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %c1, %3 : !s32i, !cir.ptr<!s32i>
+    cir.copy %0 to %1 : !cir.ptr<!rec_P>
+    %g = cir.get_global @gp : !cir.ptr<!rec_P>
+    cir.copy %1 to %g : !cir.ptr<!rec_P>
+    cir.return
+  }
+
+  // whole-copy-slices: an address record whose bytes only move whole between
+  // locals stays one local each, not one local per byte.
+  // CHECK-LABEL: cir.func @bytes_move_whole(
+  // CHECK:         %[[A:.*]] = cir.alloca !rec_Addr, !cir.ptr<!rec_Addr>, ["a"]
+  // CHECK:         %[[B:.*]] = cir.alloca !rec_Addr, !cir.ptr<!rec_Addr>, ["b"]
+  // CHECK:         cir.copy %[[A]] to %[[B]]
+  // CHECK-NOT:     cir.alloca !u8i
+  // OFF-LABEL:   cir.func @bytes_move_whole(
+  // OFF-NOT:       cir.alloca !rec_Addr
+  // OFF:           cir.alloca !u8i, !cir.ptr<!u8i>, ["a.0.0"]
+  // OFF:           cir.alloca !u8i, !cir.ptr<!u8i>, ["b.0.7"]
+  // OFF-COUNT-8:   cir.copy {{.*}} : !cir.ptr<!u8i>
+  // OFF:           cir.return
+  cir.func @bytes_move_whole() -> !u8i {
+    %0 = cir.alloca !rec_Addr, !cir.ptr<!rec_Addr>, ["a"] {alignment = 1 : i64}
+    %1 = cir.alloca !rec_Addr, !cir.ptr<!rec_Addr>, ["b"] {alignment = 1 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    %len = cir.const #cir.int<8> : !cir.int<u, 64>
+    %2 = cir.cast bitcast %0 : !cir.ptr<!rec_Addr> -> !cir.ptr<!cir.void>
+    cir.libc.memset %len bytes from %2 set to %c0 : !cir.ptr<!cir.void>, !s32i, !cir.int<u, 64>
+    cir.copy %0 to %1 : !cir.ptr<!rec_Addr>
+    %3 = cir.load %1 : !cir.ptr<!rec_Addr>, !rec_Addr
+    %4 = cir.extract_member %3[0] : !rec_Addr -> !cir.array<!u8i x 8>
+    %5 = cir.extract_member %4[3] : !cir.array<!u8i x 8> -> !u8i
+    cir.return %5 : !u8i
+  }
+
+  // whole-copy-slices, the exception: libc++ moves an object holding a pointer
+  // argument through a temporary into an exception guard. Argument data
+  // reaches the relay `u` through the copy from `t`, so all three split, and
+  // mem2reg takes the argument out of memory.
+  // CHECK-LABEL: cir.func @argument_relay(
+  // CHECK-NOT:     cir.alloca !rec_H
+  // CHECK:         cir.alloca !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, ["t.p"]
+  // CHECK:         cir.alloca !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, ["u.p"]
+  // CHECK:         cir.alloca !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, ["v.p"]
+  // CHECK:         cir.return
+  // MEM2REG-LABEL: cir.func @argument_relay(
+  // MEM2REG-NOT:     cir.alloca
+  // MEM2REG:         %[[V:.*]] = cir.load %arg0
+  // MEM2REG:         cir.return %[[V]]
+  cir.func @argument_relay(%a: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.alloca !rec_H, !cir.ptr<!rec_H>, ["t"] {alignment = 8 : i64}
+    %1 = cir.alloca !rec_H, !cir.ptr<!rec_H>, ["u"] {alignment = 8 : i64}
+    %2 = cir.alloca !rec_H, !cir.ptr<!rec_H>, ["v"] {alignment = 8 : i64}
+    %3 = cir.get_member %0[0] {name = "p"} : !cir.ptr<!rec_H> -> !cir.ptr<!cir.ptr<!s32i>>
+    cir.store %a, %3 : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>
+    cir.copy %0 to %1 : !cir.ptr<!rec_H>
+    cir.copy %1 to %2 : !cir.ptr<!rec_H>
+    %4 = cir.get_member %2[0] {name = "p"} : !cir.ptr<!rec_H> -> !cir.ptr<!cir.ptr<!s32i>>
+    %5 = cir.load %4 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i>
+    %6 = cir.load %5 : !cir.ptr<!s32i>, !s32i
+    cir.return %6 : !s32i
+  }
+
+  // whole-copy-slices, the exception through a copy: `t` only moves whole,
+  // but it is copied from an argument's memory, so it and `u` split.
+  // CHECK-LABEL: cir.func @argument_copy_relay(
+  // CHECK-NOT:     cir.alloca !rec_H
+  // CHECK:         cir.return
+  // MEM2REG-LABEL: cir.func @argument_copy_relay(
+  // MEM2REG-NOT:     cir.alloca
+  // MEM2REG:         cir.return
+  cir.func @argument_copy_relay(%src: !cir.ptr<!rec_H>) -> !s32i {
+    %0 = cir.alloca !rec_H, !cir.ptr<!rec_H>, ["t"] {alignment = 8 : i64}
+    %1 = cir.alloca !rec_H, !cir.ptr<!rec_H>, ["u"] {alignment = 8 : i64}
+    cir.copy %src to %0 : !cir.ptr<!rec_H>
+    cir.copy %0 to %1 : !cir.ptr<!rec_H>
+    %2 = cir.get_member %1[0] {name = "p"} : !cir.ptr<!rec_H> -> !cir.ptr<!cir.ptr<!s32i>>
+    %3 = cir.load %2 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i>
+    %4 = cir.load %3 : !cir.ptr<!s32i>, !s32i
+    cir.return %4 : !s32i
+  }
+
+  // The same relay with a global's address instead of an argument: `u` only
+  // moves whole and no argument data reaches it, so it stays whole, and so,
+  // in turn, do `t` and `v`.
+  // CHECK-LABEL: cir.func @global_relay(
+  // CHECK:         cir.alloca !rec_H, !cir.ptr<!rec_H>, ["t"]
+  // CHECK:         cir.alloca !rec_H, !cir.ptr<!rec_H>, ["u"]
+  // CHECK:         cir.alloca !rec_H, !cir.ptr<!rec_H>, ["v"]
+  // OFF-LABEL:   cir.func @global_relay(
+  // OFF-NOT:       cir.alloca !rec_H
+  // OFF:           cir.alloca !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, ["u.p"]
+  // OFF:           cir.return
+  cir.func @global_relay() -> !s32i {
+    %0 = cir.alloca !rec_H, !cir.ptr<!rec_H>, ["t"] {alignment = 8 : i64}
+    %1 = cir.alloca !rec_H, !cir.ptr<!rec_H>, ["u"] {alignment = 8 : i64}
+    %2 = cir.alloca !rec_H, !cir.ptr<!rec_H>, ["v"] {alignment = 8 : i64}
+    %g = cir.get_global @g : !cir.ptr<!s32i>
+    %3 = cir.get_member %0[0] {name = "p"} : !cir.ptr<!rec_H> -> !cir.ptr<!cir.ptr<!s32i>>
+    cir.store %g, %3 : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>
+    cir.copy %0 to %1 : !cir.ptr<!rec_H>
+    cir.copy %1 to %2 : !cir.ptr<!rec_H>
+    %4 = cir.get_member %2[0] {name = "p"} : !cir.ptr<!rec_H> -> !cir.ptr<!cir.ptr<!s32i>>
+    %5 = cir.load %4 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i>
+    %6 = cir.load %5 : !cir.ptr<!s32i>, !s32i
+    cir.return %6 : !s32i
+  }
+}

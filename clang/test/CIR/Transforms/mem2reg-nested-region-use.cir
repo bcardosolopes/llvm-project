@@ -1,0 +1,43 @@
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir.func(mem2reg))' \
+// RUN:   | FileCheck %s
+// RUN: cir-opt %s \
+// RUN:   --pass-pipeline='builtin.module(cir.func(mem2reg{follow-promotable-chains=true}))' \
+// RUN:   | FileCheck %s
+//
+// mem2reg on structured ClangIR: a local whose loads and stores are all in
+// the function's own region, but whose lifetime ends inside a nested region
+// on an early-return path, is promoted, and the nested lifetime marker goes
+// with it. mem2reg sorted such a marker by a block that is not in the
+// slot's region and asserted. A local loaded and stored inside the nested
+// region stays.
+
+!s32i = !cir.int<s, 32>
+
+module {
+  // CHECK-LABEL: cir.func @early_return
+  // CHECK-NOT: ["x"
+  // CHECK: cir.alloca !s32i, !cir.ptr<!s32i>, ["__retval"]
+  // CHECK-NOT: ["x"
+  // CHECK: cir.if
+  // CHECK: cir.return
+  // CHECK: cir.store %arg1
+  // CHECK: cir.return
+  cir.func @early_return(%arg0: !cir.bool, %arg1: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init] {alignment = 4 : i64}
+    %1 = cir.alloca !s32i, !cir.ptr<!s32i>, ["__retval"] {alignment = 4 : i64}
+    cir.lifetime.start %0 : !cir.ptr<!s32i>
+    cir.store %arg1, %0 : !s32i, !cir.ptr<!s32i>
+    cir.if %arg0 {
+      %2 = cir.const #cir.int<0> : !s32i
+      cir.store %2, %1 : !s32i, !cir.ptr<!s32i>
+      cir.lifetime.end %0 : !cir.ptr<!s32i>
+      %3 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+      cir.return %3 : !s32i
+    }
+    %4 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.store %4, %1 : !s32i, !cir.ptr<!s32i>
+    cir.lifetime.end %0 : !cir.ptr<!s32i>
+    %5 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    cir.return %5 : !s32i
+  }
+}

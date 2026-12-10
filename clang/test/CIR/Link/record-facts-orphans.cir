@@ -1,0 +1,62 @@
+// The entries of an input's record tables that name none of its records are
+// dropped. A pass after CIRGen can remove the last use of a record and leave
+// its entry behind. Two inputs' leftover entries for different anonymous
+// records can share a per-unit `anon.N` name, and a leftover entry for a named
+// record must not clash with the input that holds the record.
+//
+// RUN: rm -rf %t && split-file %s %t
+// RUN: cir-link %t/a.cir %t/b.cir -o - | FileCheck %s --check-prefix=AB
+// RUN: cir-link %t/b.cir %t/a.cir -o - | FileCheck %s --check-prefix=AB
+// RUN: cir-link %t/a.cir %t/c.cir -o - | FileCheck %s --check-prefix=AC
+// RUN: cir-link %t/c.cir %t/a.cir -o - | FileCheck %s --check-prefix=AC
+// RUN: cir-link %t/c.cir %t/d.cir -o - | FileCheck %s --check-prefix=CD
+// RUN: cir-link %t/d.cir %t/c.cir -o - | FileCheck %s --check-prefix=CD
+
+// Neither input holds its `anon.0`: no entry is left.
+// AB: module attributes {cir.record_abi = {}, cir.record_facts = {},
+// AB-SAME: cir.record_layout = {}
+
+// Only c's `anon.0` is held; its entries follow its new name.
+// AC: module attributes {cir.record_abi = {}, cir.record_facts = {
+// AC-SAME: anon.m0 = {flags = 80 : i64, num_real_members = 2 : i64}},
+// AC-SAME: cir.record_layout = {anon.m0 = array<i64: 128, 64, 64, 0, 0>},
+
+// `S` takes the facts of d, which holds it, not c's leftover entry.
+// CD: module attributes {cir.record_facts = {
+// CD-SAME: S = {flags = 80 : i64, num_real_members = 1 : i64},
+// CD-SAME: anon.m0 = {flags = 80 : i64, num_real_members = 2 : i64}},
+// CD-SAME: cir.record_layout = {S = array<i64: 32, 32, 32, 0, 0>,
+// CD-SAME: anon.m0 = array<i64: 128, 64, 64, 0, 0>},
+
+//--- a.cir
+!s32i = !cir.int<s, 32>
+module attributes {cir.record_abi = {anon.0 = 1 : i32}, cir.record_facts = {anon.0 = {flags = 80 : i64, num_real_members = 1 : i64}}, cir.record_layout = {anon.0 = array<i64: 32, 32, 32, 0, 0>}, cir.triple = "x86_64-unknown-linux-gnu"} {
+  cir.func @a(%arg0: !s32i) -> !s32i {
+    cir.return %arg0 : !s32i
+  }
+}
+//--- b.cir
+!s32i = !cir.int<s, 32>
+module attributes {cir.record_abi = {anon.0 = 2 : i32}, cir.record_facts = {anon.0 = {flags = 80 : i64, num_real_members = 2 : i64}}, cir.record_layout = {anon.0 = array<i64: 128, 64, 64, 0, 0>}, cir.triple = "x86_64-unknown-linux-gnu"} {
+  cir.func @b(%arg0: !s32i) -> !s32i {
+    cir.return %arg0 : !s32i
+  }
+}
+//--- c.cir
+!s64i = !cir.int<s, 64>
+!rec_anon2E0 = !cir.record<struct "anon.0" {!s64i, !s64i}>
+module attributes {cir.record_facts = {S = {flags = 80 : i64, num_real_members = 3 : i64}, anon.0 = {flags = 80 : i64, num_real_members = 2 : i64}}, cir.record_layout = {S = array<i64: 96, 32, 32, 0, 0>, anon.0 = array<i64: 128, 64, 64, 0, 0>}, cir.triple = "x86_64-unknown-linux-gnu"} {
+  cir.func @c() {
+    %0 = cir.alloca !rec_anon2E0, !cir.ptr<!rec_anon2E0>, ["s"] {alignment = 8 : i64}
+    cir.return
+  }
+}
+//--- d.cir
+!s32i = !cir.int<s, 32>
+!rec_S = !cir.record<struct "S" {!s32i}>
+module attributes {cir.record_facts = {S = {flags = 80 : i64, num_real_members = 1 : i64}}, cir.record_layout = {S = array<i64: 32, 32, 32, 0, 0>}, cir.triple = "x86_64-unknown-linux-gnu"} {
+  cir.func @d() {
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s"] {alignment = 4 : i64}
+    cir.return
+  }
+}

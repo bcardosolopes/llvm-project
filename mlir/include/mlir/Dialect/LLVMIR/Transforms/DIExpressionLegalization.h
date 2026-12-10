@@ -45,6 +45,10 @@ public:
 /// all ops in `op`.
 void legalizeDIExpressionsRecursively(Operation *op);
 
+/// Whether legalizeDIExpressionsRecursively would change any attribute of
+/// `op` or of an operation in it; changes nothing.
+bool legalizingDIExpressionsChanges(Operation *op);
+
 } // namespace LLVM
 } // namespace mlir
 

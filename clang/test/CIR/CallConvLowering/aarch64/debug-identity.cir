@@ -1,0 +1,55 @@
+// RUN: cir-opt %s -cir-call-conv-lowering -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: sed -e '/cir.debug/d' -e '/#cir.poison/d' %t.g.cir | cir-opt -o %t.g.stripped
+// RUN: sed -e '/cir.debug/d' %s | cir-opt -cir-call-conv-lowering -o %t.n.cir
+// RUN: diff %t.g.stripped %t.n.cir
+//
+// cir-call-conv-lowering makes the same code with and without debug ops
+// (-g): a debug value of a local's address is not a use that keeps the
+// local's late lifetime start after the call that returns into it, and debug
+// ops in front of a label do not hide it from the ABI temporaries.
+
+!s64i = !cir.int<s, 64>
+!s32i = !cir.int<s, 32>
+!rec_Big = !cir.record<struct "Big" {!s64i, !s64i, !s64i}>
+!rec_Pair = !cir.record<struct "Pair" {!s64i, !s32i}>
+module attributes {cir.triple = "aarch64-unknown-linux-android29", cir.opt_info = #cir.opt_info<level = 2, size = 0>, cir.lang = #cir.lang<c>} {
+  cir.func private @prod() -> !rec_Big
+  cir.func private @use(!cir.ptr<!rec_Big>)
+  cir.func private @take(!rec_Pair)
+  cir.func private @make() -> !rec_Pair
+
+  // The lifetime start moves in front of the call, over the debug value.
+  // CHECK-LABEL: cir.func @sret_lifetime(
+  // CHECK-NEXT:    %0 = cir.alloca !rec_Big
+  // CHECK-NEXT:    cir.lifetime.start %0
+  // CHECK:         cir.call @prod(
+  // CHECK-NEXT:    cir.load
+  // CHECK-NEXT:    cir.debug.value %0 {varInfo = "p"} : !cir.ptr<!rec_Big>
+  // CHECK-NEXT:    cir.store
+  cir.func @sret_lifetime() {
+    %0 = cir.alloca !rec_Big, !cir.ptr<!rec_Big>, ["s"] {alignment = 8 : i64}
+    %1 = cir.call @prod() : () -> !rec_Big
+    cir.debug.value %0 {varInfo = "p"} : !cir.ptr<!rec_Big>
+    cir.lifetime.start %0 : !cir.ptr<!rec_Big>
+    cir.store %1, %0 : !rec_Big, !cir.ptr<!rec_Big>
+    cir.call @use(%0) : (!cir.ptr<!rec_Big>) -> ()
+    cir.lifetime.end %0 : !cir.ptr<!rec_Big>
+    cir.return
+  }
+
+  // The temporaries go after the label, which stays after the debug value.
+  // CHECK-LABEL: cir.func @label_tmp(
+  // CHECK:         cir.debug.value %arg0 {varInfo = "x"} : !s32i
+  // CHECK-NEXT:    cir.label "L"
+  // CHECK-NEXT:    cir.alloca !cir.array<!u64i x 2>
+  cir.func @label_tmp(%x: !s32i) {
+    cir.scope {
+      cir.debug.value %x {varInfo = "x"} : !s32i
+      cir.label "L"
+      %0 = cir.call @make() : () -> !rec_Pair
+      cir.call @take(%0) : (!rec_Pair) -> ()
+    }
+    cir.return
+  }
+}

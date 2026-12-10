@@ -1,0 +1,159 @@
+// cir-link reads the inputs into the shared context once the inputs that own
+// the records they name are in, with -cir-link-transfer-windows windows read
+// ahead of the merge. The output is the same for any number of windows, and
+// for the reverse order -cir-link-transfer-reverse-order reads in, so an
+// ordering the output needs and the schedule lacks shows as a difference. Here
+// windows of two inputs (-j 2) bring R's body in the second window, though the
+// first names R; S's body, which holds R, comes in the third, and the fourth
+// names S and the first window's T.
+//
+// RUN: rm -rf %t && split-file %s %t && cd %t
+// RUN: cir-link -j 2 i0.cir i1.cir i2.cir i3.cir i4.cir i5.cir i6.cir -o w1.cir
+// RUN: cir-link -j 2 -cir-link-transfer-windows=3 i0.cir i1.cir i2.cir \
+// RUN:   i3.cir i4.cir i5.cir i6.cir -o w3.cir
+// RUN: cir-link -j 2 -cir-link-transfer-windows=8 i0.cir i1.cir i2.cir \
+// RUN:   i3.cir i4.cir i5.cir i6.cir -o w8.cir
+// RUN: cir-link -j 2 -cir-link-transfer-windows=8 \
+// RUN:   -cir-link-transfer-reverse-order i0.cir i1.cir i2.cir i3.cir i4.cir \
+// RUN:   i5.cir i6.cir -o wr.cir
+// RUN: cmp w1.cir w3.cir
+// RUN: cmp w1.cir w8.cir
+// RUN: cmp w1.cir wr.cir
+// RUN: FileCheck %s --input-file=w3.cir
+//
+// A record's mangled scope is the first input's to give it one, whatever
+// order the reads take: m0 names Shared from C, m2 and m3 bring its body
+// from C++.
+// RUN: cir-link -j 2 m0.cir m1.cir m2.cir m3.cir -o m1w.cir
+// RUN: cir-link -j 2 -cir-link-transfer-windows=3 m0.cir m1.cir m2.cir \
+// RUN:   m3.cir -o m3w.cir
+// RUN: cir-link -j 2 -cir-link-transfer-windows=3 \
+// RUN:   -cir-link-transfer-reverse-order m0.cir m1.cir m2.cir m3.cir \
+// RUN:   -o mrw.cir
+// RUN: cmp m1w.cir m3w.cir
+// RUN: cmp m1w.cir mrw.cir
+// RUN: FileCheck %s --check-prefix=SCOPE --input-file=m3w.cir
+
+// CHECK-DAG: !rec_R = !cir.record<struct "R" {!s32i, !s32i}>
+// CHECK-DAG: !rec_S = !cir.record<struct "S" {!rec_R, !s32i}>
+// CHECK-DAG: !rec_T = !cir.record<struct "T" {!s32i}>
+// CHECK-DAG: cir.func @f0(%{{.*}}: !cir.ptr<!rec_R>{{.*}}, %{{.*}}: !cir.ptr<!rec_S>
+// CHECK-DAG: cir.func @f2(%{{.*}}: !cir.ptr<!rec_R>
+// CHECK-DAG: cir.func @f4(%{{.*}}: !cir.ptr<!rec_S>
+// CHECK-DAG: cir.func @f6(%{{.*}}: !cir.ptr<!rec_S>{{.*}}, %{{.*}}: !cir.ptr<!rec_T>
+
+// SCOPE: !rec_Shared = !cir.record<struct "Shared" mangled c "6Shared" {!s32i}>
+
+//--- i0.cir
+!rec_R = !cir.record<struct "R" incomplete>
+!rec_S = !cir.record<struct "S" incomplete>
+module {
+  cir.func @f0(%arg0: !cir.ptr<!rec_R>, %arg1: !cir.ptr<!rec_S>) {
+    cir.return
+  }
+}
+
+//--- i1.cir
+!s32i = !cir.int<s, 32>
+!rec_T = !cir.record<struct "T" {!s32i}>
+module {
+  cir.func @f1(%arg0: !cir.ptr<!rec_T>) -> !s32i {
+    %0 = cir.get_member %arg0[0] {name = "t"} : !cir.ptr<!rec_T> -> !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  }
+}
+
+//--- i2.cir
+!s32i = !cir.int<s, 32>
+!rec_R = !cir.record<struct "R" {!s32i, !s32i}>
+module {
+  cir.func @f2(%arg0: !cir.ptr<!rec_R>) -> !s32i {
+    %0 = cir.get_member %arg0[1] {name = "y"} : !cir.ptr<!rec_R> -> !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  }
+}
+
+//--- i3.cir
+!s32i = !cir.int<s, 32>
+!rec_R = !cir.record<struct "R" {!s32i, !s32i}>
+module {
+  cir.func @f3(%arg0: !cir.ptr<!rec_R>) -> !s32i {
+    %0 = cir.get_member %arg0[0] {name = "x"} : !cir.ptr<!rec_R> -> !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  }
+}
+
+//--- i4.cir
+!s32i = !cir.int<s, 32>
+!rec_R = !cir.record<struct "R" {!s32i, !s32i}>
+!rec_S = !cir.record<struct "S" {!rec_R, !s32i}>
+module {
+  cir.func @f4(%arg0: !cir.ptr<!rec_S>) -> !s32i {
+    %0 = cir.get_member %arg0[1] {name = "n"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  }
+}
+
+//--- i5.cir
+!s32i = !cir.int<s, 32>
+!rec_R = !cir.record<struct "R" {!s32i, !s32i}>
+!rec_S = !cir.record<struct "S" {!rec_R, !s32i}>
+module {
+  cir.func @f5(%arg0: !cir.ptr<!rec_S>) -> !cir.ptr<!rec_R> {
+    %0 = cir.get_member %arg0[0] {name = "r"} : !cir.ptr<!rec_S> -> !cir.ptr<!rec_R>
+    cir.return %0 : !cir.ptr<!rec_R>
+  }
+}
+
+//--- i6.cir
+!s32i = !cir.int<s, 32>
+!rec_S = !cir.record<struct "S" incomplete>
+!rec_T = !cir.record<struct "T" {!s32i}>
+module {
+  cir.func @f6(%arg0: !cir.ptr<!rec_S>, %arg1: !cir.ptr<!rec_T>) {
+    cir.return
+  }
+}
+
+//--- m0.cir
+!rec_Shared = !cir.record<struct "Shared" mangled c "6Shared" incomplete>
+module {
+  cir.func @m0(%arg0: !cir.ptr<!rec_Shared>) {
+    cir.return
+  }
+}
+
+//--- m1.cir
+!s32i = !cir.int<s, 32>
+module {
+  cir.func @m1() -> !s32i {
+    %0 = cir.const #cir.int<1> : !s32i
+    cir.return %0 : !s32i
+  }
+}
+
+//--- m2.cir
+!s32i = !cir.int<s, 32>
+!rec_Shared = !cir.record<struct "Shared" mangled "6Shared" {!s32i}>
+module {
+  cir.func @m2(%arg0: !cir.ptr<!rec_Shared>) -> !s32i {
+    %0 = cir.get_member %arg0[0] {name = "v"} : !cir.ptr<!rec_Shared> -> !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  }
+}
+
+//--- m3.cir
+!s32i = !cir.int<s, 32>
+!rec_Shared = !cir.record<struct "Shared" mangled "6Shared" {!s32i}>
+module {
+  cir.func @m3(%arg0: !cir.ptr<!rec_Shared>) -> !s32i {
+    %0 = cir.get_member %arg0[0] {name = "v"} : !cir.ptr<!rec_Shared> -> !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  }
+}

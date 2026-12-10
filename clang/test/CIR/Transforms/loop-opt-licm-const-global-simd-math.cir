@@ -1,0 +1,169 @@
+// RUN: cir-opt %s --cir-loop-opt="transforms=licm" | FileCheck %s
+//
+// Verifies `LoopOptPass` iterative expression-tree LICM hoists pure math, bit,
+// SIMD vector (`cir.vec.splat`, `cir.sqrt`, `cir.fma`, `cir.vec.shuffle`), and
+// pure `cir.llvm.intrinsic` operations that depend on hoisted constant-global
+// loads or hoisted scalar expressions, while stripping poison FMF (`nnan`,
+// `ninf`) and refusing `poison_zero` bit ops, `strictfp` functions, and
+// non-constant global loads.
+
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!v4f = !cir.vector<4 x !cir.float>
+!v16i8 = !cir.vector<16 x !s8i>
+#strictfp_attr = #cir<extra({"strictfp"})>
+
+module {
+  cir.global "private" constant internal dso_local @kScale = #cir.fp<4.000000e+00> : !cir.float {alignment = 4 : i64}
+  cir.global "private" constant internal dso_local @kMask = #cir.int<127> : !u32i {alignment = 4 : i64}
+  cir.global "private" internal dso_local @gMutScale = #cir.fp<4.000000e+00> : !cir.float {alignment = 4 : i64}
+
+  // 1. Constant-global load -> `cir.sqrt` -> `cir.vec.splat` -> `cir.fma`
+  //    all hoist iteratively out of the loop, stripping `nnan`/`ninf`.
+  // CHECK-LABEL: cir.func dso_local @hoist_const_global_sqrt_splat(
+  // CHECK: cir.get_global @kScale
+  // CHECK: cir.load align(4)
+  // CHECK: cir.sqrt
+  // CHECK-NOT: nnan
+  // CHECK-NOT: ninf
+  // CHECK: cir.vec.splat
+  // CHECK: cir.for : cond {
+  // CHECK-NOT: cir.sqrt
+  // CHECK-NOT: cir.vec.splat
+  // CHECK: cir.return
+  cir.func dso_local @hoist_const_global_sqrt_splat(%dst: !cir.ptr<!v4f>, %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    %c1 = cir.const #cir.int<1> : !s32i
+    cir.store %c0, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %ga = cir.get_global @kScale : !cir.ptr<!cir.float>
+      %sc = cir.load align(4) %ga : !cir.ptr<!cir.float>, !cir.float
+      %rt = cir.sqrt %sc : !cir.float {cir.fmf = 3 : i32}
+      %sp = cir.vec.splat %rt : !cir.float, !v4f
+      %p = cir.ptr_stride %dst, %iv : (!cir.ptr<!v4f>, !s32i) -> !cir.ptr<!v4f>
+      cir.store %sp, %p : !v4f, !cir.ptr<!v4f>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %c1) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 2. Const-global load -> `BinOp` -> `cir.vec.splat` + pure
+  //    `cir.llvm.intrinsic` hoist iteratively (`F14` tag broadcast +
+  //    bitreverse pattern).
+  // CHECK-LABEL: cir.func dso_local @hoist_expr_splat_and_intr(
+  // CHECK: cir.get_global @kMask
+  // CHECK: cir.load align(4)
+  // CHECK: cir.binop(and,
+  // CHECK-DAG: cir.vec.splat
+  // CHECK-DAG: cir.call_llvm_intrinsic "bitreverse"
+  // CHECK: cir.for : cond {
+  // CHECK-NOT: cir.vec.splat
+  // CHECK-NOT: cir.call_llvm_intrinsic "bitreverse"
+  // CHECK: cir.return
+  cir.func dso_local @hoist_expr_splat_and_intr(%dst: !cir.ptr<!v16i8>,
+                                                 %out: !cir.ptr<!u32i>,
+                                                 %hash: !u32i, %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    %c1 = cir.const #cir.int<1> : !s32i
+    cir.store %c0, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %ma = cir.get_global @kMask : !cir.ptr<!u32i>
+      %mask = cir.load align(4) %ma : !cir.ptr<!u32i>, !u32i
+      %masked = cir.binop(and, %hash, %mask) : !u32i
+      %tag = cir.cast integral %masked : !u32i -> !s8i
+      %tv = cir.vec.splat %tag : !s8i, !v16i8
+      %rev = cir.call_llvm_intrinsic "bitreverse" %masked : (!u32i) -> !u32i
+      %p = cir.ptr_stride %dst, %iv : (!cir.ptr<!v16i8>, !s32i) -> !cir.ptr<!v16i8>
+      cir.store %tv, %p : !v16i8, !cir.ptr<!v16i8>
+      %op = cir.ptr_stride %out, %iv : (!cir.ptr<!u32i>, !s32i) -> !cir.ptr<!u32i>
+      cir.store %rev, %op : !u32i, !cir.ptr<!u32i>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %c1) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 3. Negative: `cir.clz` with `poison_zero` MUST stay inside the loop!
+  // CHECK-LABEL: cir.func dso_local @neg_poison_zero_clz(
+  // CHECK: cir.for : cond {
+  // CHECK: cir.clz
+  // CHECK: cir.return
+  cir.func dso_local @neg_poison_zero_clz(%out: !cir.ptr<!u32i>, %x: !u32i, %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    %c1 = cir.const #cir.int<1> : !s32i
+    cir.store %c0, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c2 = cir.const #cir.int<1> : !u32i
+      %y = cir.binop(or, %x, %c2) : !u32i
+      %z = cir.clz %y poison_zero : !u32i
+      %op = cir.ptr_stride %out, %iv : (!cir.ptr<!u32i>, !s32i) -> !cir.ptr<!u32i>
+      cir.store %z, %op : !u32i, !cir.ptr<!u32i>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %c1) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 4. Negative: `strictfp` function MUST NOT hoist `cir.sqrt`!
+  // CHECK-LABEL: cir.func dso_local @neg_strictfp_sqrt(
+  // CHECK: cir.for : cond {
+  // CHECK: cir.sqrt
+  // CHECK: cir.return
+  cir.func dso_local @neg_strictfp_sqrt(%dst: !cir.ptr<!cir.float>, %n: !s32i) extra(#strictfp_attr) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    %c1 = cir.const #cir.int<1> : !s32i
+    cir.store %c0, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %ga = cir.get_global @kScale : !cir.ptr<!cir.float>
+      %sc = cir.load align(4) %ga : !cir.ptr<!cir.float>, !cir.float
+      %rt = cir.sqrt %sc : !cir.float
+      %p = cir.ptr_stride %dst, %iv : (!cir.ptr<!cir.float>, !s32i) -> !cir.ptr<!cir.float>
+      cir.store %rt, %p : !cir.float, !cir.ptr<!cir.float>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %nx = cir.binop(add, %iv, %c1) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+}

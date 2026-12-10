@@ -223,8 +223,23 @@ Constant *Evaluator::ComputeLoadResult(Constant *P, Type *Ty) {
   return nullptr;
 }
 
+bool Evaluator::mayAccess(const GlobalVariable &GV, bool IsWrite) const {
+  // The temporaries standing in for allocas belong to no module.
+  if (!AccessFilter || !GV.getParent())
+    return true;
+  if (!IsWrite && GV.isConstant())
+    return true;
+  return AccessFilter(GV);
+}
+
 Constant *Evaluator::ComputeLoadResult(GlobalVariable *GV, Type *Ty,
                                        const APInt &Offset) {
+  if (!mayAccess(*GV, /*IsWrite=*/false)) {
+    LLVM_DEBUG(dbgs() << "Load from a global the filter rejects: " << *GV
+                      << "\n");
+    return nullptr;
+  }
+
   auto It = MutatedMemory.find(GV);
   if (It != MutatedMemory.end())
     return It->second.read(Ty, Offset, DL);
@@ -299,6 +314,11 @@ bool Evaluator::EvaluateBlock(BasicBlock::iterator CurInst, BasicBlock *&NextBB,
       if (!GV || !GV->hasUniqueInitializer()) {
         LLVM_DEBUG(dbgs() << "Store is not to global with unique initializer: "
                           << *Ptr << "\n");
+        return false;
+      }
+      if (!mayAccess(*GV, /*IsWrite=*/true)) {
+        LLVM_DEBUG(dbgs() << "Store to a global the filter rejects: " << *GV
+                          << "\n");
         return false;
       }
 
@@ -382,6 +402,13 @@ bool Evaluator::EvaluateBlock(BasicBlock::iterator CurInst, BasicBlock *&NextBB,
             LLVM_DEBUG(dbgs() << "Memset with unknown base.\n");
             return false;
           }
+          // A memset that matches the initializer is still a write: another
+          // unit's constructor may have changed the global at run time.
+          if (!mayAccess(*GV, /*IsWrite=*/true)) {
+            LLVM_DEBUG(dbgs() << "Memset of a global the filter rejects: "
+                              << *GV << "\n");
+            return false;
+          }
 
           Constant *Val = getVal(MSI->getValue());
           // Avoid the byte-per-byte scan if we're memseting a zeroinitializer
@@ -431,6 +458,12 @@ bool Evaluator::EvaluateBlock(BasicBlock::iterator CurInst, BasicBlock *&NextBB,
           Value *PtrArg = getVal(II->getArgOperand(1));
           Value *Ptr = PtrArg->stripPointerCasts();
           if (GlobalVariable *GV = dyn_cast<GlobalVariable>(Ptr)) {
+            if (!mayAccess(*GV, /*IsWrite=*/true)) {
+              LLVM_DEBUG(dbgs() << "invariant.start of a global the filter "
+                                   "rejects: "
+                                << *GV << "\n");
+              return false;
+            }
             Type *ElemTy = GV->getValueType();
             if (!Size->isMinusOne() &&
                 Size->getValue().getLimitedValue() >=

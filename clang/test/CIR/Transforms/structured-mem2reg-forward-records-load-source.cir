@@ -1,0 +1,106 @@
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir.func( \
+// RUN:   cir-structured-mem2reg{forward-records=true}))' -o - | FileCheck %s
+
+// CallConvLowering coerces a by-value record argument that is a load by
+// loading again from the load's address at the call (`findAddr`). So
+// `forward-records` forwards a stored value that is a load only if nothing
+// between the load and each whole read of the local, and each use of that
+// read, may write memory: otherwise the call would see the memory as the
+// write left it. A read of a member of record or array type counts as a
+// whole read: record copies turn its extract into a load of the member
+// through the same address.
+
+!s32i = !cir.int<s, 32>
+!rec_T = !cir.record<struct "T" {!s32i, !s32i}>
+!rec_S = !cir.record<struct "S" {!s32i, !s32i}>
+!rec_O = !cir.record<struct "O" {!s32i, !rec_S}>
+module attributes {cir.triple = "aarch64-unknown-linux-android26",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @clobber(!cir.ptr<!rec_T>)
+  cir.func private @sink(!rec_T)
+  cir.func private @clobberO(!cir.ptr<!rec_O>)
+  cir.func private @sinkS(!rec_S)
+
+  // A write between the load and the read: the local stays.
+  // CHECK-LABEL: cir.func @writeBeforeRead(
+  // CHECK:         cir.alloca !rec_T, !cir.ptr<!rec_T>, ["u"]
+  // CHECK:         cir.call @clobber
+  // CHECK:         %[[W:.*]] = cir.load %{{.*}} : !cir.ptr<!rec_T>, !rec_T
+  // CHECK:         cir.call @sink(%[[W]])
+  cir.func @writeBeforeRead(%p: !cir.ptr<!rec_T>) {
+    %u = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["u"] {alignment = 4 : i64}
+    %v = cir.load %p : !cir.ptr<!rec_T>, !rec_T
+    cir.store %v, %u : !rec_T, !cir.ptr<!rec_T>
+    cir.call @clobber(%p) : (!cir.ptr<!rec_T>) -> ()
+    %w = cir.load %u : !cir.ptr<!rec_T>, !rec_T
+    cir.call @sink(%w) : (!rec_T) -> ()
+    cir.return
+  }
+
+  // The read comes before the write, but its use comes after: the local
+  // stays.
+  // CHECK-LABEL: cir.func @writeBeforeUse(
+  // CHECK:         cir.alloca !rec_T, !cir.ptr<!rec_T>, ["u"]
+  cir.func @writeBeforeUse(%p: !cir.ptr<!rec_T>) {
+    %u = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["u"] {alignment = 4 : i64}
+    %v = cir.load %p : !cir.ptr<!rec_T>, !rec_T
+    cir.store %v, %u : !rec_T, !cir.ptr<!rec_T>
+    %w = cir.load %u : !cir.ptr<!rec_T>, !rec_T
+    cir.call @clobber(%p) : (!cir.ptr<!rec_T>) -> ()
+    cir.call @sink(%w) : (!rec_T) -> ()
+    cir.return
+  }
+
+  // No write before the use: the read takes the loaded record and the local
+  // goes.
+  // CHECK-LABEL: cir.func @noWrite(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         %[[V:.*]] = cir.load %arg0 : !cir.ptr<!rec_T>, !rec_T
+  // CHECK-NEXT:    cir.call @sink(%[[V]])
+  // CHECK-NEXT:    cir.call @clobber
+  cir.func @noWrite(%p: !cir.ptr<!rec_T>) {
+    %u = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["u"] {alignment = 4 : i64}
+    %v = cir.load %p : !cir.ptr<!rec_T>, !rec_T
+    cir.store %v, %u : !rec_T, !cir.ptr<!rec_T>
+    %w = cir.load %u : !cir.ptr<!rec_T>, !rec_T
+    cir.call @sink(%w) : (!rec_T) -> ()
+    cir.call @clobber(%p) : (!cir.ptr<!rec_T>) -> ()
+    cir.return
+  }
+
+  // A member read of record type whose use comes after the write: the
+  // local stays.
+  // CHECK-LABEL: cir.func @recordMemberBeforeUse(
+  // CHECK:         cir.alloca !rec_O, !cir.ptr<!rec_O>, ["u"]
+  // CHECK:         %[[M:.*]] = cir.get_member %{{.*}}[1] {name = "inner"}
+  // CHECK:         %[[S:.*]] = cir.load %[[M]] : !cir.ptr<!rec_S>, !rec_S
+  // CHECK:         cir.call @clobberO
+  // CHECK:         cir.call @sinkS(%[[S]])
+  cir.func @recordMemberBeforeUse(%p: !cir.ptr<!rec_O>) {
+    %u = cir.alloca !rec_O, !cir.ptr<!rec_O>, ["u"] {alignment = 4 : i64}
+    %v = cir.load %p : !cir.ptr<!rec_O>, !rec_O
+    cir.store %v, %u : !rec_O, !cir.ptr<!rec_O>
+    %m = cir.get_member %u[1] {name = "inner"} : !cir.ptr<!rec_O> -> !cir.ptr<!rec_S>
+    %s = cir.load %m : !cir.ptr<!rec_S>, !rec_S
+    cir.call @clobberO(%p) : (!cir.ptr<!rec_O>) -> ()
+    cir.call @sinkS(%s) : (!rec_S) -> ()
+    cir.return
+  }
+
+  // A member read is a scalar the lowering does not load again: it takes
+  // the loaded record's member across the write, and the local goes.
+  // CHECK-LABEL: cir.func @memberAfterWrite(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         %[[V:.*]] = cir.load %arg0 : !cir.ptr<!rec_T>, !rec_T
+  // CHECK:         cir.call @clobber
+  // CHECK:         cir.extract_member %[[V]][0] : !rec_T -> !s32i
+  cir.func @memberAfterWrite(%p: !cir.ptr<!rec_T>) -> !s32i {
+    %u = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["u"] {alignment = 4 : i64}
+    %v = cir.load %p : !cir.ptr<!rec_T>, !rec_T
+    cir.store %v, %u : !rec_T, !cir.ptr<!rec_T>
+    cir.call @clobber(%p) : (!cir.ptr<!rec_T>) -> ()
+    %m = cir.get_member %u[0] {name = "a"} : !cir.ptr<!rec_T> -> !cir.ptr<!s32i>
+    %x = cir.load %m : !cir.ptr<!s32i>, !s32i
+    cir.return %x : !s32i
+  }
+}

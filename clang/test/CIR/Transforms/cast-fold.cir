@@ -1,0 +1,43 @@
+// RUN: cir-opt %s -cir-canonicalize -o - | FileCheck %s
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!s64i = !cir.int<s, 64>
+
+module {
+  // CHECK-LABEL: cir.func @cast_fold
+  // CHECK-NEXT:    %[[C:.*]] = cir.const #cir.int<256> : !s64i
+  // CHECK-NEXT:    cir.return %[[C]]
+  cir.func @cast_fold() -> !s64i {
+    %0 = cir.const #cir.int<255> : !u8i
+    %1 = cir.cast integral %0 : !u8i -> !s32i
+    %2 = cir.cast int_to_bool %1 : !s32i -> !cir.bool
+    %3 = cir.cast bool_to_int %2 : !cir.bool -> !s32i
+    %4 = cir.binop(add, %1, %3) : !s32i
+    %5 = cir.cast integral %4 : !s32i -> !s64i
+    cir.return %5 : !s64i
+  }
+
+
+  // A constant the folder sees through the adaptor, not as a cir.const op:
+  // the integral cast of the folded int_to_bool -> bool_to_int chain.
+  // CHECK-LABEL: cir.func @cast_bool_roundtrip
+  // CHECK-NEXT:    %[[C:.*]] = cir.const #cir.int<1> : !s64i
+  // CHECK-NEXT:    cir.return %[[C]]
+  cir.func @cast_bool_roundtrip() -> !s64i {
+    %0 = cir.const #cir.int<7> : !s32i
+    %1 = cir.cast int_to_bool %0 : !s32i -> !cir.bool
+    %2 = cir.cast bool_to_int %1 : !cir.bool -> !s32i
+    %3 = cir.cast integral %2 : !s32i -> !s64i
+    cir.return %3 : !s64i
+  }
+
+  // CHECK-LABEL: cir.func @ptr_to_bool
+  // CHECK-NEXT:    %[[C:.*]] = cir.const #false
+  // CHECK-NEXT:    cir.return %[[C]]
+  cir.func @ptr_to_bool() -> !cir.bool {
+    %0 = cir.const #cir.ptr<null> : !cir.ptr<!s32i>
+    %1 = cir.cast ptr_to_bool %0 : !cir.ptr<!s32i> -> !cir.bool
+    cir.return %1 : !cir.bool
+  }
+}

@@ -1,0 +1,58 @@
+// RUN: cir-opt %s --split-input-file --cir-function-attrs -o - | FileCheck %s
+//
+// Verifies `FunctionAttrs.cpp` annotates 6 disassembly-verified bare POSIX
+// syscalls (`getgroups`, `getitimer`, `setitimer`, `setrlimit`, `fchmod`,
+// `fchown`) with precise `readonly`/`writeonly`/`noescape` and
+// `argmem`/`inaccessiblemem`/`errnomem` effects, keeping Windows, wrong-arity
+// decoys, and `-fno-builtin` bare.
+
+// 1. Positive (Linux & Darwin): all 6 POSIX syscalls annotated cleanly.
+// CHECK-LABEL: module attributes {cir.triple = "x86_64-unknown-linux-gnu"}
+// CHECK: cir.func private @getgroups(!s32i, !cir.ptr<!u32i> {cir.noescape, cir.writeonly}) -> !s32i extra(
+// CHECK: cir.func private @getitimer(!s32i, !cir.ptr<!void> {cir.noescape, cir.writeonly}) -> !s32i extra(
+// CHECK: cir.func private @setitimer(!s32i, !cir.ptr<!void> {cir.noescape, cir.readonly}, !cir.ptr<!void> {cir.noescape, cir.writeonly}) -> !s32i extra(
+// CHECK: cir.func private @setrlimit(!s32i, !cir.ptr<!void> {cir.noescape, cir.readonly}) -> !s32i extra(
+// CHECK: cir.func private @fchmod(!s32i, !u32i) -> !s32i extra(
+// CHECK: cir.func private @fchown(!s32i, !u32i, !u32i) -> !s32i extra(
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!void = !cir.void
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  cir.func private @getgroups(!s32i, !cir.ptr<!u32i>) -> !s32i
+  cir.func private @getitimer(!s32i, !cir.ptr<!void>) -> !s32i
+  cir.func private @setitimer(!s32i, !cir.ptr<!void>, !cir.ptr<!void>) -> !s32i
+  cir.func private @setrlimit(!s32i, !cir.ptr<!void>) -> !s32i
+  cir.func private @fchmod(!s32i, !u32i) -> !s32i
+  cir.func private @fchown(!s32i, !u32i, !u32i) -> !s32i
+}
+
+// -----
+
+// 2. Windows: stays bare!
+// CHECK-LABEL: module attributes {cir.triple = "x86_64-pc-windows-msvc"}
+// CHECK: cir.func private @getgroups(!s32i, !cir.ptr<!u32i>) -> !s32i{{$}}
+// CHECK: cir.func private @fchmod(!s32i, !u32i) -> !s32i{{$}}
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+
+module attributes {cir.triple = "x86_64-pc-windows-msvc"} {
+  cir.func private @getgroups(!s32i, !cir.ptr<!u32i>) -> !s32i
+  cir.func private @fchmod(!s32i, !u32i) -> !s32i
+}
+
+// -----
+
+// 3. Blanket `-fno-builtin`: stays bare!
+// CHECK-LABEL: module attributes {cir.triple = "x86_64-unknown-linux-gnu"}
+// CHECK: cir.func private @setrlimit(!s32i, !cir.ptr<!void>) -> !s32i{{$}}
+!s32i = !cir.int<s, 32>
+!void = !cir.void
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  cir.func private @setrlimit(!s32i, !cir.ptr<!void>) -> !s32i
+  cir.func dso_local @caller(%r: !s32i, %p: !cir.ptr<!void>) -> !s32i extra(#cir<extra({"no-builtins"})>) {
+    %x = cir.call @setrlimit(%r, %p) : (!s32i, !cir.ptr<!void>) -> !s32i
+    cir.return %x : !s32i
+  }
+}

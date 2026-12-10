@@ -1,0 +1,235 @@
+// RUN: cir-opt %s -cir-flatten-cfg -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: sed -e '/cir.debug/d' -e '/#cir.poison/d' %t.g.cir | cir-opt -o %t.g.stripped
+// RUN: sed -e '/cir.debug/d' %s | cir-opt -cir-flatten-cfg -o %t.n.cir
+// RUN: diff %t.g.stripped %t.n.cir
+//
+// cir-flatten-cfg lowers a coroutine (the one of
+// CIR/CodeGen/coroutine-fallthrough-dtor-order.cpp, at the ABI stage) the
+// same way with and without debug ops (-g). Two debug values are added:
+//
+// - In front of the `__coro_destroy` label. The label still marks the block
+//   the destroy edges of the suspend points branch to. Before, the debug
+//   value hid it, and those edges went on into the code after the suspend.
+// - Among the constants in front of `__builtin_coro_end` in the block every
+//   suspend returns through. The block is still taken as that block, and
+//   its debug value goes, since other paths reach it now. Before, the debug
+//   value split the constants from the call, which then no longer dominated
+//   it, and the function failed to verify.
+//
+// CHECK-LABEL: cir.func coroutine dso_local @_Z4corov()
+// CHECK:       ^[[DESTROY:bb[0-9]+]]:  // 3 preds:
+// CHECK-NEXT:    cir.debug.value %7 {varInfo = "d"} : !u32i
+// CHECK-NEXT:    cir.label "_Z4corov.__coro_destroy"
+// CHECK:       ^[[RET:bb[0-9]+]]:  // 5 preds:
+// CHECK-NEXT:    cir.const #cir.ptr<null> : !cir.ptr<!void>
+// CHECK-NEXT:    cir.const #false
+// CHECK-NEXT:    cir.call @__builtin_coro_end(
+// CHECK-NEXT:    cir.return
+
+!u32i = !cir.int<u, 32>
+!u64i = !cir.int<u, 64>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+#false = #cir.bool<false> : !cir.bool
+#true = #cir.bool<true> : !cir.bool
+!rec_Guard = !cir.record<struct "Guard" padded {!u8i}>
+!rec_Task3A3Apromise_type = !cir.record<struct "Task::promise_type" padded {!u8i}>
+!rec_std3A3Acoroutine_handle3CTask3A3Apromise_type3E = !cir.record<struct "std::coroutine_handle<Task::promise_type>" padded {!u8i}>
+!rec_std3A3Acoroutine_handle3Cvoid3E = !cir.record<struct "std::coroutine_handle<void>" padded {!u8i}>
+!rec_std3A3Asuspend_always = !cir.record<struct "std::suspend_always" padded {!u8i}>
+module attributes {cir.triple = "aarch64-unknown-linux-android26", cir.lang = #cir.lang<cxx>} {
+  cir.func builtin private @__builtin_coro_id(!u32i, !cir.ptr<!void>, !cir.ptr<!void>, !cir.ptr<!void>) -> !u32i
+  cir.func builtin private @__builtin_coro_alloc(!u32i) -> !cir.bool
+  cir.func builtin private @__builtin_coro_size() -> !u64i
+  cir.func builtin private @__builtin_coro_begin(!u32i, !cir.ptr<!void>) -> !cir.ptr<!void>
+  cir.func private @__gxx_personality_v0(...) -> i32
+  cir.func builtin private @__builtin_coro_free(!u32i, !cir.ptr<!void>) -> !cir.ptr<!void>
+  cir.func private @_ZNKSt14suspend_always11await_readyEv(!cir.ptr<!rec_std3A3Asuspend_always>) -> !cir.bool
+  cir.func private @_ZNKSt14suspend_always13await_suspendESt16coroutine_handleIvE(!cir.ptr<!rec_std3A3Asuspend_always>, !u64i)
+  cir.func private @_Z4corov.__await_suspend_wrapper__init(!cir.ptr<!void>, !cir.ptr<!void>)
+  cir.func private @_ZNSt16coroutine_handleIN4Task12promise_typeEE12from_addressEPv(!cir.ptr<!void>)
+  cir.func builtin private @__builtin_coro_await_suspend_void(!cir.ptr<!void>, !cir.ptr<!void>, !cir.ptr<!void>)
+  cir.func private @_ZNKSt14suspend_always12await_resumeEv(!cir.ptr<!rec_std3A3Asuspend_always>)
+  cir.func private @_Z4corov.__await_suspend_wrapper__await(!cir.ptr<!void>, !cir.ptr<!void>)
+  cir.func builtin private @__builtin_coro_end(!cir.ptr<!void>, !cir.bool) -> !cir.bool
+  cir.func builtin private @__builtin_coro_is_in_ramp() -> !cir.bool
+  cir.func private @_Z4corov.__await_suspend_wrapper__final(!cir.ptr<!void>, !cir.ptr<!void>)
+  cir.func coroutine dso_local @_Z4corov() personality(@__gxx_personality_v0) {
+    %0 = cir.alloca !cir.ptr<!void>, !cir.ptr<!cir.ptr<!void>>, ["__coro_frame_addr"] {alignment = 8 : i64}
+    %1 = cir.alloca !rec_Task3A3Apromise_type, !cir.ptr<!rec_Task3A3Apromise_type>, ["__promise"] {alignment = 1 : i64}
+    %2 = cir.alloca !cir.ptr<!void>, !cir.ptr<!cir.ptr<!void>>, ["coro.free"] {alignment = 8 : i64}
+    %3 = cir.alloca !cir.ptr<!void>, !cir.ptr<!cir.ptr<!void>>, ["coro.free"] {alignment = 8 : i64}
+    %4 = cir.const #cir.ptr<null> : !cir.ptr<!void>
+    %5 = cir.const #cir.int<16> : !u32i
+    %6 = cir.cast bitcast %1 : !cir.ptr<!rec_Task3A3Apromise_type> -> !cir.ptr<!void>
+    %7 = cir.call @__builtin_coro_id(%5, %6, %4, %4) : (!u32i, !cir.ptr<!void>, !cir.ptr<!void>, !cir.ptr<!void>) -> !u32i
+    %8 = cir.call @__builtin_coro_alloc(%7) : (!u32i) -> !cir.bool
+    cir.store %4, %0 : !cir.ptr<!void>, !cir.ptr<!cir.ptr<!void>>
+    cir.if %8 {
+      %19 = cir.call @__builtin_coro_size() : () -> !u64i
+      %20 = cir.call @_Znwm(%19) : (!u64i) -> !cir.ptr<!void>
+      cir.store %20, %0 : !cir.ptr<!void>, !cir.ptr<!cir.ptr<!void>>
+    }
+    %9 = cir.load %0 : !cir.ptr<!cir.ptr<!void>>, !cir.ptr<!void>
+    %10 = cir.call @__builtin_coro_begin(%7, %9) : (!u32i, !cir.ptr<!void>) -> !cir.ptr<!void>
+    cir.lifetime.start %1 : !cir.ptr<!rec_Task3A3Apromise_type>
+    cir.try synthetic cleanup {
+      cir.call exception @_ZN4Task12promise_type17get_return_objectEv(%1) : (!cir.ptr<!rec_Task3A3Apromise_type>) -> () cleanup {
+        %19 = cir.call @__builtin_coro_free(%7, %10) : (!u32i, !cir.ptr<!void>) -> !cir.ptr<!void>
+        cir.store align(8) %19, %2 : !cir.ptr<!void>, !cir.ptr<!cir.ptr<!void>>
+        %20 = cir.const #cir.ptr<null> : !cir.ptr<!void>
+        %21 = cir.cmp(ne, %19, %20) : !cir.ptr<!void>, !cir.bool
+        cir.brcond %21 ^bb1, ^bb2
+      ^bb1:  // pred: ^bb0
+        %22 = cir.load align(8) %2 : !cir.ptr<!cir.ptr<!void>>, !cir.ptr<!void>
+        %23 = cir.call @__builtin_coro_size() : () -> !u64i
+        cir.call @_ZdlPvm(%22, %23) nothrow : (!cir.ptr<!void>, !u64i) -> ()
+        cir.br ^bb2
+      ^bb2:  // 2 preds: ^bb0, ^bb1
+        cir.yield
+      }
+      cir.yield
+    } unwind {
+      cir.resume
+    }
+    cir.scope {
+      %19 = cir.alloca !rec_std3A3Asuspend_always, !cir.ptr<!rec_std3A3Asuspend_always>, ["ref.tmp0"] {alignment = 1 : i64}
+      cir.lifetime.start %19 : !cir.ptr<!rec_std3A3Asuspend_always>
+      cir.call @_ZN4Task12promise_type15initial_suspendEv(%1) nothrow : (!cir.ptr<!rec_Task3A3Apromise_type>) -> ()
+      cir.await(init, ready : {
+        %20 = cir.scope {
+          %21 = cir.call @_ZNKSt14suspend_always11await_readyEv(%19) nothrow : (!cir.ptr<!rec_std3A3Asuspend_always>) -> !cir.bool
+          cir.yield %21 : !cir.bool
+        } : !cir.bool
+        cir.condition(%20)
+      }, suspend : {
+        %20 = cir.cast bitcast %19 : !cir.ptr<!rec_std3A3Asuspend_always> -> !cir.ptr<!void>
+        %21 = cir.get_global @_Z4corov.__await_suspend_wrapper__init : !cir.ptr<!cir.func<(!cir.ptr<!void>, !cir.ptr<!void>)>>
+        %22 = cir.cast bitcast %21 : !cir.ptr<!cir.func<(!cir.ptr<!void>, !cir.ptr<!void>)>> -> !cir.ptr<!void>
+        cir.call @__builtin_coro_await_suspend_void(%20, %10, %22) nothrow : (!cir.ptr<!void>, !cir.ptr<!void>, !cir.ptr<!void>) -> ()
+        cir.yield
+      }, resume : {
+        cir.call @_ZNKSt14suspend_always12await_resumeEv(%19) nothrow : (!cir.ptr<!rec_std3A3Asuspend_always>) -> ()
+        cir.yield
+      },)
+      cir.lifetime.end %19 : !cir.ptr<!rec_std3A3Asuspend_always>
+    }
+    cir.scope {
+      %19 = cir.alloca !rec_Guard, !cir.ptr<!rec_Guard>, ["g"] {alignment = 1 : i64}
+      %20 = cir.alloca !cir.ptr<!void>, !cir.ptr<!cir.ptr<!void>>, ["coro.free"] {alignment = 8 : i64}
+      cir.try cleanup {
+        cir.lifetime.start %19 : !cir.ptr<!rec_Guard>
+        cir.scope {
+          %21 = cir.alloca !rec_std3A3Asuspend_always, !cir.ptr<!rec_std3A3Asuspend_always>, ["ref.tmp2"] {alignment = 1 : i64}
+          cir.lifetime.start %21 : !cir.ptr<!rec_std3A3Asuspend_always>
+          cir.await(user, ready : {
+            %22 = cir.scope {
+              %23 = cir.call @_ZNKSt14suspend_always11await_readyEv(%21) nothrow : (!cir.ptr<!rec_std3A3Asuspend_always>) -> !cir.bool
+              cir.yield %23 : !cir.bool
+            } : !cir.bool
+            cir.condition(%22)
+          }, suspend : {
+            %22 = cir.cast bitcast %21 : !cir.ptr<!rec_std3A3Asuspend_always> -> !cir.ptr<!void>
+            %23 = cir.get_global @_Z4corov.__await_suspend_wrapper__await : !cir.ptr<!cir.func<(!cir.ptr<!void>, !cir.ptr<!void>)>>
+            %24 = cir.cast bitcast %23 : !cir.ptr<!cir.func<(!cir.ptr<!void>, !cir.ptr<!void>)>> -> !cir.ptr<!void>
+            cir.call @__builtin_coro_await_suspend_void(%22, %10, %24) nothrow : (!cir.ptr<!void>, !cir.ptr<!void>, !cir.ptr<!void>) -> ()
+            cir.yield
+          }, resume : {
+            cir.call @_ZNKSt14suspend_always12await_resumeEv(%21) nothrow : (!cir.ptr<!rec_std3A3Asuspend_always>) -> ()
+            cir.yield
+          }, cleanup : {
+            cir.lifetime.end %21 : !cir.ptr<!rec_std3A3Asuspend_always>
+            cir.call @_ZN5GuardD1Ev(%19) nothrow : (!cir.ptr<!rec_Guard>) -> ()
+            cir.lifetime.end %19 : !cir.ptr<!rec_Guard>
+            cir.yield
+          },)
+          cir.lifetime.end %21 : !cir.ptr<!rec_std3A3Asuspend_always>
+        }
+        cir.call @_ZN5GuardD1Ev(%19) nothrow : (!cir.ptr<!rec_Guard>) -> ()
+        cir.lifetime.end %19 : !cir.ptr<!rec_Guard>
+        cir.call exception @_ZN4Task12promise_type11return_voidEv(%1) : (!cir.ptr<!rec_Task3A3Apromise_type>) -> () cleanup {
+          cir.call @_ZN5GuardD1Ev(%19) nothrow : (!cir.ptr<!rec_Guard>) -> ()
+          cir.yield
+        }
+        cir.goto "_Z4corov.__coro_final"
+      } catch all {
+        %21 = cir.catch_param : !cir.ptr<!void>
+        cir.call exception @_ZN4Task12promise_type19unhandled_exceptionEv(%1) : (!cir.ptr<!rec_Task3A3Apromise_type>) -> () cleanup {
+          cir.catch_param end
+          %22 = cir.const #cir.ptr<null> : !cir.ptr<!void>
+          %23 = cir.const #true
+          %24 = cir.call @__builtin_coro_end(%22, %23) : (!cir.ptr<!void>, !cir.bool) -> !cir.bool
+          %25 = cir.call @__builtin_coro_is_in_ramp() : () -> !cir.bool
+          cir.brcond %25 ^bb1, ^bb2
+        ^bb1:  // pred: ^bb0
+          %26 = cir.call @__builtin_coro_free(%7, %10) : (!u32i, !cir.ptr<!void>) -> !cir.ptr<!void>
+          cir.store align(8) %26, %20 : !cir.ptr<!void>, !cir.ptr<!cir.ptr<!void>>
+          %27 = cir.const #cir.ptr<null> : !cir.ptr<!void>
+          %28 = cir.cmp(ne, %26, %27) : !cir.ptr<!void>, !cir.bool
+          cir.brcond %28 ^bb3, ^bb4
+        ^bb2:  // pred: ^bb0
+          cir.yield
+        ^bb3:  // pred: ^bb1
+          %29 = cir.load align(8) %20 : !cir.ptr<!cir.ptr<!void>>, !cir.ptr<!void>
+          %30 = cir.call @__builtin_coro_size() : () -> !u64i
+          cir.call @_ZdlPvm(%29, %30) nothrow : (!cir.ptr<!void>, !u64i) -> ()
+          cir.br ^bb4
+        ^bb4:  // 2 preds: ^bb1, ^bb3
+          cir.yield
+        }
+        cir.yield
+      }
+    }
+    cir.label "_Z4corov.__coro_final"
+    cir.scope {
+      %19 = cir.alloca !rec_std3A3Asuspend_always, !cir.ptr<!rec_std3A3Asuspend_always>, ["ref.tmp4"] {alignment = 1 : i64}
+      cir.lifetime.start %19 : !cir.ptr<!rec_std3A3Asuspend_always>
+      cir.call @_ZN4Task12promise_type13final_suspendEv(%1) nothrow : (!cir.ptr<!rec_Task3A3Apromise_type>) -> ()
+      cir.await(final, ready : {
+        %20 = cir.scope {
+          %21 = cir.call @_ZNKSt14suspend_always11await_readyEv(%19) nothrow : (!cir.ptr<!rec_std3A3Asuspend_always>) -> !cir.bool
+          cir.yield %21 : !cir.bool
+        } : !cir.bool
+        cir.condition(%20)
+      }, suspend : {
+        %20 = cir.cast bitcast %19 : !cir.ptr<!rec_std3A3Asuspend_always> -> !cir.ptr<!void>
+        %21 = cir.get_global @_Z4corov.__await_suspend_wrapper__final : !cir.ptr<!cir.func<(!cir.ptr<!void>, !cir.ptr<!void>)>>
+        %22 = cir.cast bitcast %21 : !cir.ptr<!cir.func<(!cir.ptr<!void>, !cir.ptr<!void>)>> -> !cir.ptr<!void>
+        cir.call @__builtin_coro_await_suspend_void(%20, %10, %22) nothrow : (!cir.ptr<!void>, !cir.ptr<!void>, !cir.ptr<!void>) -> ()
+        cir.yield
+      }, resume : {
+        cir.call @_ZNKSt14suspend_always12await_resumeEv(%19) nothrow : (!cir.ptr<!rec_std3A3Asuspend_always>) -> ()
+        cir.yield
+      },)
+      cir.lifetime.end %19 : !cir.ptr<!rec_std3A3Asuspend_always>
+    }
+    cir.debug.value %7 {varInfo = "d"} : !u32i
+    cir.label "_Z4corov.__coro_destroy"
+    cir.lifetime.end %1 : !cir.ptr<!rec_Task3A3Apromise_type>
+    %11 = cir.call @__builtin_coro_free(%7, %10) : (!u32i, !cir.ptr<!void>) -> !cir.ptr<!void>
+    cir.store align(8) %11, %3 : !cir.ptr<!void>, !cir.ptr<!cir.ptr<!void>>
+    %12 = cir.const #cir.ptr<null> : !cir.ptr<!void>
+    %13 = cir.cmp(ne, %11, %12) : !cir.ptr<!void>, !cir.bool
+    cir.brcond %13 ^bb1, ^bb2
+  ^bb1:  // pred: ^bb0
+    %14 = cir.load align(8) %3 : !cir.ptr<!cir.ptr<!void>>, !cir.ptr<!void>
+    %15 = cir.call @__builtin_coro_size() : () -> !u64i
+    cir.call @_ZdlPvm(%14, %15) nothrow : (!cir.ptr<!void>, !u64i) -> ()
+    cir.br ^bb2
+  ^bb2:  // 2 preds: ^bb0, ^bb1
+    %16 = cir.const #cir.ptr<null> : !cir.ptr<!void>
+    cir.debug.value %7 {varInfo = "d"} : !u32i
+    %17 = cir.const #false
+    %18 = cir.call @__builtin_coro_end(%16, %17) : (!cir.ptr<!void>, !cir.bool) -> !cir.bool
+    cir.return
+  }
+  cir.func private @_ZN4Task12promise_type13final_suspendEv(!cir.ptr<!rec_Task3A3Apromise_type>)
+  cir.func private @_ZN4Task12promise_type19unhandled_exceptionEv(!cir.ptr<!rec_Task3A3Apromise_type>)
+  cir.func private @_ZN4Task12promise_type11return_voidEv(!cir.ptr<!rec_Task3A3Apromise_type>)
+  cir.func private @_ZN5GuardD1Ev(!cir.ptr<!rec_Guard>)
+  cir.func private @_ZN4Task12promise_type15initial_suspendEv(!cir.ptr<!rec_Task3A3Apromise_type>)
+  cir.func private @_ZdlPvm(!cir.ptr<!void>, !u64i)
+  cir.func private @_ZN4Task12promise_type17get_return_objectEv(!cir.ptr<!rec_Task3A3Apromise_type>)
+  cir.func private @_Znwm(!u64i) -> !cir.ptr<!void>
+}

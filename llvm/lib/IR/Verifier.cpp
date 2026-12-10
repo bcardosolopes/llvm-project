@@ -5946,6 +5946,13 @@ void Verifier::visitIntrinsicCall(Intrinsic::ID ID, CallBase &Call) {
           "an array");
     break;
   }
+  case Intrinsic::typeid_load: {
+    auto *MAV = dyn_cast<MetadataAsValue>(Call.getOperand(1));
+    Check(MAV && isa<MDString>(MAV->getMetadata()),
+          "the type name operand of llvm.typeid.load must be a metadata string",
+          Call);
+    break;
+  }
   case Intrinsic::is_fpclass: {
     const ConstantInt *TestMask = cast<ConstantInt>(Call.getOperand(1));
     Check((TestMask->getZExtValue() & ~static_cast<unsigned>(fcAllFlags)) == 0,

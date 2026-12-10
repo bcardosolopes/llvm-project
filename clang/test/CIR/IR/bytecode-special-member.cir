@@ -1,0 +1,72 @@
+// RUN: cir-opt %s -o %t.text
+// RUN: cir-opt %s --emit-bytecode -o %t.bc
+// RUN: cir-opt %t.bc -o %t.roundtrip
+// RUN: diff %t.text %t.roundtrip
+// RUN: FileCheck --input-file=%t.roundtrip %s
+// RUN: grep -ao Marker %t.bc | count 1
+
+// The C++ special-member attributes must have a bytecode encoding, because the
+// thing they carry is a record type.
+//
+// Each attribute is tiny -- a type and a flag -- but an attribute with no
+// encoding is serialized by *printing* it, and printing a record type prints
+// its members, and theirs, down to the leaves. So the cost of the fallback is
+// not the size of the attribute, it is the size of the type's printed form,
+// which is exponential in the depth of the record graph (see the note on
+// !cir.record in CIRTypes.td).
+//
+// What that costs was measured where this encoding was added first: in a
+// large translation unit one `cxx_ctor` on a shared_ptr
+// control block printed to 131 MB by itself, the .cir section of that one
+// object reached 958 MB, and under -ffat-lto-objects the bitcode writer tried
+// to grow its buffer past 4 GB and the compile died in std::length_error. With
+// an encoding that section came to 0.9 MB. These attributes differ only by
+// the extra structor variant, so the fallback here has the same shape and the
+// same cost.
+//
+// The grep guards the property that actually matters. Encoded, the record is
+// written once into the type table and each attribute refers to it by index,
+// so the name appears once in the file. Printed, every attribute carries its
+// own expanded copy -- so a count above one means the fallback is back,
+// whatever the roundtrip above says about correctness.
+
+!s32i = !cir.int<s, 32>
+!rec_Marker = !cir.record<struct "Marker" {!s32i}>
+
+module {
+  cir.func private @ctor_default(!cir.ptr<!rec_Marker>) special_member<#cir.cxx_ctor<!rec_Marker, default, complete>>
+  cir.func private @ctor_copy(!cir.ptr<!rec_Marker>, !cir.ptr<!rec_Marker>) special_member<#cir.cxx_ctor<!rec_Marker, copy, complete>>
+  cir.func private @ctor_move_trivial(!cir.ptr<!rec_Marker>, !cir.ptr<!rec_Marker>) special_member<#cir.cxx_ctor<!rec_Marker, move, complete, trivial true>>
+  cir.func private @ctor_custom_base_trivial(!cir.ptr<!rec_Marker>) special_member<#cir.cxx_ctor<!rec_Marker, custom, base, trivial true>>
+  cir.func private @dtor(!cir.ptr<!rec_Marker>) special_member<#cir.cxx_dtor<!rec_Marker, complete>>
+  cir.func private @dtor_trivial(!cir.ptr<!rec_Marker>) special_member<#cir.cxx_dtor<!rec_Marker, complete, trivial true>>
+  cir.func private @dtor_deleting(!cir.ptr<!rec_Marker>) special_member<#cir.cxx_dtor<!rec_Marker, deleting>>
+  cir.func private @dtor_comdat(!cir.ptr<!rec_Marker>) special_member<#cir.cxx_dtor<!rec_Marker, comdat>>
+  cir.func private @dtor_closure(!cir.ptr<!rec_Marker>) special_member<#cir.cxx_dtor<!rec_Marker, closure>>
+  cir.func private @dtor_unknown(!cir.ptr<!rec_Marker>) special_member<#cir.cxx_dtor<!rec_Marker, unknown>>
+  cir.func private @assign_copy(!cir.ptr<!rec_Marker>, !cir.ptr<!rec_Marker>) special_member<#cir.cxx_assign<!rec_Marker, copy>>
+  cir.func private @assign_move_trivial(!cir.ptr<!rec_Marker>, !cir.ptr<!rec_Marker>) special_member<#cir.cxx_assign<!rec_Marker, move, trivial true>>
+}
+
+// The kinds are what the cast on the write side is there to preserve: a scoped
+// enum widened to the varint the reader casts back. Getting that wrong turns a
+// copy constructor into a default one silently, so every CtorKind and every
+// AssignKind appears here.
+//
+// The structor variant is the newest field, so it is the one most likely to
+// go wrong on its own: all six of its cases are written
+// below, and @ctor_custom_base_trivial gives the three ctor fields three
+// mutually distinct values at once, which is what pins their order down --
+// swap any two in the cBuilder and it decodes wrong.
+// CHECK: cir.func private @ctor_default({{.*}}) special_member<#cir.cxx_ctor<!rec_Marker, default, complete>>
+// CHECK: cir.func private @ctor_copy({{.*}}) special_member<#cir.cxx_ctor<!rec_Marker, copy, complete>>
+// CHECK: cir.func private @ctor_move_trivial({{.*}}) special_member<#cir.cxx_ctor<!rec_Marker, move, complete, trivial true>>
+// CHECK: cir.func private @ctor_custom_base_trivial({{.*}}) special_member<#cir.cxx_ctor<!rec_Marker, custom, base, trivial true>>
+// CHECK: cir.func private @dtor({{.*}}) special_member<#cir.cxx_dtor<!rec_Marker, complete>>
+// CHECK: cir.func private @dtor_trivial({{.*}}) special_member<#cir.cxx_dtor<!rec_Marker, complete, trivial true>>
+// CHECK: cir.func private @dtor_deleting({{.*}}) special_member<#cir.cxx_dtor<!rec_Marker, deleting>>
+// CHECK: cir.func private @dtor_comdat({{.*}}) special_member<#cir.cxx_dtor<!rec_Marker, comdat>>
+// CHECK: cir.func private @dtor_closure({{.*}}) special_member<#cir.cxx_dtor<!rec_Marker, closure>>
+// CHECK: cir.func private @dtor_unknown({{.*}}) special_member<#cir.cxx_dtor<!rec_Marker, unknown>>
+// CHECK: cir.func private @assign_copy({{.*}}) special_member<#cir.cxx_assign<!rec_Marker, copy>>
+// CHECK: cir.func private @assign_move_trivial({{.*}}) special_member<#cir.cxx_assign<!rec_Marker, move, trivial true>>

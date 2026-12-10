@@ -1,0 +1,257 @@
+// RUN: cir-opt %s -cir-call-conv-lowering -o %t.cir
+// RUN: FileCheck %s --input-file=%t.cir
+// RUN: cir-translate --cir-to-llvmir %t.cir -o %t.ll
+// RUN: opt -passes=verify -disable-output %t.ll
+
+// Where the store of a record parameter that makes a local the parameter's
+// own may be. It must run once, first: in the entry block or in the first
+// region of the scopes, cleanup scopes and try ops around it, as CIRGen puts
+// a parameter's store inside the cleanup scope of an earlier parameter with
+// a destructor. Such a local moves onto the new slot and goes away. A store
+// in a cleanup or handler region, a loop body or an `if`, or after an access
+// to the local in an outer or earlier region, stays: it becomes a copy into
+// the local from the slot, which nothing writes when no local took it over.
+// An address computed from the local (a member's address) is not an access;
+// a load or store through it is.
+
+!s32i = !cir.int<s, 32>
+!void = !cir.void
+!rec_T = !cir.record<struct "T" {!s32i, !s32i}>
+module attributes {cir.triple = "aarch64-unknown-linux-android26",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @sink(!rec_T)
+  cir.func private @touch(!cir.ptr<!rec_T>)
+  cir.func private @mayThrow()
+  cir.func private @__gxx_personality_v0(...) -> !s32i
+
+  // CHECK-LABEL: cir.func @acceptScope(
+  // CHECK-NOT: param.entry
+  // CHECK-NOT: ["x", init]
+  // CHECK: cir.return
+  cir.func @acceptScope(%arg0: !rec_T) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init] {alignment = 4 : i64}
+    cir.scope {
+      cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+      %1 = cir.load %0 : !cir.ptr<!rec_T>, !rec_T
+      cir.call @sink(%1) : (!rec_T) -> ()
+    }
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @acceptCleanupBody(
+  // CHECK-NOT: param.entry
+  // CHECK-NOT: ["x", init]
+  // CHECK: cir.return
+  cir.func @acceptCleanupBody(%arg0: !rec_T) personality(@__gxx_personality_v0) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init] {alignment = 4 : i64}
+    cir.cleanup.scope {
+      cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+      cir.call exception @mayThrow() : () -> ()
+      %1 = cir.load %0 : !cir.ptr<!rec_T>, !rec_T
+      cir.call @sink(%1) : (!rec_T) -> ()
+      cir.yield
+    } cleanup {
+      cir.call @touch(%0) : (!cir.ptr<!rec_T>) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @acceptTryBody(
+  // CHECK-NOT: param.entry
+  // CHECK-NOT: ["x", init]
+  // CHECK: cir.return
+  cir.func @acceptTryBody(%arg0: !rec_T) personality(@__gxx_personality_v0) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init] {alignment = 4 : i64}
+    cir.try {
+      cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+      cir.call exception @mayThrow() : () -> ()
+      cir.yield
+    } catch all {
+      %1 = cir.catch_param : !cir.ptr<!void>
+      cir.call @touch(%0) : (!cir.ptr<!rec_T>) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // CIRGen computes a member's address before the cleanup scope that holds
+  // the parameter's store; the address alone is not an access.
+  // CHECK-LABEL: cir.func @acceptMemberAddressFirst(
+  // CHECK-NOT: param.entry
+  // CHECK-NOT: ["x", init]
+  // CHECK: cir.return
+  cir.func @acceptMemberAddressFirst(%arg0: !rec_T) personality(@__gxx_personality_v0) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_T> -> !cir.ptr<!s32i>
+    cir.cleanup.scope {
+      cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+      %2 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+      %3 = cir.const #cir.int<5> : !s32i
+      %4 = cir.binop(add, %2, %3) nsw : !s32i
+      cir.store %4, %1 : !s32i, !cir.ptr<!s32i>
+      cir.call exception @mayThrow() : () -> ()
+      cir.yield
+    } cleanup {
+      cir.yield
+    }
+    cir.return
+  }
+
+  // A store through a member's address before the parameter's store is an
+  // access.
+  // CHECK-LABEL: cir.func @refuseMemberWriteFirst(
+  // CHECK-NOT: param.entry
+  // CHECK: %[[X:[0-9]+]] = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init]
+  // CHECK: cir.copy %{{[0-9]+}} to %[[X]]
+  // CHECK: cir.return
+  cir.func @refuseMemberWriteFirst(%arg0: !rec_T) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_T> -> !cir.ptr<!s32i>
+    %2 = cir.const #cir.int<7> : !s32i
+    cir.store %2, %1 : !s32i, !cir.ptr<!s32i>
+    cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+    cir.call @touch(%0) : (!cir.ptr<!rec_T>) -> ()
+    cir.return
+  }
+
+  // Two locals whose stores both qualify, in different blocks: the one
+  // directly in the entry block takes over the slot, and the other is
+  // stored the entry value.
+  // CHECK-LABEL: cir.func @twoLocalsEntryWins(
+  // CHECK-NOT: ["a", init]
+  // CHECK-DAG: ["b", init]
+  // CHECK-DAG: ["param.entry"]
+  // CHECK: cir.return
+  cir.func @twoLocalsEntryWins(%arg0: !rec_T) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["b", init] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["a", init] {alignment = 4 : i64}
+    cir.scope {
+      cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+      cir.call @touch(%0) : (!cir.ptr<!rec_T>) -> ()
+    }
+    cir.store %arg0, %1 : !rec_T, !cir.ptr<!rec_T>
+    cir.call @touch(%1) : (!cir.ptr<!rec_T>) -> ()
+    cir.return
+  }
+
+  // With none in the entry block, the first in program order takes over.
+  // CHECK-LABEL: cir.func @twoLocalsFirstScopeWins(
+  // CHECK-NOT: ["b", init]
+  // CHECK-DAG: ["c", init]
+  // CHECK-DAG: ["param.entry"]
+  // CHECK: cir.return
+  cir.func @twoLocalsFirstScopeWins(%arg0: !rec_T) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["c", init] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["b", init] {alignment = 4 : i64}
+    cir.scope {
+      cir.store %arg0, %1 : !rec_T, !cir.ptr<!rec_T>
+      cir.call @touch(%1) : (!cir.ptr<!rec_T>) -> ()
+    }
+    cir.scope {
+      cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+      cir.call @touch(%0) : (!cir.ptr<!rec_T>) -> ()
+    }
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @refuseCleanupRegion(
+  // CHECK-NOT: param.entry
+  // CHECK: %[[X:[0-9]+]] = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init]
+  // CHECK: cir.copy %{{[0-9]+}} to %[[X]]
+  // CHECK: cir.return
+  cir.func @refuseCleanupRegion(%arg0: !rec_T) personality(@__gxx_personality_v0) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init] {alignment = 4 : i64}
+    cir.cleanup.scope {
+      cir.call exception @mayThrow() : () -> ()
+      cir.yield
+    } cleanup {
+      cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+      cir.call @touch(%0) : (!cir.ptr<!rec_T>) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @refuseHandler(
+  // CHECK-NOT: param.entry
+  // CHECK: %[[X:[0-9]+]] = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init]
+  // CHECK: cir.copy %{{[0-9]+}} to %[[X]]
+  // CHECK: cir.return
+  cir.func @refuseHandler(%arg0: !rec_T) personality(@__gxx_personality_v0) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init] {alignment = 4 : i64}
+    cir.try {
+      cir.call exception @mayThrow() : () -> ()
+      cir.yield
+    } catch all {
+      %1 = cir.catch_param : !cir.ptr<!void>
+      cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+      cir.call @touch(%0) : (!cir.ptr<!rec_T>) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @refuseIf(
+  // CHECK-NOT: param.entry
+  // CHECK: %[[X:[0-9]+]] = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init]
+  // CHECK: cir.copy %{{[0-9]+}} to %[[X]]
+  // CHECK: cir.return
+  cir.func @refuseIf(%arg0: !rec_T, %arg1: !cir.bool) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init] {alignment = 4 : i64}
+    cir.if %arg1 {
+      cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+      cir.call @touch(%0) : (!cir.ptr<!rec_T>) -> ()
+    }
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @refuseOuterUse(
+  // CHECK-NOT: param.entry
+  // CHECK: %[[X:[0-9]+]] = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init]
+  // CHECK: cir.copy %{{[0-9]+}} to %[[X]]
+  // CHECK: cir.return
+  cir.func @refuseOuterUse(%arg0: !rec_T) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init] {alignment = 4 : i64}
+    cir.call @touch(%0) : (!cir.ptr<!rec_T>) -> ()
+    cir.scope {
+      cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+      cir.call @touch(%0) : (!cir.ptr<!rec_T>) -> ()
+    }
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @refuseEarlierSibling(
+  // CHECK-NOT: param.entry
+  // CHECK: %[[X:[0-9]+]] = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init]
+  // CHECK: cir.copy %{{[0-9]+}} to %[[X]]
+  // CHECK: cir.return
+  cir.func @refuseEarlierSibling(%arg0: !rec_T) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init] {alignment = 4 : i64}
+    cir.scope {
+      cir.call @touch(%0) : (!cir.ptr<!rec_T>) -> ()
+    }
+    cir.scope {
+      cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+      cir.call @touch(%0) : (!cir.ptr<!rec_T>) -> ()
+    }
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @refuseNestedAfterUse(
+  // CHECK-NOT: param.entry
+  // CHECK: %[[X:[0-9]+]] = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init]
+  // CHECK: cir.copy %{{[0-9]+}} to %[[X]]
+  // CHECK: cir.return
+  cir.func @refuseNestedAfterUse(%arg0: !rec_T) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["x", init] {alignment = 4 : i64}
+    cir.scope {
+      cir.call @touch(%0) : (!cir.ptr<!rec_T>) -> ()
+      cir.scope {
+        cir.store %arg0, %0 : !rec_T, !cir.ptr<!rec_T>
+        cir.call @touch(%0) : (!cir.ptr<!rec_T>) -> ()
+      }
+    }
+    cir.return
+  }
+}

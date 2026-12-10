@@ -341,6 +341,42 @@ llvm.func @basic_memcpy_dest(%destination: !llvm.ptr) -> i32 {
 
 // -----
 
+// The promoted memcpy's load and store keep the alignment its `llvm.align`
+// argument attributes give the source and the destination.
+
+// CHECK-LABEL: llvm.func @memcpy_src_align
+// CHECK-SAME: (%[[SOURCE:.*]]: !llvm.ptr)
+llvm.func @memcpy_src_align(%source: !llvm.ptr) -> i32 {
+  %0 = llvm.mlir.constant(1 : i32) : i32
+  %1 = llvm.alloca %0 x i32 : (i32) -> !llvm.ptr
+  %memcpy_len = llvm.mlir.constant(4 : i32) : i32
+  "llvm.intr.memcpy"(%1, %source, %memcpy_len) <{arg_attrs = [{llvm.align = 4 : i64}, {llvm.align = 8 : i64}, {}], isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i32) -> ()
+  // CHECK: %[[LOADED:.*]] = llvm.load %[[SOURCE]] {alignment = 8 : i64} : !llvm.ptr -> i32
+  %2 = llvm.load %1 : !llvm.ptr -> i32
+  // CHECK: llvm.return %[[LOADED]] : i32
+  llvm.return %2 : i32
+}
+
+// -----
+
+// CHECK-LABEL: llvm.func @memcpy_dest_align
+// CHECK-SAME: (%[[DESTINATION:.*]]: !llvm.ptr)
+llvm.func @memcpy_dest_align(%destination: !llvm.ptr) -> i32 {
+  %0 = llvm.mlir.constant(1 : i32) : i32
+  // CHECK: %[[DATA:.*]] = llvm.mlir.constant(42 : i32) : i32
+  %data = llvm.mlir.constant(42 : i32) : i32
+  %memcpy_len = llvm.mlir.constant(4 : i32) : i32
+  %1 = llvm.alloca %0 x i32 : (i32) -> !llvm.ptr
+  llvm.store %data, %1 : i32, !llvm.ptr
+  "llvm.intr.memcpy"(%destination, %1, %memcpy_len) <{arg_attrs = [{llvm.align = 16 : i64}, {llvm.align = 4 : i64}, {}], isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i32) -> ()
+  // CHECK: llvm.store %[[DATA]], %[[DESTINATION]] {alignment = 16 : i64} : i32, !llvm.ptr
+  %2 = llvm.load %1 : !llvm.ptr -> i32
+  // CHECK: llvm.return %[[DATA]] : i32
+  llvm.return %2 : i32
+}
+
+// -----
+
 // CHECK-LABEL: llvm.func @double_memcpy
 llvm.func @double_memcpy() -> i32 {
   %0 = llvm.mlir.constant(1 : i32) : i32

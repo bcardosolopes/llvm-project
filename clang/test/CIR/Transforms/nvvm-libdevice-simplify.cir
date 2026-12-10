@@ -1,0 +1,356 @@
+// RUN: cir-opt %s --cir-nvvm-libdevice-simplify -o - | FileCheck %s
+// RUN: sed 's/nvptx64-nvidia-cuda/x86_64-unknown-linux-gnu/' %s \
+// RUN:   | cir-opt --cir-nvvm-libdevice-simplify -o - \
+// RUN:   | FileCheck %s --check-prefix=X86
+//
+// Verifies `--cir-nvvm-libdevice-simplify` on NVPTX targets:
+// 1. Lowers scalar bit-cast libdevice calls (`__nv_float_as_int`, etc.) to
+//    `cir.cast bitcast` and collapses bit-cast round-trips.
+// 2. Simplifies double hi/lo pack/unpack round-trips and constant-folds them.
+// 3. Constant-folds and algebraically simplifies pure integer/bit libdevice
+//    calls (`__nv_clz`, `__nv_popc`, `__nv_ffs`, `__nv_brev`, `__nv_byte_perm`,
+//    `__nv_min`/`max`, `__nv_abs`, `__nv_mulhi`/`umulhi`/`mul64hi`/`umul64hi`,
+//    `__nv_mul24`/`umul24`, `__nv_hadd`/`rhadd`/`uhadd`/`urhadd`,
+//    `__nv_sad`/`usad`) matching CUDA 12.8 `libdevice.10.bc`.
+// 4. Preserves signed `mulhi(x, 1)` (not 0 for negative `x`), overflowing
+//    signed `mul24`, defined user bodies, and stays inert on non-NVPTX triples.
+
+!s32i = !cir.int<s, 32>
+!u16i = !cir.int<u, 16>
+!u32i = !cir.int<u, 32>
+!s64i = !cir.int<s, 64>
+!u64i = !cir.int<u, 64>
+!f32 = !cir.float
+!f64 = !cir.double
+
+module attributes {cir.triple = "nvptx64-nvidia-cuda"} {
+  cir.func private @__nv_float_as_int(!f32) -> !s32i
+  cir.func private @__nv_int_as_float(!s32i) -> !f32
+  cir.func private @__nv_double_as_longlong(!f64) -> !s64i
+  cir.func private @__nv_longlong_as_double(!s64i) -> !f64
+  cir.func private @__nv_hiloint2double(!s32i, !s32i) -> !f64
+  cir.func private @__nv_double2hiint(!f64) -> !s32i
+  cir.func private @__nv_double2loint(!f64) -> !s32i
+  cir.func private @__nv_clz(!s32i) -> !s32i
+  cir.func private @__nv_half2float(!u16i) -> !f32
+  cir.func private @__nv_clzll(!s64i) -> !s32i
+  cir.func private @__nv_popc(!s32i) -> !s32i
+  cir.func private @__nv_ffs(!s32i) -> !s32i
+  cir.func private @__nv_brev(!s32i) -> !s32i
+  cir.func private @__nv_byte_perm(!u32i, !u32i, !u32i) -> !u32i
+  cir.func private @__nv_min(!s32i, !s32i) -> !s32i
+  cir.func private @__nv_umin(!u32i, !u32i) -> !u32i
+  cir.func private @__nv_abs(!s32i) -> !s32i
+  cir.func private @__nv_mulhi(!s32i, !s32i) -> !s32i
+  cir.func private @__nv_umulhi(!u32i, !u32i) -> !u32i
+  cir.func private @__nv_mul24(!s32i, !s32i) -> !s32i
+  cir.func private @__nv_umul24(!u32i, !u32i) -> !u32i
+  cir.func private @__nv_hadd(!s32i, !s32i) -> !s32i
+  cir.func private @__nv_rhadd(!s32i, !s32i) -> !s32i
+  cir.func private @__nv_sad(!s32i, !s32i, !u32i) -> !u32i
+
+  // Defined body must NEVER be replaced even if named `__nv_*`.
+  cir.func dso_local @__nv_user_defined_clz_guard(%x: !s32i) -> !s32i {
+    cir.return %x : !s32i
+  }
+
+  // CHECK-LABEL: cir.func dso_local @bitcast_roundtrip
+  // CHECK-NOT: cir.call @__nv_
+  // CHECK: cir.return %arg0 : !cir.float
+  // X86-LABEL: cir.func dso_local @bitcast_roundtrip
+  // X86: cir.call @__nv_float_as_int
+  cir.func dso_local @bitcast_roundtrip(%x: !f32) -> !f32 {
+    %i = cir.call @__nv_float_as_int(%x) : (!f32) -> !s32i
+    %f = cir.call @__nv_int_as_float(%i) : (!s32i) -> !f32
+    cir.return %f : !f32
+  }
+
+  // CHECK-LABEL: cir.func dso_local @bitcast_single
+  // CHECK-NOT: cir.call @__nv_
+  // CHECK: %[[BC:.*]] = cir.cast bitcast %arg0 : !cir.double -> !s64i
+  // CHECK: cir.return %[[BC]] : !s64i
+  cir.func dso_local @bitcast_single(%d: !f64) -> !s64i {
+    %r = cir.call @__nv_double_as_longlong(%d) : (!f64) -> !s64i
+    cir.return %r : !s64i
+  }
+
+  // CHECK-LABEL: cir.func dso_local @hilo_roundtrip
+  // CHECK-NOT: cir.call @__nv_
+  // CHECK: cir.return %arg0 : !s32i
+  cir.func dso_local @hilo_roundtrip(%hi: !s32i, %lo: !s32i) -> !s32i {
+    %d = cir.call @__nv_hiloint2double(%hi, %lo) : (!s32i, !s32i) -> !f64
+    %h = cir.call @__nv_double2hiint(%d) : (!f64) -> !s32i
+    cir.return %h : !s32i
+  }
+
+  // CHECK-LABEL: cir.func dso_local @const_bit_ops
+  // CHECK-NOT: cir.call @__nv_
+  // clz(64)=25, popc(0xF)=4, ffs(0)=0, ffs(8)=4 -> 25+4+0+4 = 33
+  // CHECK: cir.const #cir.int<25> : !s32i
+  // CHECK: cir.const #cir.int<4> : !s32i
+  // CHECK: cir.const #cir.int<0> : !s32i
+  // CHECK: cir.const #cir.int<4> : !s32i
+  cir.func dso_local @const_bit_ops() -> !s32i {
+    %c64 = cir.const #cir.int<64> : !s32i
+    %c15 = cir.const #cir.int<15> : !s32i
+    %c0 = cir.const #cir.int<0> : !s32i
+    %c8 = cir.const #cir.int<8> : !s32i
+    %r0 = cir.call @__nv_clz(%c64) : (!s32i) -> !s32i
+    %r1 = cir.call @__nv_popc(%c15) : (!s32i) -> !s32i
+    %r2 = cir.call @__nv_ffs(%c0) : (!s32i) -> !s32i
+    %r3 = cir.call @__nv_ffs(%c8) : (!s32i) -> !s32i
+    %s0 = cir.binop(add, %r0, %r1) : !s32i
+    %s1 = cir.binop(add, %r2, %r3) : !s32i
+    %s = cir.binop(add, %s0, %s1) : !s32i
+    cir.return %s : !s32i
+  }
+
+  // CHECK-LABEL: cir.func dso_local @byte_perm_const_and_ident
+  // CHECK-NOT: cir.call @__nv_byte_perm
+  // byte_perm(0x11223344, 0x55667788, 0x0765 = 0x44556677)
+  // CHECK: cir.const #cir.int<1146447479> : !u32i
+  cir.func dso_local @byte_perm_const_and_ident(%x: !u32i, %y: !u32i) -> !u32i {
+    %a = cir.const #cir.int<287454020> : !u32i    // 0x11223344
+    %b = cir.const #cir.int<1432778632> : !u32i   // 0x55667788
+    %s = cir.const #cir.int<1893> : !u32i         // 0x0765 (all sign bits 0)
+    %r0 = cir.call @__nv_byte_perm(%a, %b, %s) : (!u32i, !u32i, !u32i) -> !u32i
+    %id = cir.const #cir.int<12816> : !u32i       // 0x3210 -> %x
+    %r1 = cir.call @__nv_byte_perm(%x, %y, %id) : (!u32i, !u32i, !u32i) -> !u32i
+    %sum = cir.binop(add, %r0, %r1) : !u32i
+    cir.return %sum : !u32i
+  }
+
+  // CHECK-LABEL: cir.func dso_local @algebraic_identities
+  // CHECK-NOT: cir.call @__nv_brev
+  // CHECK-NOT: cir.call @__nv_min
+  // CHECK-NOT: cir.call @__nv_hadd
+  // CHECK-NOT: cir.call @__nv_sad
+  // CHECK-NOT: cir.call @__nv_umulhi
+  // CHECK: cir.call @__nv_abs(%arg0)
+  // CHECK-NOT: cir.call @__nv_abs
+  cir.func dso_local @algebraic_identities(%x: !s32i, %u: !u32i) -> !s32i {
+    %b1 = cir.call @__nv_brev(%x) : (!s32i) -> !s32i
+    %b2 = cir.call @__nv_brev(%b1) : (!s32i) -> !s32i
+    %m = cir.call @__nv_min(%b2, %b2) : (!s32i, !s32i) -> !s32i
+    %h = cir.call @__nv_hadd(%m, %m) : (!s32i, !s32i) -> !s32i
+    %a1 = cir.call @__nv_abs(%h) : (!s32i) -> !s32i
+    %a2 = cir.call @__nv_abs(%a1) : (!s32i) -> !s32i
+    %c1 = cir.const #cir.int<1> : !u32i
+    %um = cir.call @__nv_umulhi(%u, %c1) : (!u32i, !u32i) -> !u32i
+    %sd = cir.call @__nv_sad(%x, %x, %um) : (!s32i, !s32i, !u32i) -> !u32i
+    %si = cir.cast integral %sd : !u32i -> !s32i
+    %r = cir.binop(add, %a2, %si) : !s32i
+    cir.return %r : !s32i
+  }
+
+  // Negative soundness: signed `mulhi(x, 1)` is -1 for negative `x` (MUST NOT
+  // fold to 0!), and overflowing signed `mul24(0x7FFFFF, 0x7FFFFF)` (`mul nsw`)
+  // MUST NOT fold!
+  // CHECK-LABEL: cir.func dso_local @soundness_negative
+  // CHECK: cir.call @__nv_mulhi
+  // CHECK: cir.call @__nv_mul24
+  cir.func dso_local @soundness_negative(%x: !s32i) -> !s32i {
+    %c1 = cir.const #cir.int<1> : !s32i
+    %mh = cir.call @__nv_mulhi(%x, %c1) : (!s32i, !s32i) -> !s32i
+    %big = cir.const #cir.int<8388607> : !s32i    // 0x7FFFFF -> prod overflows i32!
+    %m24 = cir.call @__nv_mul24(%big, %big) : (!s32i, !s32i) -> !s32i
+    %r = cir.binop(add, %mh, %m24) : !s32i
+    cir.return %r : !s32i
+  }
+
+  // Exact INT_MIN / hadd / rhadd constant edge cases matching libdevice.10.bc:
+  // abs(INT_MIN) == INT_MIN; hadd(INT_MAX, INT_MAX) == INT_MAX;
+  // rhadd(1, 2) == 2; umul24(0x1000003, 4) == 12 (low 24 bits only!).
+  // CHECK-LABEL: cir.func dso_local @edge_const_folds
+  // CHECK-NOT: cir.call @__nv_
+  // CHECK: cir.const #cir.int<-2147483648> : !s32i
+  // CHECK: cir.const #cir.int<2147483647> : !s32i
+  // CHECK: cir.const #cir.int<2> : !s32i
+  // CHECK: cir.const #cir.int<12> : !u32i
+  cir.func dso_local @edge_const_folds() -> !s32i {
+    %imin = cir.const #cir.int<-2147483648> : !s32i
+    %imax = cir.const #cir.int<2147483647> : !s32i
+    %c1 = cir.const #cir.int<1> : !s32i
+    %c2 = cir.const #cir.int<2> : !s32i
+    %u1 = cir.const #cir.int<16777219> : !u32i    // 0x1000003
+    %u4 = cir.const #cir.int<4> : !u32i
+    %r0 = cir.call @__nv_abs(%imin) : (!s32i) -> !s32i
+    %r1 = cir.call @__nv_hadd(%imax, %imax) : (!s32i, !s32i) -> !s32i
+    %r2 = cir.call @__nv_rhadd(%c1, %c2) : (!s32i, !s32i) -> !s32i
+    %r3 = cir.call @__nv_umul24(%u1, %u4) : (!u32i, !u32i) -> !u32i
+    %r3s = cir.cast integral %r3 : !u32i -> !s32i
+    %s0 = cir.binop(add, %r0, %r1) : !s32i
+    %s1 = cir.binop(add, %r2, %r3s) : !s32i
+    %s = cir.binop(add, %s0, %s1) : !s32i
+    cir.return %s : !s32i
+  }
+
+  // `optnone` functions MUST stay untouched!
+  // CHECK-LABEL: cir.func optnone dso_local @optnone_kept
+  // CHECK: cir.call @__nv_clz
+  cir.func optnone dso_local @optnone_kept() -> !s32i {
+    %c1 = cir.const #cir.int<1> : !s32i
+    %r = cir.call @__nv_clz(%c1) : (!s32i) -> !s32i
+    cir.return %r : !s32i
+  }
+
+  // Negative: `__nv_byte_perm` selectors with nibble sign-replicate bit set
+  // (`c2 & 0x8888 != 0`: `0x8888`, `0x3218`, `0xBA98`) MUST stay unfolded and
+  // MUST NOT match the `0x3210` / `0x7654` identities!
+  // CHECK-LABEL: cir.func dso_local @byte_perm_sign_bits_kept
+  // CHECK: cir.call @__nv_byte_perm
+  // CHECK: cir.call @__nv_byte_perm
+  // CHECK: cir.call @__nv_byte_perm
+  cir.func dso_local @byte_perm_sign_bits_kept(%x: !u32i, %y: !u32i) -> !u32i {
+    %a = cir.const #cir.int<305419896> : !u32i
+    %b = cir.const #cir.int<2309737967> : !u32i
+    %s1 = cir.const #cir.int<34952> : !u32i   // 0x8888
+    %s2 = cir.const #cir.int<12824> : !u32i   // 0x3218 (low 3 bits = 0x3210!)
+    %s3 = cir.const #cir.int<47768> : !u32i   // 0xBA98 (low 3 bits = 0x3210!)
+    %r1 = cir.call @__nv_byte_perm(%a, %b, %s1) : (!u32i, !u32i, !u32i) -> !u32i
+    %r2 = cir.call @__nv_byte_perm(%x, %y, %s2) : (!u32i, !u32i, !u32i) -> !u32i
+    %r3 = cir.call @__nv_byte_perm(%a, %b, %s3) : (!u32i, !u32i, !u32i) -> !u32i
+    %t = cir.binop(add, %r1, %r2) : !u32i
+    %u = cir.binop(add, %t, %r3) : !u32i
+    cir.return %u : !u32i
+  }
+
+  // Regression V4: duplicate pure single-use operand (sad(%b, %b, %z) and
+  // popc(brev(%x))) MUST deduplicate dead-op cleanup without UAF and drop
+  // the dead inner abs / brev.
+  // CHECK-LABEL: cir.func dso_local @sad_dup_pure_operand_no_uaf
+  // CHECK-NOT: cir.call @__nv_abs
+  // CHECK-NOT: cir.call @__nv_sad
+  // CHECK-NOT: cir.call @__nv_brev
+  // CHECK: cir.call @__nv_popc(%arg0)
+  cir.func dso_local @sad_dup_pure_operand_no_uaf(%x: !s32i, %z: !u32i) -> !u32i {
+    %b = cir.call @__nv_abs(%x) : (!s32i) -> !s32i
+    %s = cir.call @__nv_sad(%b, %b, %z) : (!s32i, !s32i, !u32i) -> !u32i
+    %rev = cir.call @__nv_brev(%x) : (!s32i) -> !s32i
+    %pc = cir.call @__nv_popc(%rev) : (!s32i) -> !s32i
+    %pcu = cir.cast integral %pc : !s32i -> !u32i
+    %out = cir.binop(add, %s, %pcu) : !u32i
+    cir.return %out : !u32i
+  }
+
+  // Wave 17: FTZ-free FP bit-level & 1-op NVVM intrinsic lowerings (verified
+  // against CUDA 12.8 libdevice.10.bc).
+  cir.func private @__nv_fabs(!f64) -> !f64
+  cir.func private @__nv_copysignf(!f32, !f32) -> !f32
+  cir.func private @__nv_copysign(!f64, !f64) -> !f64
+  cir.func private @__nv_signbitf(!f32) -> !s32i
+  cir.func private @__nv_signbitd(!f64) -> !s32i
+  cir.func private @__nv_isfinited(!f64) -> !s32i
+  cir.func private @__nv_isnand(!f64) -> !s32i
+  cir.func private @__nv_fma(!f64, !f64, !f64) -> !f64
+  cir.func private @__nv_fmaf_ieee_rn(!f32, !f32, !f32) -> !f32
+  cir.func private @__nv_floor(!f64) -> !f64
+  cir.func private @__nv_fmin(!f64, !f64) -> !f64
+  cir.func private @__nv_dsqrt_rn(!f64) -> !f64
+  cir.func private @__nv_truncf(!f32) -> !f32
+  cir.func private @__nv_double2int_rn(!f64) -> !s32i
+  cir.func private @__nv_ll2double_rn(!s64i) -> !f64
+  // FTZ-dependent float calls MUST stay untouched!
+  cir.func private @__nv_fabsf(!f32) -> !f32
+  cir.func private @__nv_fmaf_rn(!f32, !f32, !f32) -> !f32
+  cir.func private @__nv_saturatef(!f32) -> !f32
+
+  // CHECK-LABEL: cir.func dso_local @fp_bit_and_ieee_ops
+  // CHECK-NOT: cir.call @__nv_fabs
+  // CHECK-NOT: cir.call @__nv_copysign
+  // CHECK-NOT: cir.call @__nv_signbit
+  // CHECK-NOT: cir.call @__nv_isfinited
+  // CHECK-NOT: cir.call @__nv_isnand
+  // CHECK: cir.fabs %arg0 : !cir.double
+  // CHECK: cir.const #cir.int<0> : !s32i
+  // CHECK: cir.copysign %arg2, %arg3 : !cir.float
+  cir.func dso_local @fp_bit_and_ieee_ops(%x: !f64, %y: !f64, %fa: !f32, %fb: !f32, %out_d: !cir.ptr<!f64>) -> !s32i {
+    %cs = cir.call @__nv_copysign(%x, %y) : (!f64, !f64) -> !f64
+    %ab = cir.call @__nv_fabs(%cs) : (!f64) -> !f64
+    cir.store align(8) %ab, %out_d : !f64, !cir.ptr<!f64>
+    %sb0 = cir.call @__nv_signbitd(%ab) : (!f64) -> !s32i
+    %cf = cir.call @__nv_copysignf(%fa, %fb) : (!f32, !f32) -> !f32
+    %id = cir.call @__nv_copysignf(%cf, %cf) : (!f32, !f32) -> !f32
+    %sbf = cir.call @__nv_signbitf(%id) : (!f32) -> !s32i
+    %fin = cir.call @__nv_isfinited(%x) : (!f64) -> !s32i
+    %nan = cir.call @__nv_isnand(%y) : (!f64) -> !s32i
+    %t0 = cir.binop(add, %sb0, %sbf) : !s32i
+    %t1 = cir.binop(add, %fin, %nan) : !s32i
+    %out = cir.binop(add, %t0, %t1) : !s32i
+    cir.return %out : !s32i
+  }
+
+  // CHECK-LABEL: cir.func dso_local @fp_const_folds
+  // CHECK-NOT: cir.call @__nv_
+  // CHECK: %[[S1:.*]] = cir.const #cir.int<1> : !s32i
+  // CHECK: %[[F1:.*]] = cir.const #cir.int<1> : !s32i
+  // CHECK: %[[N0:.*]] = cir.const #cir.int<0> : !s32i
+  cir.func dso_local @fp_const_folds() -> !s32i {
+    %neg = cir.const #cir.fp<-3.500000e+00> : !f64
+    %pos = cir.const #cir.fp<2.000000e+00> : !f64
+    %ab = cir.call @__nv_fabs(%neg) : (!f64) -> !f64
+    %cs = cir.call @__nv_copysign(%ab, %neg) : (!f64, !f64) -> !f64
+    %s1 = cir.call @__nv_signbitd(%cs) : (!f64) -> !s32i
+    %f1 = cir.call @__nv_isfinited(%pos) : (!f64) -> !s32i
+    %n0 = cir.call @__nv_isnand(%pos) : (!f64) -> !s32i
+    %t = cir.binop(add, %s1, %f1) : !s32i
+    %out = cir.binop(add, %t, %n0) : !s32i
+    cir.return %out : !s32i
+  }
+
+  // CHECK-LABEL: cir.func dso_local @nvvm_direct_intrinsics
+  // CHECK-NOT: cir.call @__nv_
+  // CHECK: cir.call_llvm_intrinsic "nvvm.fma.rn.d"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.floor.d"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.fmin.d"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.sqrt.rn.d"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.d2i.rn"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.fma.rn.f"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.trunc.f"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.ll2d.rn"
+  cir.func dso_local @nvvm_direct_intrinsics(%a: !f64, %b: !f64, %c: !f64, %fa: !f32, %fb: !f32, %fc: !f32, %lv: !s64i) -> !f64 {
+    %0 = cir.call @__nv_fma(%a, %b, %c) : (!f64, !f64, !f64) -> !f64
+    %1 = cir.call @__nv_floor(%0) : (!f64) -> !f64
+    %2 = cir.call @__nv_fmin(%1, %c) : (!f64, !f64) -> !f64
+    %3 = cir.call @__nv_dsqrt_rn(%2) : (!f64) -> !f64
+    %4 = cir.call @__nv_double2int_rn(%3) : (!f64) -> !s32i
+    %5 = cir.call @__nv_fmaf_ieee_rn(%fa, %fb, %fc) : (!f32, !f32, !f32) -> !f32
+    %6 = cir.call @__nv_truncf(%5) : (!f32) -> !f32
+    %7 = cir.call @__nv_ll2double_rn(%lv) : (!s64i) -> !f64
+    %8 = cir.cast floating %6 : !f32 -> !f64
+    %9 = cir.cast int_to_float %4 : !s32i -> !f64
+    %s0 = cir.binop(add, %7, %8) : !f64
+    %s1 = cir.binop(add, %s0, %9) : !f64
+    cir.return %s1 : !f64
+  }
+
+  // Negative: FTZ-dependent float libdevice calls MUST stay untouched!
+  // CHECK-LABEL: cir.func dso_local @ftz_dependent_kept
+  // CHECK: cir.call @__nv_fabsf
+  // CHECK: cir.call @__nv_fmaf_rn
+  // CHECK: cir.call @__nv_saturatef
+  cir.func dso_local @ftz_dependent_kept(%a: !f32, %b: !f32, %c: !f32) -> !f32 {
+    %0 = cir.call @__nv_fabsf(%a) : (!f32) -> !f32
+    %1 = cir.call @__nv_fmaf_rn(%0, %b, %c) : (!f32, !f32, !f32) -> !f32
+    %2 = cir.call @__nv_saturatef(%1) : (!f32) -> !f32
+    cir.return %2 : !f32
+  }
+
+  // `__nv_half2float`: dynamic lowers to `convert.from.fp16.f32`; non-NaN
+  // constant `0x3C00` (1.0h) folds to `1.0f`; NaN `0x7E00` stays intrinsic.
+  // CHECK-LABEL: cir.func dso_local @half2float_fold_and_lower
+  // CHECK-NOT: cir.call @__nv_half2float
+  // CHECK: cir.call_llvm_intrinsic "convert.from.fp16.f32" %arg0 : (!u16i) -> !cir.float
+  // CHECK: cir.const #cir.fp<1.000000e+00> : !cir.float
+  // CHECK: cir.call_llvm_intrinsic "convert.from.fp16.f32" %{{.*}} : (!u16i) -> !cir.float
+  cir.func dso_local @half2float_fold_and_lower(%h: !u16i) -> !f32 {
+    %c1h = cir.const #cir.int<15360> : !u16i   // 0x3C00 = 1.0h
+    %cnan = cir.const #cir.int<32256> : !u16i  // 0x7E00 = qNaN
+    %r0 = cir.call @__nv_half2float(%h) : (!u16i) -> !f32
+    %r1 = cir.call @__nv_half2float(%c1h) : (!u16i) -> !f32
+    %r2 = cir.call @__nv_half2float(%cnan) : (!u16i) -> !f32
+    %s0 = cir.binop(add, %r0, %r1) : !f32
+    %s1 = cir.binop(add, %s0, %r2) : !f32
+    cir.return %s1 : !f32
+  }
+}

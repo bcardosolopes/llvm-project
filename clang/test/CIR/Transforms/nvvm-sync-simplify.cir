@@ -1,0 +1,425 @@
+// RUN: cir-opt %s --cir-nvvm-sync-simplify -o - | FileCheck %s --check-prefix=NVPTX
+// RUN: sed 's/nvptx64-nvidia-cuda/x86_64-unknown-linux-gnu/' %s | cir-opt --cir-nvvm-sync-simplify -o - | FileCheck %s --check-prefix=X86
+//
+// Verifies `--cir-nvvm-sync-simplify` on NVPTX modules (and zero effect on
+// non-NVPTX modules):
+// 1. Constant-predicate aligned CTA reduction barriers demote to
+//    `nvvm.barrier.cta.sync.aligned.all` and fold their scalar result
+//    (`popc(true)` and non-aligned `barrier.cta.red.*.all` stay untouched).
+// 2. Legacy non-sync constant-predicate warp votes and zero-offset shuffles
+//    fold cleanly (`ballot(true)` and `shfl.idx` stay untouched).
+// 3. sm_70+ `.sync` warp ops (`nvvm.vote.*.sync`, `nvvm.shfl.sync.*`),
+//    consecutive `nvvm.bar.warp.sync`, and consecutive non-aligned
+//    `nvvm.barrier.cta.sync.all` MUST ALL stay untouched (sm_70+ multi-site
+//    rendezvous).
+// 4. Straight-line redundant full-CTA barriers following an aligned full-CTA
+//    barrier and dominated `nvvm.membar.{cta,gl,sys}` fences are removed when
+//    separated only by pure thread-local ops, and KEPT across shared/global
+//    memory ops, calls, control flow, and `clock64` reads.
+
+!s32i = !cir.int<s, 32>
+!void = !cir.void
+!u32i = !cir.int<u, 32>
+!f32 = !cir.float
+#true = #cir.bool<true> : !cir.bool
+#false = #cir.bool<false> : !cir.bool
+
+module attributes {cir.triple = "nvptx64-nvidia-cuda"} {
+  // 1. Constant-predicate CTA reduction barriers demote to
+  //    `nvvm.barrier.cta.sync.aligned.all(0)` and collapse to one!
+  // NVPTX-LABEL: cir.func dso_local @demote_barrier0_red
+  // NVPTX-NOT: nvvm.barrier0.and
+  // NVPTX-NOT: nvvm.barrier0.or
+  // NVPTX-NOT: nvvm.barrier0.popc
+  // NVPTX: cir.const #cir.int<1> : !s32i
+  // NVPTX: cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.aligned.all"
+  // NVPTX-NOT: cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.aligned.all"
+  // NVPTX-NOT: nvvm.barrier0
+  // NVPTX: cir.const #cir.int<0> : !s32i
+  // X86-LABEL: cir.func dso_local @demote_barrier0_red
+  // X86: nvvm.barrier0.and
+  // X86: nvvm.barrier0.or
+  // X86: nvvm.barrier0.popc
+  cir.func dso_local @demote_barrier0_red() -> !s32i {
+    %c1 = cir.const #cir.int<1> : !s32i
+    %c0 = cir.const #cir.int<0> : !s32i
+    %a = cir.call_llvm_intrinsic "nvvm.barrier0.and" %c1 : (!s32i) -> !s32i
+    %b = cir.call_llvm_intrinsic "nvvm.barrier0.or" %c0 : (!s32i) -> !s32i
+    %p = cir.call_llvm_intrinsic "nvvm.barrier0.popc" %c0 : (!s32i) -> !s32i
+    %s0 = cir.binop(add, %a, %b) : !s32i
+    %s1 = cir.binop(add, %s0, %p) : !s32i
+    cir.return %s1 : !s32i
+  }
+
+  // 2. Negative: `nvvm.barrier0.popc(1)` equals runtime CTA size -> MUST stay!
+  // NVPTX-LABEL: cir.func dso_local @keep_barrier0_popc_true
+  // NVPTX: nvvm.barrier0.popc
+  cir.func dso_local @keep_barrier0_popc_true() -> !s32i {
+    %c1 = cir.const #cir.int<1> : !s32i
+    %p = cir.call_llvm_intrinsic "nvvm.barrier0.popc" %c1 : (!s32i) -> !s32i
+    cir.return %p : !s32i
+  }
+
+  // 3. `nvvm.barrier.cta.red.and.aligned.all(0, true)` demotes to aligned sync
+  //    + true, then absorbs an adjacent same-id sync barrier.
+  // NVPTX-LABEL: cir.func dso_local @demote_cta_red_all
+  // NVPTX-NOT: nvvm.barrier.cta.red
+  // NVPTX: cir.const #true
+  // NVPTX: cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.aligned.all"
+  // NVPTX-NOT: nvvm.barrier.cta.sync
+  cir.func dso_local @demote_cta_red_all() -> !cir.bool {
+    %id0 = cir.const #cir.int<0> : !s32i
+    %t = cir.const #true
+    %r = cir.call_llvm_intrinsic "nvvm.barrier.cta.red.and.aligned.all" %id0, %t : (!s32i, !cir.bool) -> !cir.bool
+    cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.all" %id0 : (!s32i) -> ()
+    cir.return %r : !cir.bool
+  }
+
+  // 4. Legacy non-sync constant warp votes + zero-offset shuffles fold!
+  // NVPTX-LABEL: cir.func dso_local @legacy_warp_vote_and_shfl_zero
+  // NVPTX-NOT: nvvm.vote.
+  // NVPTX-NOT: nvvm.shfl.
+  // NVPTX: cir.return
+  cir.func dso_local @legacy_warp_vote_and_shfl_zero(%x: !s32i, %clamp: !s32i) -> !s32i {
+    %t = cir.const #true
+    %f = cir.const #false
+    %c0 = cir.const #cir.int<0> : !s32i
+    %va = cir.call_llvm_intrinsic "nvvm.vote.all" %t : (!cir.bool) -> !cir.bool
+    %vu = cir.call_llvm_intrinsic "nvvm.vote.uni" %f : (!cir.bool) -> !cir.bool
+    %vb = cir.call_llvm_intrinsic "nvvm.vote.ballot" %f : (!cir.bool) -> !u32i
+    %sh0 = cir.call_llvm_intrinsic "nvvm.shfl.bfly.i32" %x, %c0, %clamp : (!s32i, !s32i, !s32i) -> !s32i
+    %sh1 = cir.call_llvm_intrinsic "nvvm.shfl.down.i32" %sh0, %c0, %clamp : (!s32i, !s32i, !s32i) -> !s32i
+    %vai = cir.cast bool_to_int %va : !cir.bool -> !s32i
+    %vui = cir.cast bool_to_int %vu : !cir.bool -> !s32i
+    %vbi = cir.cast integral %vb : !u32i -> !s32i
+    %s0 = cir.binop(add, %sh1, %vai) : !s32i
+    %s1 = cir.binop(add, %s0, %vui) : !s32i
+    %s2 = cir.binop(add, %s1, %vbi) : !s32i
+    cir.return %s2 : !s32i
+  }
+
+  // 5. Negative (sm_70+ rendezvous): divergent two-branch `nvvm.vote.all.sync`
+  //    and `nvvm.shfl.sync.bfly.i32(..., 0, ...)` MUST ALL stay untouched!
+  // NVPTX-LABEL: cir.func dso_local @keep_divergent_sync_warp_ops
+  // NVPTX: nvvm.vote.all.sync
+  // NVPTX: nvvm.vote.all.sync
+  // NVPTX: nvvm.shfl.sync.bfly.i32
+  cir.func dso_local @keep_divergent_sync_warp_ops(%cond: !cir.bool, %x: !s32i, %clamp: !s32i) -> !s32i {
+    %mask = cir.const #cir.int<4294967295> : !u32i
+    %t = cir.const #true
+    %f = cir.const #false
+    %c0 = cir.const #cir.int<0> : !s32i
+    %v = cir.ternary(%cond, true {
+      %a = cir.call_llvm_intrinsic "nvvm.vote.all.sync" %mask, %t : (!u32i, !cir.bool) -> !cir.bool
+      cir.yield %a : !cir.bool
+    }, false {
+      %b = cir.call_llvm_intrinsic "nvvm.vote.all.sync" %mask, %f : (!u32i, !cir.bool) -> !cir.bool
+      cir.yield %b : !cir.bool
+    }) : (!cir.bool) -> !cir.bool
+    %sh = cir.call_llvm_intrinsic "nvvm.shfl.sync.bfly.i32" %mask, %x, %c0, %clamp : (!u32i, !s32i, !s32i, !s32i) -> !s32i
+    %vi = cir.cast bool_to_int %v : !cir.bool -> !s32i
+    %out = cir.binop(add, %sh, %vi) : !s32i
+    cir.return %out : !s32i
+  }
+
+  // 6. Negative (sm_70+ rendezvous): two consecutive non-aligned
+  //    `nvvm.barrier.cta.sync.all` AND two consecutive `nvvm.bar.warp.sync`
+  //    MUST BOTH keep BOTH ops!
+  // NVPTX-LABEL: cir.func dso_local @keep_unaligned_cta_and_warp_sync_pairs
+  // NVPTX: nvvm.barrier.cta.sync.all
+  // NVPTX: nvvm.barrier.cta.sync.all
+  // NVPTX: nvvm.bar.warp.sync
+  // NVPTX: nvvm.bar.warp.sync
+  cir.func dso_local @keep_unaligned_cta_and_warp_sync_pairs(%mask: !u32i) {
+    %id0 = cir.const #cir.int<0> : !s32i
+    cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.all" %id0 : (!s32i) -> ()
+    cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.all" %id0 : (!s32i) -> ()
+    cir.call_llvm_intrinsic "nvvm.bar.warp.sync" %mask : (!u32i) -> ()
+    cir.call_llvm_intrinsic "nvvm.bar.warp.sync" %mask : (!u32i) -> ()
+    cir.return
+  }
+
+  // 7. Back-to-back `membar.sys` dominates `membar.gl` and `membar.cta`; pure
+  //    private local alloca + `tid.x` arithmetic is barrier-transparent.
+  // NVPTX-LABEL: cir.func dso_local @membar_dominance_and_private_slot
+  // NVPTX: nvvm.membar.sys
+  // NVPTX-NOT: nvvm.membar.gl
+  // NVPTX-NOT: nvvm.membar.cta
+  cir.func dso_local @membar_dominance_and_private_slot() -> !s32i {
+    %slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["tmp"] {alignment = 4 : i64}
+    cir.call_llvm_intrinsic "nvvm.membar.sys" : () -> ()
+    %tid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    cir.store %tid, %slot : !s32i, !cir.ptr<!s32i>
+    cir.call_llvm_intrinsic "nvvm.membar.gl" : () -> ()
+    %v = cir.load %slot : !cir.ptr<!s32i>, !s32i
+    cir.call_llvm_intrinsic "nvvm.membar.cta" : () -> ()
+    cir.return %v : !s32i
+  }
+
+  // 8. Negative: non-private memory load/store between two aligned barriers
+  //    MUST KEEP BOTH barriers!
+  // NVPTX-LABEL: cir.func dso_local @keep_barriers_across_mem
+  // NVPTX: nvvm.barrier.cta.sync.aligned.all
+  // NVPTX: cir.load
+  // NVPTX: nvvm.barrier.cta.sync.aligned.all
+  cir.func dso_local @keep_barriers_across_mem(%p: !cir.ptr<!s32i>) -> !s32i {
+    %id0 = cir.const #cir.int<0> : !s32i
+    cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.aligned.all" %id0 : (!s32i) -> ()
+    %v = cir.load %p : !cir.ptr<!s32i>, !s32i
+    cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.aligned.all" %id0 : (!s32i) -> ()
+    cir.return %v : !s32i
+  }
+
+  // 9. Negative: `nvvm.read.ptx.sreg.clock64` between two aligned barriers
+  //    MUST KEEP BOTH barriers (timing fence)!
+  // NVPTX-LABEL: cir.func dso_local @keep_barriers_across_clock64
+  // NVPTX: nvvm.barrier.cta.sync.aligned.all
+  // NVPTX: nvvm.read.ptx.sreg.clock64
+  // NVPTX: nvvm.barrier.cta.sync.aligned.all
+  cir.func dso_local @keep_barriers_across_clock64() -> !cir.int<s, 64> {
+    %id0 = cir.const #cir.int<0> : !s32i
+    cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.aligned.all" %id0 : (!s32i) -> ()
+    %t = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.clock64" : () -> !cir.int<s, 64>
+    cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.aligned.all" %id0 : (!s32i) -> ()
+    cir.return %t : !cir.int<s, 64>
+  }
+
+  // 10. Negative: `optnone` function MUST NOT be touched!
+  // NVPTX-LABEL: cir.func no_inline optnone dso_local @optnone_kept
+  // NVPTX: nvvm.barrier.cta.sync.aligned.all
+  // NVPTX: nvvm.barrier.cta.sync.aligned.all
+  cir.func no_inline optnone dso_local @optnone_kept() {
+    %id0 = cir.const #cir.int<0> : !s32i
+    cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.aligned.all" %id0 : (!s32i) -> ()
+    cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.aligned.all" %id0 : (!s32i) -> ()
+    cir.return
+  }
+
+  // 11. Negative: non-aligned `nvvm.barrier.cta.red.{and,or,popc}.all` MUST
+  //     NOT fold local constant predicates!
+  // NVPTX-LABEL: cir.func dso_local @keep_unaligned_cta_red
+  // NVPTX: nvvm.barrier.cta.red.and.all
+  // NVPTX: nvvm.barrier.cta.red.or.all
+  // NVPTX: nvvm.barrier.cta.red.popc.all
+  cir.func dso_local @keep_unaligned_cta_red() -> !s32i {
+    %id0 = cir.const #cir.int<0> : !s32i
+    %t = cir.const #true
+    %f = cir.const #false
+    %a = cir.call_llvm_intrinsic "nvvm.barrier.cta.red.and.all" %id0, %t : (!s32i, !cir.bool) -> !cir.bool
+    %o = cir.call_llvm_intrinsic "nvvm.barrier.cta.red.or.all" %id0, %f : (!s32i, !cir.bool) -> !cir.bool
+    %p = cir.call_llvm_intrinsic "nvvm.barrier.cta.red.popc.all" %id0, %f : (!s32i, !cir.bool) -> !s32i
+    %ai = cir.cast bool_to_int %a : !cir.bool -> !s32i
+    %oi = cir.cast bool_to_int %o : !cir.bool -> !s32i
+    %s0 = cir.binop(add, %ai, %oi) : !s32i
+    %s1 = cir.binop(add, %s0, %p) : !s32i
+    cir.return %s1 : !s32i
+  }
+
+  // 12. Wave 33 V2 negative: CTA barrier (`bar.sync`) is acquire-release, NOT
+  //     `fence.sc.cta` (`membar.cta`), so `nvvm.membar.cta` after an aligned
+  //     CTA barrier MUST be preserved (as must `membar.gl` and non-aligned)!
+  // NVPTX-LABEL: cir.func dso_local @barrier_keeps_membar_cta
+  // NVPTX: nvvm.barrier.cta.sync.aligned.all
+  // NVPTX: nvvm.membar.cta
+  // NVPTX: nvvm.membar.gl
+  // NVPTX: nvvm.barrier.cta.sync.all
+  // NVPTX: nvvm.membar.cta
+  cir.func dso_local @barrier_keeps_membar_cta() {
+    %id0 = cir.const #cir.int<0> : !s32i
+    cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.aligned.all" %id0 : (!s32i) -> ()
+    cir.call_llvm_intrinsic "nvvm.membar.cta" : () -> ()
+    cir.call_llvm_intrinsic "nvvm.membar.gl" : () -> ()
+    cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.all" %id0 : (!s32i) -> ()
+    cir.call_llvm_intrinsic "nvvm.membar.cta" : () -> ()
+    cir.return
+  }
+
+  // 13. Wave 33: `nvvm.membar.*` dominates through `cir.scope` and `cir.if`
+  //     arms, and joins via `min` across `if`/`else`; `membar` clobbered by a
+  //     store in one arm keeps a trailing `membar`, and CTA barriers are NEVER
+  //     carried into `cir.if`!
+  // NVPTX-LABEL: cir.func dso_local @membar_dominates_scope_and_if
+  // NVPTX: nvvm.membar.gl
+  // NVPTX-NOT: nvvm.membar.cta
+  // NVPTX: cir.return
+  cir.func dso_local @membar_dominates_scope_and_if(%c: !cir.bool) {
+    cir.call_llvm_intrinsic "nvvm.membar.gl" : () -> ()
+    cir.scope {
+      cir.call_llvm_intrinsic "nvvm.membar.cta" : () -> ()
+      cir.yield
+    }
+    cir.if %c {
+      cir.call_llvm_intrinsic "nvvm.membar.cta" : () -> ()
+    } else {
+      cir.call_llvm_intrinsic "nvvm.membar.cta" : () -> ()
+    }
+    cir.call_llvm_intrinsic "nvvm.membar.cta" : () -> ()
+    cir.return
+  }
+
+  // NVPTX-LABEL: cir.func dso_local @membar_clobbered_and_barrier_in_if_kept
+  // NVPTX: nvvm.membar.gl
+  // NVPTX: cir.store
+  // NVPTX: nvvm.membar.cta
+  // NVPTX: nvvm.barrier.cta.sync.aligned.all
+  // NVPTX: nvvm.barrier.cta.sync.aligned.all
+  cir.func dso_local @membar_clobbered_and_barrier_in_if_kept(%c: !cir.bool, %p: !cir.ptr<!s32i>, %v: !s32i) {
+    %id0 = cir.const #cir.int<0> : !s32i
+    cir.call_llvm_intrinsic "nvvm.membar.gl" : () -> ()
+    cir.if %c {
+      cir.store align(4) %v, %p : !s32i, !cir.ptr<!s32i>
+    }
+    cir.call_llvm_intrinsic "nvvm.membar.cta" : () -> ()
+    cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.aligned.all" %id0 : (!s32i) -> ()
+    cir.if %c {
+      cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.aligned.all" %id0 : (!s32i) -> ()
+    }
+    cir.return
+  }
+
+  // Real ClangIR CUDA codegen emits 1 `!void` result on void NVVM intrinsics
+  // (`: (!s32i) -> !void`, `: () -> !void`). Both redundant aligned CTA
+  // barriers and dominated `membar` calls must simplify in that exact shape.
+  // NVPTX-LABEL: cir.func dso_local @real_cuda_void_result_sync_and_membar
+  // NVPTX: cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.aligned.all"
+  // NVPTX-NOT: cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.aligned.all"
+  // NVPTX: cir.call_llvm_intrinsic "nvvm.membar.cta"
+  // NVPTX-NOT: cir.call_llvm_intrinsic "nvvm.membar.cta"
+  // NVPTX: cir.return
+  cir.func dso_local @real_cuda_void_result_sync_and_membar() {
+    %c0 = cir.const #cir.int<0> : !s32i
+    %b0 = cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.aligned.all" %c0 : (!s32i) -> !void
+    %c0_2 = cir.const #cir.int<0> : !s32i
+    %b1 = cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.aligned.all" %c0_2 : (!s32i) -> !void
+    %m0 = cir.call_llvm_intrinsic "nvvm.membar.cta" : () -> !void
+    %m1 = cir.call_llvm_intrinsic "nvvm.membar.cta" : () -> !void
+    cir.return
+  }
+
+//=== Wave 54: read-only noalias transparency & dead ptx_kernel entry/exit CTA barriers ===
+
+// Positive 1: leading bar.sync + membar.cta after read-only noalias load at ptx_kernel entry -> erased.
+// CHECK-LABEL: cir.func @pos_leading_cta_sync
+// CHECK-NOT: nvvm.barrier0
+// CHECK-NOT: nvvm.membar.cta
+// CHECK: cir.return
+cir.func @pos_leading_cta_sync(%in: !cir.ptr<!s32i> {cir.noalias},
+                               %out: !cir.ptr<!s32i> {cir.noalias}) cc(ptx_kernel) {
+  %v = cir.load align(4) %in : !cir.ptr<!s32i>, !s32i
+  cir.call_llvm_intrinsic "nvvm.barrier0" : () -> !void
+  cir.call_llvm_intrinsic "nvvm.membar.cta" : () -> !void
+  cir.store align(4) %v, %out : !s32i, !cir.ptr<!s32i>
+  cir.return
+}
+
+// Positive 2: consecutive bar.sync separated by read-only noalias param load -> second erased.
+// CHECK-LABEL: cir.func @pos_readonly_noalias_between_syncs
+// CHECK: nvvm.barrier0
+// CHECK-NOT: nvvm.barrier0
+// CHECK: cir.return
+cir.func @pos_readonly_noalias_between_syncs(%in: !cir.ptr<!s32i> {cir.noalias},
+                                             %sh: !cir.ptr<!s32i>) cc(ptx_kernel) {
+  %c = cir.const #cir.int<1> : !s32i
+  cir.store align(4) %c, %sh : !s32i, !cir.ptr<!s32i>
+  cir.call_llvm_intrinsic "nvvm.barrier0" : () -> !void
+  %v = cir.load align(4) %in : !cir.ptr<!s32i>, !s32i
+  cir.call_llvm_intrinsic "nvvm.barrier0" : () -> !void
+  cir.store align(4) %v, %sh : !s32i, !cir.ptr<!s32i>
+  cir.return
+}
+
+// Positive 3: trailing aligned bar.sync before write-only noalias epilogue under `cir.if` -> erased.
+// CHECK-LABEL: cir.func @pos_trailing_epilogue_writeonly_noalias
+// CHECK: cir.store align(4) %{{.+}}, %arg0
+// CHECK-NOT: nvvm.barrier.cta.sync.aligned.all
+// CHECK: cir.if %arg2
+// CHECK:   cir.store align(4) %{{.+}}, %arg1
+// CHECK: cir.return
+cir.func @pos_trailing_epilogue_writeonly_noalias(
+    %sh: !cir.ptr<!s32i>,
+    %out: !cir.ptr<!s32i> {cir.noalias},
+    %pred: !cir.bool) cc(ptx_kernel) {
+  %v = cir.load align(4) %sh : !cir.ptr<!s32i>, !s32i
+  cir.store align(4) %v, %sh : !s32i, !cir.ptr<!s32i>
+  %z = cir.const #cir.int<0> : !s32i
+  cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.aligned.all" %z : (!s32i) -> !void
+  cir.if %pred {
+    cir.store align(4) %v, %out : !s32i, !cir.ptr<!s32i>
+  }
+  cir.return
+}
+
+// Negative 1: leading `membar.gl` at ptx_kernel entry -> MUST KEEP (cross-block visibility!).
+// CHECK-LABEL: cir.func @neg_leading_membar_gl
+// CHECK: nvvm.membar.gl
+// CHECK: cir.return
+cir.func @neg_leading_membar_gl(%out: !cir.ptr<!s32i> {cir.noalias}) cc(ptx_kernel) {
+  cir.call_llvm_intrinsic "nvvm.membar.gl" : () -> !void
+  %c = cir.const #cir.int<1> : !s32i
+  cir.store align(4) %c, %out : !s32i, !cir.ptr<!s32i>
+  cir.return
+}
+
+// Negative 2: trailing bar.sync in non-kernel device helper -> MUST KEEP!
+// CHECK-LABEL: cir.func @neg_trailing_sync_in_device_helper
+// CHECK: nvvm.barrier0
+// CHECK: cir.return
+cir.func @neg_trailing_sync_in_device_helper(%sh: !cir.ptr<!s32i>,
+                                             %out: !cir.ptr<!s32i> {cir.noalias}) {
+  %v = cir.load align(4) %sh : !cir.ptr<!s32i>, !s32i
+  cir.store align(4) %v, %sh : !s32i, !cir.ptr<!s32i>
+  cir.call_llvm_intrinsic "nvvm.barrier0" : () -> !void
+  cir.store align(4) %v, %out : !s32i, !cir.ptr<!s32i>
+  cir.return
+}
+
+// Negative 3: trailing bar.sync before store to non-noalias output -> MUST KEEP!
+// CHECK-LABEL: cir.func @neg_trailing_non_noalias_out
+// CHECK: nvvm.barrier0
+// CHECK: cir.return
+cir.func @neg_trailing_non_noalias_out(%sh: !cir.ptr<!s32i>,
+                                       %out: !cir.ptr<!s32i>) cc(ptx_kernel) {
+  %v = cir.load align(4) %sh : !cir.ptr<!s32i>, !s32i
+  cir.store align(4) %v, %sh : !s32i, !cir.ptr<!s32i>
+  cir.call_llvm_intrinsic "nvvm.barrier0" : () -> !void
+  cir.store align(4) %v, %out : !s32i, !cir.ptr<!s32i>
+  cir.return
+}
+
+// Negative 4: trailing bar.sync where `out` was ALSO written BEFORE barrier (WAW!) -> MUST KEEP!
+// CHECK-LABEL: cir.func @neg_trailing_waw_pre_barrier_store
+// CHECK: nvvm.barrier0
+// CHECK: cir.return
+cir.func @neg_trailing_waw_pre_barrier_store(%out: !cir.ptr<!s32i> {cir.noalias},
+                                             %a: !s32i, %b: !s32i) cc(ptx_kernel) {
+  cir.store align(4) %a, %out : !s32i, !cir.ptr<!s32i>
+  cir.call_llvm_intrinsic "nvvm.barrier0" : () -> !void
+  cir.store align(4) %b, %out : !s32i, !cir.ptr<!s32i>
+  cir.return
+}
+
+// Negative 5: trailing bar.sync where `out` is also read in kernel (RAW!) -> MUST KEEP!
+// CHECK-LABEL: cir.func @neg_trailing_rw_param
+// CHECK: nvvm.barrier0
+// CHECK: cir.return
+cir.func @neg_trailing_rw_param(%io: !cir.ptr<!s32i> {cir.noalias}) cc(ptx_kernel) {
+  %v = cir.load align(4) %io : !cir.ptr<!s32i>, !s32i
+  cir.call_llvm_intrinsic "nvvm.barrier0" : () -> !void
+  cir.store align(4) %v, %io : !s32i, !cir.ptr<!s32i>
+  cir.return
+}
+
+// Negative 6: trailing non-aligned `barrier.cta.sync.all` -> MUST KEEP!
+// CHECK-LABEL: cir.func @neg_trailing_unaligned_barrier
+// CHECK: nvvm.barrier.cta.sync.all
+// CHECK: cir.return
+cir.func @neg_trailing_unaligned_barrier(%sh: !cir.ptr<!s32i>,
+                                         %out: !cir.ptr<!s32i> {cir.noalias}) cc(ptx_kernel) {
+  %v = cir.load align(4) %sh : !cir.ptr<!s32i>, !s32i
+  cir.store align(4) %v, %sh : !s32i, !cir.ptr<!s32i>
+  %z = cir.const #cir.int<0> : !s32i
+  cir.call_llvm_intrinsic "nvvm.barrier.cta.sync.all" %z : (!s32i) -> !void
+  cir.store align(4) %v, %out : !s32i, !cir.ptr<!s32i>
+  cir.return
+}
+}

@@ -1,0 +1,241 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-record-copies))' --verify-each -o - | FileCheck %s
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-record-copies))' -o - | cir-translate --cir-to-llvmir -o - | FileCheck %s --check-prefix=LLVM
+//
+// cir-record-copies gives whole-record loads and stores the forms clang
+// emits, so that no record value reaches LLVM IR as a first-class aggregate.
+// LLVM-LABEL: define {{.*}}@join(
+// LLVM-NOT:     phi
+// LLVM-NOT:     load %struct
+// LLVM-NOT:     store %struct
+// LLVM:         ret void
+// LLVM-LABEL: define {{.*}}@member_read(
+// LLVM-NOT:     load %struct
+// LLVM:         load i32
+
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+!u8i = !cir.int<u, 8>
+!rec_P = !cir.record<struct "P" {!s32i, !s32i}>
+!rec_Q = !cir.record<struct "Q" {!s32i, !rec_P}>
+!void = !cir.void
+!rec_E = !cir.record<struct "E" padded {!u8i}>
+module {
+  cir.func private @clobber()
+  cir.func private @use(!s32i)
+  cir.func private @escape(!cir.ptr<!rec_P>)
+  cir.func private @use_array(!cir.ptr<!cir.array<!s32i x 64>>)
+
+  // A load stored right away into a local is a copy.
+  // CHECK-LABEL: cir.func @copy(
+  // CHECK:         %[[L:.*]] = cir.alloca !rec_P
+  // CHECK-NEXT:    cir.copy %arg0 to %[[L]] : !cir.ptr<!rec_P>
+  // CHECK-NOT:     cir.store
+  cir.func @copy(%arg0: !cir.ptr<!rec_P>) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["l"] {alignment = 4 : i64}
+    %1 = cir.load %arg0 : !cir.ptr<!rec_P>, !rec_P
+    cir.store %1, %0 : !rec_P, !cir.ptr<!rec_P>
+    %2 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %3 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    cir.call @use(%3) : (!s32i) -> ()
+    cir.return
+  }
+
+  // Two pointers that may partly overlap: `t = *src; *dst = t;` is valid C
+  // for them, and memcpy is not, so the copy is a memmove.
+  // CHECK-LABEL: cir.func @move(
+  // CHECK:         %[[D:.*]] = cir.cast bitcast %arg1 : !cir.ptr<!rec_P> -> !cir.ptr<!void>
+  // CHECK:         %[[S:.*]] = cir.cast bitcast %arg0 : !cir.ptr<!rec_P> -> !cir.ptr<!void>
+  // CHECK:         cir.libc.memmove {{.*}} bytes from %[[S]] to %[[D]]
+  // CHECK-NOT:     cir.store
+  cir.func @move(%arg0: !cir.ptr<!rec_P>, %arg1: !cir.ptr<!rec_P>) {
+    %0 = cir.load %arg0 : !cir.ptr<!rec_P>, !rec_P
+    cir.store %0, %arg1 : !rec_P, !cir.ptr<!rec_P>
+    cir.return
+  }
+
+  // A write to the source inside a region between the load and the store
+  // keeps the value.
+  // CHECK-LABEL: cir.func @nested_write(
+  // CHECK:         cir.load %[[A:.*]] : !cir.ptr<!rec_P>, !rec_P
+  // CHECK:         cir.scope
+  // CHECK:         cir.store {{.*}} : !rec_P, !cir.ptr<!rec_P>
+  // CHECK-NOT:     cir.copy
+  cir.func @nested_write(%arg0: !cir.ptr<!rec_P>, %arg1: !s32i) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["a"] {alignment = 4 : i64}
+    %1 = cir.load %0 : !cir.ptr<!rec_P>, !rec_P
+    cir.scope {
+      %2 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+      cir.store %arg1, %2 : !s32i, !cir.ptr<!s32i>
+    }
+    cir.store %1, %arg0 : !rec_P, !cir.ptr<!rec_P>
+    cir.return
+  }
+
+  // A stack restore between frees a dynamic local: its value is not copied
+  // out after it.
+  // CHECK-LABEL: cir.func @stack_restore(
+  // CHECK:         cir.load %{{.*}} : !cir.ptr<!rec_P>, !rec_P
+  // CHECK:         cir.stackrestore
+  // CHECK:         cir.store {{.*}} : !rec_P, !cir.ptr<!rec_P>
+  // CHECK-NOT:     cir.copy
+  cir.func @stack_restore(%arg0: !cir.ptr<!rec_P>, %arg1: !u64i) {
+    %0 = cir.stacksave : !cir.ptr<!u8i>
+    %1 = cir.alloca !rec_P, !cir.ptr<!rec_P>, %arg1 : !u64i, ["vla"] {alignment = 4 : i64}
+    %2 = cir.load %1 : !cir.ptr<!rec_P>, !rec_P
+    cir.stackrestore %0 : !cir.ptr<!u8i>
+    cir.store %2, %arg0 : !rec_P, !cir.ptr<!rec_P>
+    cir.return
+  }
+
+  // Atomic loads keep their form.
+  // CHECK-LABEL: cir.func @atomic(
+  // CHECK:         cir.load {{.*}}atomic(acquire)
+  // CHECK:         cir.store
+  cir.func @atomic(%arg0: !cir.ptr<!rec_P>, %arg1: !cir.ptr<!rec_P>) {
+    %0 = cir.load atomic(acquire) %arg0 : !cir.ptr<!rec_P>, !rec_P
+    cir.store %0, %arg1 : !rec_P, !cir.ptr<!rec_P>
+    cir.return
+  }
+
+  // A zero store in another address space stays in it.
+  // CHECK-LABEL: cir.func @zero_addrspace(
+  // CHECK:         cir.cast bitcast %arg0 : !cir.ptr<!rec_P, target_address_space(1)> -> !cir.ptr<!void, target_address_space(1)>
+  // CHECK:         cir.libc.memset
+  cir.func @zero_addrspace(%arg0: !cir.ptr<!rec_P, target_address_space(1)>) {
+    %0 = cir.const #cir.zero : !rec_P
+    cir.store %0, %arg0 : !rec_P, !cir.ptr<!rec_P, target_address_space(1)>
+    cir.return
+  }
+
+  // A call between may write the source. The destination is a local that
+  // nothing between touches, so the copy happens at the load.
+  // CHECK-LABEL: cir.func @copy_at_load(
+  // CHECK:         %[[L:.*]] = cir.alloca !rec_P
+  // CHECK-NEXT:    cir.copy %arg0 to %[[L]] : !cir.ptr<!rec_P>
+  // CHECK-NEXT:    cir.call @clobber()
+  // CHECK-NOT:     cir.store
+  cir.func @copy_at_load(%arg0: !cir.ptr<!rec_P>) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["l"] {alignment = 4 : i64}
+    %1 = cir.load %arg0 : !cir.ptr<!rec_P>, !rec_P
+    cir.call @clobber() : () -> ()
+    cir.store %1, %0 : !rec_P, !cir.ptr<!rec_P>
+    %2 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %3 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    cir.call @use(%3) : (!s32i) -> ()
+    cir.return
+  }
+
+  // Neither: the source may change and the destination escapes. The record
+  // value stays.
+  // CHECK-LABEL: cir.func @neither(
+  // CHECK:         cir.load %arg0 : !cir.ptr<!rec_P>, !rec_P
+  // CHECK:         cir.store
+  cir.func @neither(%arg0: !cir.ptr<!rec_P>, %arg1: !cir.ptr<!rec_P>) {
+    %0 = cir.load %arg0 : !cir.ptr<!rec_P>, !rec_P
+    cir.call @clobber() : () -> ()
+    cir.store %0, %arg1 : !rec_P, !cir.ptr<!rec_P>
+    cir.return
+  }
+
+  // An empty record is not read or written.
+  // CHECK-LABEL: cir.func @empty(
+  // CHECK-NOT:     cir.load
+  // CHECK-NOT:     cir.store
+  // CHECK:         cir.return
+  cir.func @empty(%arg0: !cir.ptr<!rec_E>, %arg1: !cir.ptr<!rec_E>) {
+    %0 = cir.load %arg0 : !cir.ptr<!rec_E>, !rec_E
+    cir.store %0, %arg1 : !rec_E, !cir.ptr<!rec_E>
+    cir.return
+  }
+
+  // A zero store is a memset; an undefined store goes.
+  // CHECK-LABEL: cir.func @constants(
+  // CHECK:         %[[V:.*]] = cir.cast bitcast %arg0 : !cir.ptr<!rec_P> -> !cir.ptr<!void>
+  // CHECK:         cir.libc.memset {{.*}} bytes from %[[V]] set to
+  // CHECK-NOT:     cir.store
+  cir.func @constants(%arg0: !cir.ptr<!rec_P>, %arg1: !cir.ptr<!rec_P>) {
+    %0 = cir.const #cir.zero : !rec_P
+    cir.store %0, %arg0 : !rec_P, !cir.ptr<!rec_P>
+    %1 = cir.const #cir.undef : !rec_P
+    cir.store %1, %arg1 : !rec_P, !cir.ptr<!rec_P>
+    cir.return
+  }
+
+  // A record block argument becomes a local; with it, both incoming values
+  // and the use after the join are copies.
+  // CHECK-LABEL: cir.func @join(
+  // CHECK:         %[[S:.*]] = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["record.phi"]
+  // CHECK:         cir.brcond
+  // CHECK:         cir.copy %arg1 to %[[S]]
+  // CHECK-NEXT:    cir.br ^[[J:bb[0-9]+]]{{$}}
+  // CHECK:         cir.copy %arg2 to %[[S]]
+  // CHECK-NEXT:    cir.br ^[[J]]{{$}}
+  // CHECK:       ^[[J]]:
+  // CHECK-NEXT:    cir.copy %[[S]] to %arg3
+  cir.func @join(%arg0: !cir.bool, %arg1: !cir.ptr<!rec_P>, %arg2: !cir.ptr<!rec_P>, %arg3: !cir.ptr<!rec_P>) {
+    cir.brcond %arg0 ^bb1, ^bb2
+  ^bb1:
+    %0 = cir.load %arg1 : !cir.ptr<!rec_P>, !rec_P
+    cir.br ^bb3(%0 : !rec_P)
+  ^bb2:
+    %1 = cir.load %arg2 : !cir.ptr<!rec_P>, !rec_P
+    cir.br ^bb3(%1 : !rec_P)
+  ^bb3(%2: !rec_P):
+    cir.store %2, %arg3 : !rec_P, !cir.ptr<!rec_P>
+    cir.return
+  }
+
+  // The end of another local's lifetime does not write a parameter's memory.
+  // CHECK-LABEL: cir.func @other_lifetime(
+  // CHECK:         cir.lifetime.end
+  // CHECK-NEXT:    cir.copy %arg0 to %[[D:.*]] : !cir.ptr<!rec_P>
+  // CHECK-NOT:     cir.store
+  cir.func @other_lifetime(%arg0: !cir.ptr<!rec_P>) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["d"] {alignment = 4 : i64}
+    %1 = cir.alloca !s32i, !cir.ptr<!s32i>, ["o"] {alignment = 4 : i64}
+    cir.call @escape(%0) : (!cir.ptr<!rec_P>) -> ()
+    cir.lifetime.start %1 : !cir.ptr<!s32i>
+    %2 = cir.load %arg0 : !cir.ptr<!rec_P>, !rec_P
+    cir.lifetime.end %1 : !cir.ptr<!s32i>
+    cir.store %2, %0 : !rec_P, !cir.ptr<!rec_P>
+    cir.call @escape(%0) : (!cir.ptr<!rec_P>) -> ()
+    cir.return
+  }
+
+  // A member of a member is read through both.
+  // CHECK-LABEL: cir.func @nested_member_read(
+  // CHECK:         %[[O:.*]] = cir.get_member %arg0[1] {{.*}} -> !cir.ptr<!rec_P>
+  // CHECK-NEXT:    %[[I:.*]] = cir.get_member %[[O]][0] {{.*}} -> !cir.ptr<!s32i>
+  // CHECK-NEXT:    %[[V:.*]] = cir.load align(4) %[[I]] : !cir.ptr<!s32i>, !s32i
+  // CHECK-NEXT:    cir.return %[[V]]
+  cir.func @nested_member_read(%arg0: !cir.ptr<!rec_Q>) -> !s32i {
+    %0 = cir.load %arg0 : !cir.ptr<!rec_Q>, !rec_Q
+    %1 = cir.extract_member %0[1] : !rec_Q -> !rec_P
+    %2 = cir.extract_member %1[0] : !rec_P -> !s32i
+    cir.return %2 : !s32i
+  }
+
+  // An array value is copied the same way.
+  // CHECK-LABEL: cir.func @array_copy(
+  // CHECK:         %[[L:.*]] = cir.alloca !cir.array<!s32i x 64>
+  // CHECK-NEXT:    cir.copy %arg0 to %[[L]] : !cir.ptr<!cir.array<!s32i x 64>>
+  // CHECK-NEXT:    cir.call @use_array(%[[L]])
+  cir.func @array_copy(%arg0: !cir.ptr<!cir.array<!s32i x 64>>) {
+    %0 = cir.alloca !cir.array<!s32i x 64>, !cir.ptr<!cir.array<!s32i x 64>>, ["l"] {alignment = 4 : i64}
+    %1 = cir.load %arg0 : !cir.ptr<!cir.array<!s32i x 64>>, !cir.array<!s32i x 64>
+    cir.store %1, %0 : !cir.array<!s32i x 64>, !cir.ptr<!cir.array<!s32i x 64>>
+    cir.call @use_array(%0) : (!cir.ptr<!cir.array<!s32i x 64>>) -> ()
+    cir.return
+  }
+
+  // A member read of a loaded record loads the member; the whole load goes.
+  // CHECK-LABEL: cir.func @member_read(
+  // CHECK-NEXT:    %[[M:.*]] = cir.get_member %arg0[1] {name = ""} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+  // CHECK-NEXT:    %[[V:.*]] = cir.load align(4) %[[M]] : !cir.ptr<!s32i>, !s32i
+  // CHECK-NEXT:    cir.return %[[V]]
+  cir.func @member_read(%arg0: !cir.ptr<!rec_P>) -> !s32i {
+    %0 = cir.load %arg0 : !cir.ptr<!rec_P>, !rec_P
+    %1 = cir.extract_member %0[1] : !rec_P -> !s32i
+    cir.return %1 : !s32i
+  }
+}

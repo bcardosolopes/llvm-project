@@ -1,0 +1,721 @@
+// RUN: cir-opt %s --cir-sreg-range-simplify | FileCheck %s
+// RUN: sed 's/nvptx64-nvidia-cuda/x86_64-unknown-linux-gnu/' %s | cir-opt --cir-sreg-range-simplify \
+// RUN:   | FileCheck %s --check-prefix=NONNVPTX
+//
+// Verifies `--cir-sreg-range-simplify`:
+// 1. Folds `nvvm.read.ptx.sreg.warpsize` to constant 32 on NVPTX.
+// 2. Strength-reduces non-negative signed `div`/`rem` by power-of-two constants
+//    into `cir.shift(right)` / `cir.binop(and)` (e.g. `tid / 32`, `tid % 32`)
+//    and folds `0 <= lhs < C` (`laneid / 32 -> 0`, `laneid % 32 -> laneid`).
+// 3. Constant-folds proven `cir.cmp` operations from architectural sreg bounds,
+//    `nvvm.maxntid` kernel attributes (single & 3-tuple; ignored on non-kernels
+//    or malformed values), tracked private integer slots, and `cir.if` branch
+//    narrowing.
+// 4. Leaves potentially-negative signed `div`/`rem`, uninitialized/pre-init
+//    slots, `optnone` functions, and non-NVPTX modules untouched.
+
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!u8i = !cir.int<u, 8>
+!u1i = !cir.int<u, 1>
+!u64i = !cir.int<u, 64>
+#fn_lb256 = #cir<extra({"nvvm.maxntid" = "256"})>
+#fn_lb3d = #cir<extra({"nvvm.maxntid" = "128,4,2"})>
+#fn_lb2d = #cir<extra({"nvvm.maxntid" = "128,4"})>
+#fn_lb32 = #cir<extra({"nvvm.maxntid" = "16,2"})>
+#fn_lbbad = #cir<extra({"nvvm.maxntid" = "0"})>
+#fn_req128 = #cir<extra({"nvvm.reqntid" = "128,1,1"})>
+
+module attributes {cir.triple = "nvptx64-nvidia-cuda"} {
+
+  // 1. warpsize -> 32, tid / warpsize -> tid >> 5, tid % warpsize -> tid & 31,
+  //    and chained `warp < 32` folds to #true!
+  // CHECK-LABEL: cir.func dso_local @warp_and_lane
+  // CHECK-NOT: nvvm.read.ptx.sreg.warpsize
+  // CHECK-NOT: cir.binop(div,
+  // CHECK-NOT: cir.binop(rem,
+  // CHECK: cir.shift(right, %{{.+}} : !s32i, %{{.+}} : !s32i) -> !s32i
+  // CHECK: cir.binop(and, %{{.+}}, %{{.+}}) : !s32i
+  // CHECK: %[[T:.*]] = cir.const #true
+  // NONNVPTX-LABEL: cir.func dso_local @warp_and_lane
+  // NONNVPTX: nvvm.read.ptx.sreg.warpsize
+  // NONNVPTX: cir.binop(div,
+  // NONNVPTX: cir.binop(rem,
+  cir.func dso_local @warp_and_lane() -> !cir.bool {
+    %tid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %ws = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.warpsize" : () -> !s32i
+    %warp = cir.binop(div, %tid, %ws) : !s32i
+    %lane = cir.binop(rem, %tid, %ws) : !s32i
+    %c32 = cir.const #cir.int<32> : !s32i
+    %ok1 = cir.cmp(lt, %warp, %c32) : !s32i, !cir.bool
+    %ok2 = cir.cmp(lt, %lane, %c32) : !s32i, !cir.bool
+    %res = cir.binop(and, %ok1, %ok2) : !cir.bool
+    cir.return %res : !cir.bool
+  }
+
+  // 2. `0 <= laneid < 32`: `laneid / 32 -> 0`, `laneid % 32 -> laneid`,
+  //    `tid >= 0 -> #true`, `tid < 0 -> #false`, `ntid > 0 -> #true`.
+  // CHECK-LABEL: cir.func dso_local @sreg_identities
+  // CHECK-NOT: cir.binop(div,
+  // CHECK-NOT: cir.binop(rem,
+  // CHECK-NOT: cir.cmp(
+  // CHECK: cir.return %{{.+}} : !s32i
+  cir.func dso_local @sreg_identities() -> !s32i {
+    %lane = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.laneid" : () -> !s32i
+    %c32 = cir.const #cir.int<32> : !s32i
+    %q = cir.binop(div, %lane, %c32) : !s32i
+    %r = cir.binop(rem, %lane, %c32) : !s32i
+    %ntid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.x" : () -> !s32i
+    %c0 = cir.const #cir.int<0> : !s32i
+    %pos = cir.cmp(gt, %ntid, %c0) : !s32i, !cir.bool
+    %sel = cir.select if %pos then %r else %q : (!cir.bool, !s32i, !s32i) -> !s32i
+    cir.return %sel : !s32i
+  }
+
+  // 3. `nvvm.maxntid = "256"` on `ptx_kernel` tightens `tid.x` to `[0, 255]`,
+  //    folding `tid.x < 256` to `#true` and `tid.x / 256` to `0`, while keeping
+  //    `tid.x < 128` dynamic!
+  // CHECK-LABEL: cir.func dso_local @kernel_lb256
+  // CHECK-NOT: cir.binop(div,
+  // CHECK: %{{.+}} = cir.const #true
+  // CHECK: cir.cmp(lt, %{{.+}}, %{{.+}}) : !s32i, !cir.bool
+  cir.func dso_local @kernel_lb256() -> !cir.bool cc(ptx_kernel) extra(#fn_lb256) {
+    %tid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %c256 = cir.const #cir.int<256> : !s32i
+    %c128 = cir.const #cir.int<128> : !s32i
+    %q = cir.binop(div, %tid, %c256) : !s32i
+    %lt256 = cir.cmp(lt, %tid, %c256) : !s32i, !cir.bool
+    %lt128 = cir.cmp(lt, %tid, %c128) : !s32i, !cir.bool
+    %c0 = cir.const #cir.int<0> : !s32i
+    %q0 = cir.cmp(eq, %q, %c0) : !s32i, !cir.bool
+    %a = cir.binop(and, %lt256, %q0) : !cir.bool
+    %b = cir.binop(and, %a, %lt128) : !cir.bool
+    cir.return %b : !cir.bool
+  }
+
+  // 4. Non-kernel with `nvvm.maxntid = "256"` and kernel with malformed
+  //    `nvvm.maxntid = "0"` must NOT tighten below 1024!
+  // CHECK-LABEL: cir.func dso_local @non_kernel_ignores_lb
+  // CHECK: cir.cmp(lt, %{{.+}}, %{{.+}}) : !s32i, !cir.bool
+  cir.func dso_local @non_kernel_ignores_lb() -> !cir.bool extra(#fn_lb256) {
+    %tid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %c256 = cir.const #cir.int<256> : !s32i
+    %lt = cir.cmp(lt, %tid, %c256) : !s32i, !cir.bool
+    cir.return %lt : !cir.bool
+  }
+
+  // CHECK-LABEL: cir.func dso_local @bad_lb_ignored
+  // CHECK: cir.cmp(lt, %{{.+}}, %{{.+}}) : !s32i, !cir.bool
+  cir.func dso_local @bad_lb_ignored() -> !cir.bool cc(ptx_kernel) extra(#fn_lbbad) {
+    %tid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %c256 = cir.const #cir.int<256> : !s32i
+    %lt = cir.cmp(lt, %tid, %c256) : !s32i, !cir.bool
+    cir.return %lt : !cir.bool
+  }
+
+  // 5. Multi-component `nvvm.maxntid` bounds ONLY the total thread product
+  //    (matching PTX ISA / LLVM NVVMIntrRange):
+  //    - `"128,4,2"` (product 1024): `tid.x < 128`, `tid.y < 4`, `tid.z < 2`
+  //      MUST stay dynamic; `tid.x / 256` shifts (never folds to 0).
+  //    - `"128,4"` (product 512): `tid.z < 1` MUST stay dynamic while
+  //      `tid.x < 512` folds to `#true`.
+  //    - `"16,2"` (product 32): all three axes bounded by 32 -> fold to `#true`.
+  // CHECK-LABEL: cir.func dso_local @kernel_lb3d
+  // CHECK: cir.cmp(lt, %{{.+}}, %{{.+}}) : !s32i, !cir.bool
+  // CHECK: cir.cmp(lt, %{{.+}}, %{{.+}}) : !s32i, !cir.bool
+  // CHECK: cir.cmp(lt, %{{.+}}, %{{.+}}) : !s32i, !cir.bool
+  // CHECK: cir.shift(right,
+  cir.func dso_local @kernel_lb3d() -> !s32i cc(ptx_kernel) extra(#fn_lb3d) {
+    %tx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %ty = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.y" : () -> !s32i
+    %tz = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.z" : () -> !s32i
+    %c128 = cir.const #cir.int<128> : !s32i
+    %c4 = cir.const #cir.int<4> : !s32i
+    %c2 = cir.const #cir.int<2> : !s32i
+    %c256 = cir.const #cir.int<256> : !s32i
+    %okx = cir.cmp(lt, %tx, %c128) : !s32i, !cir.bool
+    %oky = cir.cmp(lt, %ty, %c4) : !s32i, !cir.bool
+    %okz = cir.cmp(lt, %tz, %c2) : !s32i, !cir.bool
+    %q = cir.binop(div, %tx, %c256) : !s32i
+    %ab = cir.binop(and, %okx, %oky) : !cir.bool
+    %abc = cir.binop(and, %ab, %okz) : !cir.bool
+    %c0 = cir.const #cir.int<0> : !s32i
+    %r = cir.select if %abc then %q else %c0 : (!cir.bool, !s32i, !s32i) -> !s32i
+    cir.return %r : !s32i
+  }
+
+  // CHECK-LABEL: cir.func dso_local @kernel_lb2d
+  // CHECK: %{{.+}} = cir.const #true
+  // CHECK: cir.cmp(lt, %{{.+}}, %{{.+}}) : !s32i, !cir.bool
+  cir.func dso_local @kernel_lb2d() -> !cir.bool cc(ptx_kernel) extra(#fn_lb2d) {
+    %tx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %tz = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.z" : () -> !s32i
+    %c512 = cir.const #cir.int<512> : !s32i
+    %c1 = cir.const #cir.int<1> : !s32i
+    %okx = cir.cmp(lt, %tx, %c512) : !s32i, !cir.bool
+    %okz = cir.cmp(lt, %tz, %c1) : !s32i, !cir.bool
+    %r = cir.binop(and, %okx, %okz) : !cir.bool
+    cir.return %r : !cir.bool
+  }
+
+  // CHECK-LABEL: cir.func dso_local @kernel_lb32
+  // CHECK-NOT: cir.cmp(
+  // CHECK: cir.const #true
+  cir.func dso_local @kernel_lb32() -> !cir.bool cc(ptx_kernel) extra(#fn_lb32) {
+    %tx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %ty = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.y" : () -> !s32i
+    %tz = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.z" : () -> !s32i
+    %c32 = cir.const #cir.int<32> : !s32i
+    %okx = cir.cmp(lt, %tx, %c32) : !s32i, !cir.bool
+    %oky = cir.cmp(lt, %ty, %c32) : !s32i, !cir.bool
+    %okz = cir.cmp(lt, %tz, %c32) : !s32i, !cir.bool
+    %ab = cir.binop(and, %okx, %oky) : !cir.bool
+    %abc = cir.binop(and, %ab, %okz) : !cir.bool
+    cir.return %abc : !cir.bool
+  }
+
+  // 6. Tracked private local integer slot (`int tid = threadIdx.x; tid / 16`)
+  //    simplifies cleanly; path-sensitive `cir.if (x >= 0)` simplifies inside
+  //    `then` while leaving `else` (potentially negative!) untouched!
+  // CHECK-LABEL: cir.func dso_local @slot_and_branch_narrow
+  // CHECK: cir.shift(right, %{{.+}} : !s32i, %{{.+}} : !s32i) -> !s32i
+  // CHECK: cir.if %{{.+}} {
+  // CHECK-NEXT: cir.const #cir.int<4>
+  // CHECK-NEXT: cir.shift(right, %arg0 : !s32i,
+  // CHECK: } else {
+  // CHECK: cir.binop(div, %arg0,
+  cir.func dso_local @slot_and_branch_narrow(%x: !s32i) -> !s32i {
+    %slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["tid", init] {alignment = 4 : i64}
+    %tid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    cir.store align(4) %tid, %slot : !s32i, !cir.ptr<!s32i>
+    %v = cir.load align(4) %slot : !cir.ptr<!s32i>, !s32i
+    %c16 = cir.const #cir.int<16> : !s32i
+    %q1 = cir.binop(div, %v, %c16) : !s32i
+
+    %res_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["out", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    %nonneg = cir.cmp(ge, %x, %c0) : !s32i, !cir.bool
+    cir.if %nonneg {
+      %q2 = cir.binop(div, %x, %c16) : !s32i
+      cir.store align(4) %q2, %res_slot : !s32i, !cir.ptr<!s32i>
+    } else {
+      %q3 = cir.binop(div, %x, %c16) : !s32i
+      cir.store align(4) %q3, %res_slot : !s32i, !cir.ptr<!s32i>
+    }
+    %r2 = cir.load align(4) %res_slot : !cir.ptr<!s32i>, !s32i
+    %sum = cir.binop(add, %q1, %r2) : !s32i
+    cir.return %sum : !s32i
+  }
+
+  // 7. Negative: potentially negative signed arg `div`/`rem` MUST stay intact;
+  //    `optnone` function MUST stay intact!
+  // CHECK-LABEL: cir.func dso_local @neg_signed_kept
+  // CHECK: cir.binop(div, %arg0,
+  // CHECK: cir.binop(rem, %arg0,
+  cir.func dso_local @neg_signed_kept(%x: !s32i) -> !s32i {
+    %c32 = cir.const #cir.int<32> : !s32i
+    %q = cir.binop(div, %x, %c32) : !s32i
+    %r = cir.binop(rem, %x, %c32) : !s32i
+    %sum = cir.binop(add, %q, %r) : !s32i
+    cir.return %sum : !s32i
+  }
+
+  // CHECK-LABEL: cir.func optnone dso_local @optnone_kept
+  // CHECK: nvvm.read.ptx.sreg.warpsize
+  cir.func optnone dso_local @optnone_kept() -> !s32i {
+    %ws = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.warpsize" : () -> !s32i
+    cir.return %ws : !s32i
+  }
+
+  // Regression V3: branch-scoped `rem -> lhs` MUST NOT leak the narrowed
+  // range of `%t` out of `cir.if` into post-`if` or `else` blocks!
+  // CHECK-LABEL: cir.func dso_local @branch_rem_no_leak_after_if
+  // CHECK: cir.cmp(lt, %{{.*}}, %{{.*}}) : !s32i, !cir.bool
+  // CHECK: cir.if
+  // CHECK-NOT: cir.binop(rem
+  // CHECK: }
+  // CHECK: cir.cmp(lt, %{{.*}}, %{{.*}}) : !s32i, !cir.bool
+  // CHECK-NOT: cir.const #true
+  cir.func dso_local @branch_rem_no_leak_after_if() -> !cir.bool {
+    %t = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %c8 = cir.const #cir.int<8> : !s32i
+    %c16 = cir.const #cir.int<16> : !s32i
+    %cond = cir.cmp(lt, %t, %c8) : !s32i, !cir.bool
+    cir.if %cond {
+      %rem = cir.binop(rem, %t, %c16) : !s32i
+      %u = cir.binop(add, %rem, %c8) : !s32i
+      cir.yield
+    }
+    %after = cir.cmp(lt, %t, %c8) : !s32i, !cir.bool
+    cir.return %after : !cir.bool
+  }
+
+  // CHECK-LABEL: cir.func dso_local @branch_rem_no_leak_into_else
+  // CHECK: cir.cmp(lt, %{{.*}}, %{{.*}}) : !s32i, !cir.bool
+  // CHECK: cir.if
+  // CHECK-NOT: cir.binop(rem
+  // CHECK: } else {
+  // CHECK: cir.const #false
+  // CHECK: cir.cmp(lt, %{{.*}}, %{{.*}}) : !s32i, !cir.bool
+  // CHECK-NOT: cir.const #true
+  cir.func dso_local @branch_rem_no_leak_into_else() -> !cir.bool {
+    %slot = cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["res"] {alignment = 1 : i64}
+    %t = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %c8 = cir.const #cir.int<8> : !s32i
+    %c16 = cir.const #cir.int<16> : !s32i
+    %cond = cir.cmp(lt, %t, %c8) : !s32i, !cir.bool
+    cir.if %cond {
+      %rem = cir.binop(rem, %t, %c16) : !s32i
+      %ok = cir.cmp(lt, %rem, %c16) : !s32i, !cir.bool
+      cir.store align(1) %ok, %slot : !cir.bool, !cir.ptr<!cir.bool>
+      cir.yield
+    } else {
+      %in_else_lt8 = cir.cmp(lt, %t, %c8) : !s32i, !cir.bool
+      %in_else_lt16 = cir.cmp(lt, %t, %c16) : !s32i, !cir.bool
+      %both = cir.binop(xor, %in_else_lt8, %in_else_lt16) : !cir.bool
+      cir.store align(1) %both, %slot : !cir.bool, !cir.ptr<!cir.bool>
+      cir.yield
+    }
+    %out = cir.load align(1) %slot : !cir.ptr<!cir.bool>, !cir.bool
+    cir.return %out : !cir.bool
+  }
+
+  // Regression V4 (a): `cir.goto` jumping into a narrowed `tid.x < 4` branch
+  // MUST keep `tid.x % 5` (fails without `findUnmodeledControlFlow`: V3 folds
+  // `tid.x % 5` to `tid.x`, returning 7 instead of 2 when `tid.x == 7`!).
+  // CHECK-LABEL: cir.func dso_local @goto_into_narrowed_branch_kept
+  // CHECK: cir.binop(rem,
+  cir.func dso_local @goto_into_narrowed_branch_kept() -> !s32i {
+    %slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["res"] {alignment = 4 : i64}
+    %t = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %c0 = cir.const #cir.int<0> : !s32i
+    %c4 = cir.const #cir.int<4> : !s32i
+    %c5 = cir.const #cir.int<5> : !s32i
+    cir.store align(4) %c0, %slot : !s32i, !cir.ptr<!s32i>
+    %ge4 = cir.cmp(ge, %t, %c4) : !s32i, !cir.bool
+    cir.if %ge4 {
+      cir.goto "inside"
+    }
+    %lt4 = cir.cmp(lt, %t, %c4) : !s32i, !cir.bool
+    cir.if %lt4 {
+      cir.label "inside"
+      %rem = cir.binop(rem, %t, %c5) : !s32i
+      cir.store align(4) %rem, %slot : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    %out = cir.load align(4) %slot : !cir.ptr<!s32i>, !s32i
+    cir.return %out : !s32i
+  }
+
+  // Regression V4 (b): `cir.goto` skipping an entry-block slot store MUST keep
+  // `rem` untouched (defeats `isTrackableIntSlot`'s block-order assumption).
+  // CHECK-LABEL: cir.func dso_local @goto_skips_slot_store_kept
+  // CHECK: cir.binop(rem,
+  cir.func dso_local @goto_skips_slot_store_kept(%cond: !cir.bool) -> !s32i {
+    %slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["s"] {alignment = 4 : i64}
+    %t = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %c8 = cir.const #cir.int<8> : !s32i
+    cir.if %cond {
+      cir.goto "skip"
+    }
+    cir.store align(4) %t, %slot : !s32i, !cir.ptr<!s32i>
+    cir.label "skip"
+    %v = cir.load align(4) %slot : !cir.ptr<!s32i>, !s32i
+    %rem = cir.binop(rem, %v, %c8) : !s32i
+    cir.return %rem : !s32i
+  }
+
+  // Wave 18: PTX hardware relational invariants (`tid.d < ntid.d`,
+  // `ctaid.d < nctaid.d`), `div`/`rem` folding, `int_to_bool` on nonzero sreg,
+  // and `nvvm.reqntid` product bound.
+  // CHECK-LABEL: cir.func dso_local @sreg_relational_and_int_to_bool
+  // CHECK-NOT: cir.cmp(
+  // CHECK-NOT: cir.cast int_to_bool
+  // CHECK-NOT: cir.binop(div,
+  // CHECK-NOT: cir.binop(rem,
+  // CHECK: cir.const #true
+  // CHECK: cir.const #false
+  // CHECK: cir.const #cir.int<0> : !s32i
+  cir.func dso_local @sreg_relational_and_int_to_bool() -> !s32i {
+    %tx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %nx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.x" : () -> !s32i
+    %cy = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ctaid.y" : () -> !u32i
+    %ncy = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.nctaid.y" : () -> !u32i
+    %tx64 = cir.cast integral %tx : !s32i -> !u64i
+    %nx64 = cir.cast integral %nx : !s32i -> !u64i
+    %b0 = cir.cmp(lt, %tx64, %nx64) : !u64i, !cir.bool
+    %b1 = cir.cmp(ge, %cy, %ncy) : !u32i, !cir.bool
+    %b2 = cir.cast int_to_bool %nx : !s32i -> !cir.bool
+    %q = cir.binop(div, %tx, %nx) : !s32i
+    %r = cir.binop(rem, %tx, %nx) : !s32i
+    %t = cir.binop(xor, %b0, %b1) : !cir.bool
+    %u = cir.binop(xor, %t, %b2) : !cir.bool
+    %ui = cir.cast bool_to_int %u : !cir.bool -> !s32i
+    %s0 = cir.binop(add, %q, %r) : !s32i
+    %out = cir.binop(add, %s0, %ui) : !s32i
+    cir.return %out : !s32i
+  }
+
+  // Wave 18: `nvvm.reqntid = "128,1,1"` bounds total CTA threads to <= 128.
+  // CHECK-LABEL: cir.func dso_local @reqntid_bounds_kernel() -> !cir.bool cc(ptx_kernel)
+  // CHECK-NOT: cir.cmp(lt,
+  // CHECK: cir.const #true
+  cir.func dso_local @reqntid_bounds_kernel() -> !cir.bool cc(ptx_kernel) extra(#fn_req128) {
+    %tx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %c128 = cir.const #cir.int<128> : !s32i
+    %b = cir.cmp(lt, %tx, %c128) : !s32i, !cir.bool
+    cir.return %b : !cir.bool
+  }
+
+  // Wave 18 negatives: mismatched axes (`tid.x < ntid.y`) and narrowed `<32`-bit
+  // truncation (`u8(tid.x) < u8(ntid.x)`) MUST NOT fold!
+  // CHECK-LABEL: cir.func dso_local @sreg_rel_negatives_kept
+  // CHECK: cir.cmp(lt, {{.*}} : !s32i, !cir.bool
+  // CHECK: cir.cmp(lt, {{.*}} : !u8i, !cir.bool
+  cir.func dso_local @sreg_rel_negatives_kept() -> !cir.bool {
+    %tx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %ny = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.y" : () -> !s32i
+    %nx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.x" : () -> !s32i
+    %b0 = cir.cmp(lt, %tx, %ny) : !s32i, !cir.bool
+    %tx8 = cir.cast integral %tx : !s32i -> !u8i
+    %nx8 = cir.cast integral %nx : !s32i -> !u8i
+    %b1 = cir.cmp(lt, %tx8, %nx8) : !u8i, !cir.bool
+    %r = cir.binop(xor, %b0, %b1) : !cir.bool
+    cir.return %r : !cir.bool
+  }
+
+  // Wave 26: non-negative signed `div`/`rem` by non-power-of-2 positive
+  // constant or positive dynamic divisor -> unsigned `udiv`/`urem`, plus `c==1`.
+  // CHECK-LABEL: cir.func dso_local @nonneg_sdiv_srem_to_unsigned
+  // CHECK: cir.binop(div, {{.*}} : !u32i
+  // CHECK: cir.binop(rem, {{.*}} : !u32i
+  // CHECK: cir.binop(div, {{.*}} : !u32i
+  // CHECK-NOT: cir.binop(div, {{.*}} : !s32i
+  // CHECK-NOT: cir.binop(rem, {{.*}} : !s32i
+  cir.func dso_local @nonneg_sdiv_srem_to_unsigned(%x: !s32i) -> !s32i {
+    %slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["res", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    %c1 = cir.const #cir.int<1> : !s32i
+    %c12 = cir.const #cir.int<12> : !s32i
+    cir.store align(4) %c0, %slot : !s32i, !cir.ptr<!s32i>
+    %ge0 = cir.cmp(ge, %x, %c0) : !s32i, !cir.bool
+    cir.if %ge0 {
+      %q12 = cir.binop(div, %x, %c12) : !s32i
+      %r12 = cir.binop(rem, %x, %c12) : !s32i
+      %q1 = cir.binop(div, %x, %c1) : !s32i
+      %r1 = cir.binop(rem, %x, %c1) : !s32i
+      %ny = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.y" : () -> !s32i
+      %qdyn = cir.binop(div, %x, %ny) : !s32i
+      %s0 = cir.binop(add, %q12, %r12) : !s32i
+      %s1 = cir.binop(add, %s0, %q1) : !s32i
+      %s2 = cir.binop(add, %s1, %r1) : !s32i
+      %s3 = cir.binop(add, %s2, %qdyn) : !s32i
+      cir.store align(4) %s3, %slot : !s32i, !cir.ptr<!s32i>
+    }
+    %out = cir.load align(4) %slot : !cir.ptr<!s32i>, !s32i
+    cir.return %out : !s32i
+  }
+
+  // Wave 26: dominated `smin`/`smax`/`umin`/`umax`, non-negative `abs`, and
+  // redundant low-bit mask `x & (2^k - 1) -> x`.
+  // CHECK-LABEL: cir.func dso_local @minmax_abs_and_mask_fold
+  // CHECK-NOT: cir.call_llvm_intrinsic "smin"
+  // CHECK-NOT: cir.call_llvm_intrinsic "smax"
+  // CHECK-NOT: cir.call_llvm_intrinsic "umin"
+  // CHECK-NOT: cir.call_llvm_intrinsic "abs"
+  // CHECK-NOT: cir.binop(and,
+  cir.func dso_local @minmax_abs_and_mask_fold() -> !s32i {
+    %tx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %lane = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.laneid" : () -> !u32i
+    %c0 = cir.const #cir.int<0> : !s32i
+    %c1024 = cir.const #cir.int<1024> : !s32i
+    %c31u = cir.const #cir.int<31> : !u32i
+    %c1023 = cir.const #cir.int<1023> : !s32i
+    %false = cir.const #cir.bool<false> : !cir.bool
+    %a = cir.call_llvm_intrinsic "smin" %tx, %c1024 : (!s32i, !s32i) -> !s32i
+    %b = cir.call_llvm_intrinsic "smax" %a, %c0 : (!s32i, !s32i) -> !s32i
+    %c = cir.call_llvm_intrinsic "abs" %b, %false : (!s32i, !cir.bool) -> !s32i
+    %m = cir.binop(and, %c, %c1023) : !s32i
+    %lu = cir.call_llvm_intrinsic "umin" %lane, %c31u : (!u32i, !u32i) -> !u32i
+    %lm = cir.binop(and, %lu, %c31u) : !u32i
+    %li = cir.cast integral %lm : !u32i -> !s32i
+    %out = cir.binop(add, %m, %li) : !s32i
+    cir.return %out : !s32i
+  }
+
+  // Wave 26: `cir.ternary`, `bool_to_int`, `cir.unary(inc)`, and singleton
+  // range folding (`laneid >> 5 -> 0`).
+  // CHECK-LABEL: cir.func dso_local @ternary_bool_unary_and_singleton_fold
+  // CHECK-NOT: cir.shift(right,
+  // CHECK-NOT: cir.cmp(lt,
+  // CHECK: cir.const #cir.int<0> : !u32i
+  // CHECK: cir.const #true
+  cir.func dso_local @ternary_bool_unary_and_singleton_fold(%c: !cir.bool) -> !u32i {
+    %lane = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.laneid" : () -> !u32i
+    %c5 = cir.const #cir.int<5> : !u32i
+    %z = cir.shift(right, %lane : !u32i, %c5 : !u32i) -> !u32i
+    %bi = cir.cast bool_to_int %c : !cir.bool -> !u32i
+    %inc = cir.unary(inc, %bi) : !u32i, !u32i
+    %t = cir.ternary(%c, true {
+      cir.yield %lane : !u32i
+    }, false {
+      cir.yield %inc : !u32i
+    }) : (!cir.bool) -> !u32i
+    %c32 = cir.const #cir.int<32> : !u32i
+    %lt = cir.cmp(lt, %t, %c32) : !u32i, !cir.bool
+    %lti = cir.cast bool_to_int %lt : !cir.bool -> !u32i
+    %out = cir.binop(add, %z, %lti) : !u32i
+    cir.return %out : !u32i
+  }
+
+  // Wave 26 negatives: possibly-negative signed `div`/`rem`, non-contiguous
+  // bitmask (`& 5`), too-small mask (`laneid & 15`), and UB shift (`>> 32`)
+  // MUST stay untouched!
+  // CHECK-LABEL: cir.func dso_local @wave26_negatives_kept
+  // CHECK: cir.binop(div, {{.*}} : !s32i
+  // CHECK: cir.binop(and, {{.*}} : !u32i
+  // CHECK: cir.binop(and, {{.*}} : !u32i
+  // CHECK: cir.shift(right, {{.*}} : !u32i
+  cir.func dso_local @wave26_negatives_kept(%x: !s32i) -> !s32i {
+    %lane = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.laneid" : () -> !u32i
+    %c12 = cir.const #cir.int<12> : !s32i
+    %c5u = cir.const #cir.int<5> : !u32i
+    %c15u = cir.const #cir.int<15> : !u32i
+    %c32u = cir.const #cir.int<32> : !u32i
+    %q = cir.binop(div, %x, %c12) : !s32i
+    %m1 = cir.binop(and, %lane, %c5u) : !u32i
+    %m2 = cir.binop(and, %lane, %c15u) : !u32i
+    %ub = cir.shift(right, %lane : !u32i, %c32u : !u32i) -> !u32i
+    %s0 = cir.binop(add, %m1, %m2) : !u32i
+    %s1 = cir.binop(add, %s0, %ub) : !u32i
+    %si = cir.cast integral %s1 : !u32i -> !s32i
+    %out = cir.binop(add, %q, %si) : !s32i
+    cir.return %out : !s32i
+  }
+
+  // Wave 26 V2 regression: 1-bit `bool_to_int` (`!u1i`) MUST have full range
+  // `[0, 1]` (never empty `ConstantRange(0, 0)`!), so `select`/`ternary` with
+  // `0 : !u1i` MUST stay unfolded!
+  // CHECK-LABEL: cir.func dso_local @bitint1_bool_to_int_kept
+  // CHECK: cir.cast bool_to_int %arg1 : !cir.bool -> !cir.int<u, 1>
+  // CHECK: cir.select if %arg0 then
+  // CHECK: cir.ternary(%arg0, true {
+  // CHECK: cir.binop(xor,
+  cir.func dso_local @bitint1_bool_to_int_kept(%c: !cir.bool, %b: !cir.bool) -> !u1i {
+    %bi = cir.cast bool_to_int %b : !cir.bool -> !u1i
+    %z = cir.const #cir.int<0> : !u1i
+    %s = cir.select if %c then %bi else %z : (!cir.bool, !u1i, !u1i) -> !u1i
+    %t = cir.ternary(%c, true {
+      cir.yield %bi : !u1i
+    }, false {
+      cir.yield %z : !u1i
+    }) : (!cir.bool) -> !u1i
+    %out = cir.binop(xor, %s, %t) : !u1i
+    cir.return %out : !u1i
+  }
+
+  // Wave 35: 2D and 3D Horner linearized CTA thread IDs
+  // (`tid.y * ntid.x + tid.x` and `(tid.z * ntid.y + tid.y) * ntid.x + tid.x`)
+  // are provably in `[0, 1024)` (and `[0, 256)` under `nvvm.maxntid = "256"`),
+  // folding `< 1024`, `& 1023`, and `warp_id < 32` (all missed by LLVM `-O3`!).
+  // CHECK-LABEL: cir.func dso_local @lin2d_and_lin3d_horner_fold
+  // CHECK-NOT: cir.cmp(lt,
+  // CHECK-NOT: cir.binop(and,
+  // CHECK: cir.const #true
+  cir.func dso_local @lin2d_and_lin3d_horner_fold() -> !u32i {
+    %tx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !u32i
+    %ty = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.y" : () -> !u32i
+    %tz = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.z" : () -> !u32i
+    %nx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.x" : () -> !u32i
+    %ny = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.y" : () -> !u32i
+    %c1024 = cir.const #cir.int<1024> : !u32i
+    %c1023 = cir.const #cir.int<1023> : !u32i
+    %c32 = cir.const #cir.int<32> : !u32i
+    %m2 = cir.binop(mul, %ty, %nx) : !u32i
+    %lin2 = cir.binop(add, %m2, %tx) : !u32i
+    %lt2 = cir.cmp(lt, %lin2, %c1024) : !u32i, !cir.bool
+    %masked2 = cir.binop(and, %lin2, %c1023) : !u32i
+    %m3a = cir.binop(mul, %tz, %ny) : !u32i
+    %a3 = cir.binop(add, %m3a, %ty) : !u32i
+    %m3b = cir.binop(mul, %a3, %nx) : !u32i
+    %lin3 = cir.binop(add, %m3b, %tx) : !u32i
+    %w3 = cir.binop(div, %lin3, %c32) : !u32i
+    %wlt = cir.cmp(lt, %w3, %c32) : !u32i, !cir.bool
+    %b0 = cir.cast bool_to_int %lt2 : !cir.bool -> !u32i
+    %b1 = cir.cast bool_to_int %wlt : !cir.bool -> !u32i
+    %s0 = cir.binop(add, %masked2, %b0) : !u32i
+    %out = cir.binop(add, %s0, %b1) : !u32i
+    cir.return %out : !u32i
+  }
+
+  // Wave 35: 3D expanded linearized CTA thread ID
+  // (`tid.z * (ntid.y * ntid.x) + (tid.y * ntid.x + tid.x)`) AND full 3-axis
+  // `ntid.x * ntid.y * ntid.z == 256` under `nvvm.reqntid = "16,16,1"`.
+  // CHECK-LABEL: cir.func dso_local @lin3d_expanded_and_reqntid_product_fold
+  // CHECK-NOT: cir.cmp(lt,
+  // CHECK-NOT: cir.cmp(eq,
+  // CHECK: cir.const #true
+  cir.func dso_local @lin3d_expanded_and_reqntid_product_fold() -> !u32i cc(ptx_kernel) extra(#cir<extra({"nvvm.reqntid" = "16,16,1"})>) {
+    %tx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !u32i
+    %ty = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.y" : () -> !u32i
+    %tz = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.z" : () -> !u32i
+    %nx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.x" : () -> !u32i
+    %ny = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.y" : () -> !u32i
+    %nz = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.z" : () -> !u32i
+    %c256 = cir.const #cir.int<256> : !u32i
+    %nxy = cir.binop(mul, %ny, %nx) : !u32i
+    %nxyz = cir.binop(mul, %nxy, %nz) : !u32i
+    %eq = cir.cmp(eq, %nxyz, %c256) : !u32i, !cir.bool
+    %zpart = cir.binop(mul, %tz, %nxy) : !u32i
+    %ypart = cir.binop(mul, %ty, %nx) : !u32i
+    %xy = cir.binop(add, %ypart, %tx) : !u32i
+    %lin3 = cir.binop(add, %zpart, %xy) : !u32i
+    %lt = cir.cmp(lt, %lin3, %c256) : !u32i, !cir.bool
+    %b0 = cir.cast bool_to_int %eq : !cir.bool -> !u32i
+    %b1 = cir.cast bool_to_int %lt : !cir.bool -> !u32i
+    %out = cir.binop(add, %b0, %b1) : !u32i
+    cir.return %out : !u32i
+  }
+
+  // Wave 35 negatives: same-axis `tid.x * ntid.x` (up to 1023*1024),
+  // mismatched `tid.y * ntid.x + tid.y` (up to 2046), and 2-axis product
+  // `ntid.x * ntid.y == 256` (when `ntid.z` can be > 1) MUST stay unfolded!
+  // CHECK-LABEL: cir.func dso_local @wave35_mismatched_axes_kept
+  // CHECK: cir.cmp(lt,
+  // CHECK: cir.cmp(lt,
+  // CHECK: cir.cmp(eq,
+  cir.func dso_local @wave35_mismatched_axes_kept() -> !u32i cc(ptx_kernel) extra(#cir<extra({"nvvm.reqntid" = "16,16,1"})>) {
+    %tx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !u32i
+    %ty = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.y" : () -> !u32i
+    %nx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.x" : () -> !u32i
+    %ny = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.y" : () -> !u32i
+    %c256 = cir.const #cir.int<256> : !u32i
+    %same = cir.binop(mul, %tx, %nx) : !u32i
+    %c0 = cir.cmp(lt, %same, %c256) : !u32i, !cir.bool
+    %m2 = cir.binop(mul, %ty, %nx) : !u32i
+    %bad = cir.binop(add, %m2, %ty) : !u32i
+    %c1 = cir.cmp(lt, %bad, %c256) : !u32i, !cir.bool
+    %nxy = cir.binop(mul, %nx, %ny) : !u32i
+    %c2 = cir.cmp(eq, %nxy, %c256) : !u32i, !cir.bool
+    %b0 = cir.cast bool_to_int %c0 : !cir.bool -> !u32i
+    %b1 = cir.cast bool_to_int %c1 : !cir.bool -> !u32i
+    %b2 = cir.cast bool_to_int %c2 : !cir.bool -> !u32i
+    %s0 = cir.binop(add, %b0, %b1) : !u32i
+    %out = cir.binop(add, %s0, %b2) : !u32i
+    cir.return %out : !u32i
+  }
+
+  // 20. Wave 40: relational `min`/`max` on `tid`/`ntid`, `ctaid`/`nctaid`, and
+  //     `laneid`/`warpsize` (including `laneid / warpsize -> 0` and
+  //     `laneid % warpsize -> laneid`).
+  // CHECK-LABEL: cir.func dso_local @wave40_rel_minmax_lane() -> !u32i
+  // CHECK-NOT: cir.call_llvm_intrinsic "umin"
+  // CHECK-NOT: cir.call_llvm_intrinsic "umax"
+  // CHECK-NOT: cir.call_llvm_intrinsic "smin"
+  // CHECK-NOT: cir.call_llvm_intrinsic "smax"
+  // CHECK-NOT: cir.binop(div,
+  // CHECK-NOT: cir.binop(rem,
+  cir.func dso_local @wave40_rel_minmax_lane() -> !u32i cc(ptx_kernel) {
+    %tx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !u32i
+    %nx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.x" : () -> !u32i
+    %bx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ctaid.x" : () -> !u32i
+    %gx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.nctaid.x" : () -> !u32i
+    %ln = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.laneid" : () -> !u32i
+    %ws = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.warpsize" : () -> !u32i
+    %m0 = cir.call_llvm_intrinsic "umin" %tx, %nx : (!u32i, !u32i) -> !u32i
+    %m1 = cir.call_llvm_intrinsic "umax" %nx, %tx : (!u32i, !u32i) -> !u32i
+    %m2 = cir.call_llvm_intrinsic "smin" %bx, %gx : (!u32i, !u32i) -> !u32i
+    %m3 = cir.call_llvm_intrinsic "smax" %bx, %gx : (!u32i, !u32i) -> !u32i
+    %q = cir.binop(div, %ln, %ws) : !u32i
+    %r = cir.binop(rem, %ln, %ws) : !u32i
+    %a0 = cir.binop(add, %m0, %m1) : !u32i
+    %a1 = cir.binop(add, %m2, %m3) : !u32i
+    %a2 = cir.binop(add, %q, %r) : !u32i
+    %a3 = cir.binop(add, %a0, %a1) : !u32i
+    %out = cir.binop(add, %a3, %a2) : !u32i
+    cir.return %out : !u32i
+  }
+
+  // 21. Wave 40: exact `nuw`/`nsw` stamping on proven non-overflowing
+  //     `add`/`sub`/`mul` and `nsw` on `inc`/`dec`/`minus`, plus negative
+  //     boundary cases (`tid.x - 1` gets `nsw` ONLY, `ctaid.x + 2` gets `nuw`
+  //     ONLY, unknown arg gets NEITHER).
+  // CHECK-LABEL: cir.func dso_local @wave40_nowrap_flags
+  // CHECK: cir.binop(mul, %{{.*}}, %{{.*}}) nsw nuw : !s32i
+  // CHECK: cir.binop(add, %{{.*}}, %{{.*}}) nsw nuw : !s32i
+  // CHECK: cir.binop(sub, %{{.*}}, %{{.*}}) nsw : !s32i
+  // CHECK: cir.binop(add, %{{.*}}, %{{.*}}) nuw : !u32i
+  // CHECK: cir.unary(inc, %{{.*}}) nsw : !s32i, !s32i
+  // CHECK: cir.binop(add, %arg0, %{{.*}}) : !s32i
+  cir.func dso_local @wave40_nowrap_flags(%arg0: !s32i) -> !s32i cc(ptx_kernel) {
+    %tx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %ty = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.y" : () -> !s32i
+    %nx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.x" : () -> !s32i
+    %bx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ctaid.x" : () -> !u32i
+    %c1 = cir.const #cir.int<1> : !s32i
+    %c2u = cir.const #cir.int<2> : !u32i
+    %mul = cir.binop(mul, %ty, %nx) : !s32i
+    %lin = cir.binop(add, %mul, %tx) : !s32i
+    %sub1 = cir.binop(sub, %tx, %c1) : !s32i
+    %bx2 = cir.binop(add, %bx, %c2u) : !u32i
+    %inc = cir.unary(inc, %tx) : !s32i, !s32i
+    %unk = cir.binop(add, %arg0, %c1) : !s32i
+    %bx2s = cir.cast integral %bx2 : !u32i -> !s32i
+    %s0 = cir.binop(add, %lin, %sub1) : !s32i
+    %s1 = cir.binop(add, %s0, %bx2s) : !s32i
+    %s2 = cir.binop(add, %s1, %inc) : !s32i
+    %out = cir.binop(add, %s2, %unk) : !s32i
+    cir.return %out : !s32i
+  }
+
+  // Wave 46: relational `tid/ntid` & `ctaid/nctaid` div/rem elimination,
+  // dynamic range dominance `0 <= lhs < rhs` div/rem, and non-zero `x/x`, `x%x`.
+
+  // CHECK-LABEL: cir.func dso_local @wave46_rel_and_self_divrem
+  // CHECK-NOT: cir.binop(div
+  // CHECK-NOT: cir.binop(rem
+  // CHECK: cir.const #cir.int<0>
+  // CHECK: cir.const #cir.int<1>
+  cir.func dso_local @wave46_rel_and_self_divrem() -> !s32i {
+    %tx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %nx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.x" : () -> !s32i
+    %bx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ctaid.x" : () -> !s32i
+    %gx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.nctaid.x" : () -> !s32i
+    %d0 = cir.binop(div, %tx, %nx) : !s32i
+    %r0 = cir.binop(rem, %tx, %nx) : !s32i
+    %d1 = cir.binop(div, %bx, %gx) : !s32i
+    %r1 = cir.binop(rem, %bx, %gx) : !s32i
+    %d2 = cir.binop(div, %nx, %nx) : !s32i
+    %r2 = cir.binop(rem, %nx, %nx) : !s32i
+    %ln = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.laneid" : () -> !s32i
+    %c32 = cir.const #cir.int<32> : !s32i
+    %big = cir.binop(add, %nx, %c32) : !s32i
+    %d3 = cir.binop(div, %ln, %big) : !s32i
+    %r3 = cir.binop(rem, %ln, %big) : !s32i
+    %s0 = cir.binop(add, %d0, %r0) : !s32i
+    %s1 = cir.binop(add, %d1, %r1) : !s32i
+    %s2 = cir.binop(add, %d2, %r2) : !s32i
+    %s3 = cir.binop(add, %d3, %r3) : !s32i
+    %t0 = cir.binop(add, %s0, %s1) : !s32i
+    %t1 = cir.binop(add, %s2, %s3) : !s32i
+    %out = cir.binop(add, %t0, %t1) : !s32i
+    cir.return %out : !s32i
+  }
+
+  // Negative (Wave 46): mismatched axes (`tid.x / ntid.y`), possibly-zero
+  // self division (`tid.x / tid.x`), and `rem` on mismatched axes MUST stay!
+  // CHECK-LABEL: cir.func dso_local @wave46_divrem_negatives_kept
+  // CHECK: cir.binop(div
+  // CHECK: cir.binop(rem
+  // CHECK: cir.binop(div
+  cir.func dso_local @wave46_divrem_negatives_kept() -> !s32i {
+    %tx = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %ny = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.y" : () -> !s32i
+    %d0 = cir.binop(div, %tx, %ny) : !s32i
+    %r0 = cir.binop(rem, %tx, %ny) : !s32i
+    %d1 = cir.binop(div, %tx, %tx) : !s32i
+    %s0 = cir.binop(add, %d0, %r0) : !s32i
+    %out = cir.binop(add, %s0, %d1) : !s32i
+    cir.return %out : !s32i
+  }
+}

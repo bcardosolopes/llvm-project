@@ -1,0 +1,273 @@
+// RUN: cir-opt %s --cir-function-attrs | FileCheck %s
+// RUN: sed '/nvvm\./d' %s | cir-opt --cir-function-attrs | cir-translate --cir-to-llvmir - \
+// RUN:   | FileCheck %s --check-prefix=LLVM
+//
+// Verifies interprocedural `convergent` pruning in `--cir-function-attrs`
+// across non-interposable definitions (`internal`, `linkonce_odr`, `weak_odr`,
+// `dso_local` external), transitive call chains, mutual recursion, and calls
+// to pure intrinsics / non-convergent `libdevice` declarations, while keeping
+// `convergent` on barriers, inline asm, volatile/atomic accesses, indirect
+// calls, external convergent declarations, explicit call-site convergent calls,
+// interposable linkages (`weak`, `available_externally`, preemptible external),
+// mutually recursive cycles containing a barrier, and `optnone` functions.
+
+!s32i = !cir.int<s, 32>
+!f32 = !cir.float
+
+#conv = #cir<extra({convergent})>
+
+module attributes {cir.triple = "nvptx64-nvidia-cuda"} {
+  // CHECK-DAG: #[[CONV:fn_attr[0-9]*]] = #cir<extra({convergent})>
+
+  // Pure libdevice decl (stripped by `inferLibFuncs`).
+  cir.func private @__nv_expf(!f32) -> !f32 extra(#conv)
+
+  // Unknown external convergent barrier decl (must keep `convergent`).
+  cir.func private @unknown_barrier() extra(#conv)
+
+  // External non-convergent decl (for explicit call-site convergent test).
+  cir.func private @ext_plain()
+
+  // 1. Positive: `internal` pure helper calling pure `nvvm.read.ptx.sreg.tid.x`
+  //    and `__nv_expf` loses `convergent`.
+  // CHECK-LABEL: cir.func internal dso_local @pure_leaf
+  // CHECK-NOT: convergent
+  // CHECK: cir.return
+  cir.func internal dso_local @pure_leaf(%x: !f32) -> !f32 extra(#conv) {
+    %tid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %e = cir.call @__nv_expf(%x) : (!f32) -> !f32 extra(#conv)
+    cir.return %e : !f32
+  }
+
+  // 2. Positive: `linkonce_odr` template-like helper calling `@pure_leaf` loses
+  //    `convergent` on both the function and its call site.
+  // CHECK-LABEL: cir.func linkonce_odr dso_local @odr_caller
+  // CHECK-NOT: convergent
+  // CHECK: cir.call @pure_leaf
+  // CHECK-NOT: convergent
+  // CHECK: cir.return
+  cir.func linkonce_odr dso_local @odr_caller(%x: !f32) -> !f32 extra(#conv) {
+    %r = cir.call @pure_leaf(%x) : (!f32) -> !f32 extra(#conv)
+    cir.return %r : !f32
+  }
+
+  // 3. Positive: `weak_odr` + `dso_local` external chain calling `@odr_caller`
+  //    both lose `convergent`.
+  // CHECK-LABEL: cir.func weak_odr dso_local @weak_odr_caller
+  // CHECK-NOT: convergent
+  // CHECK: cir.call @odr_caller
+  // CHECK-NOT: convergent
+  // CHECK: cir.return
+  cir.func weak_odr dso_local @weak_odr_caller(%x: !f32) -> !f32 extra(#conv) {
+    %r = cir.call @odr_caller(%x) : (!f32) -> !f32 extra(#conv)
+    cir.return %r : !f32
+  }
+
+  // CHECK-LABEL: cir.func dso_local @dso_local_entry
+  // CHECK-NOT: convergent
+  // CHECK: cir.call @weak_odr_caller
+  // CHECK-NOT: convergent
+  // CHECK: cir.return
+  cir.func dso_local @dso_local_entry(%x: !f32) -> !f32 extra(#conv) {
+    %r = cir.call @weak_odr_caller(%x) : (!f32) -> !f32 extra(#conv)
+    cir.return %r : !f32
+  }
+
+  // 4. Positive: mutually recursive pure SCC (`@rec_a` <-> `@rec_b`) loses
+  //    `convergent` on both definitions and intra-SCC calls.
+  // CHECK-LABEL: cir.func internal dso_local @rec_a
+  // CHECK-NOT: convergent
+  // CHECK: cir.call @rec_b
+  // CHECK-NOT: convergent
+  // CHECK: cir.return
+  cir.func internal dso_local @rec_a(%n: !s32i) -> !s32i extra(#conv) {
+    %zero = cir.const #cir.int<0> : !s32i
+    %cmp = cir.cmp(le, %n, %zero) : !s32i, !cir.bool
+    %res = cir.ternary(%cmp, true {
+      cir.yield %zero : !s32i
+    }, false {
+      %one = cir.const #cir.int<1> : !s32i
+      %dec = cir.binop(sub, %n, %one) : !s32i
+      %c = cir.call @rec_b(%dec) : (!s32i) -> !s32i extra(#conv)
+      cir.yield %c : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.return %res : !s32i
+  }
+
+  // CHECK-LABEL: cir.func internal dso_local @rec_b
+  // CHECK-NOT: convergent
+  // CHECK: cir.call @rec_a
+  // CHECK-NOT: convergent
+  // CHECK: cir.return
+  cir.func internal dso_local @rec_b(%n: !s32i) -> !s32i extra(#conv) {
+    %zero = cir.const #cir.int<0> : !s32i
+    %cmp = cir.cmp(le, %n, %zero) : !s32i, !cir.bool
+    %res = cir.ternary(%cmp, true {
+      cir.yield %zero : !s32i
+    }, false {
+      %one = cir.const #cir.int<1> : !s32i
+      %dec = cir.binop(sub, %n, %one) : !s32i
+      %c = cir.call @rec_a(%dec) : (!s32i) -> !s32i extra(#conv)
+      cir.yield %c : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.return %res : !s32i
+  }
+
+  // 5. Negative: `nvvm.barrier0` intrinsic keeps `convergent` on callee AND caller.
+  // CHECK-LABEL: cir.func internal dso_local @has_barrier()
+  // CHECK-SAME: extra(#[[CONV]])
+  cir.func internal dso_local @has_barrier() extra(#conv) {
+    cir.call_llvm_intrinsic "nvvm.barrier0" : () -> ()
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func dso_local @calls_barrier()
+  // CHECK-SAME: extra(#[[CONV]])
+  cir.func dso_local @calls_barrier() extra(#conv) {
+    cir.call @has_barrier() : () -> () extra(#conv)
+    cir.return
+  }
+
+  // 6. Negative: mutually recursive SCC where one member calls a convergent
+  //    barrier keeps `convergent` on EVERY member of the SCC.
+  // CHECK-LABEL: cir.func internal dso_local @rec_conv_a
+  // CHECK-SAME: extra(#[[CONV]])
+  cir.func internal dso_local @rec_conv_a(%n: !s32i) -> !s32i extra(#conv) {
+    %zero = cir.const #cir.int<0> : !s32i
+    %cmp = cir.cmp(le, %n, %zero) : !s32i, !cir.bool
+    %res = cir.ternary(%cmp, true {
+      cir.yield %zero : !s32i
+    }, false {
+      %one = cir.const #cir.int<1> : !s32i
+      %dec = cir.binop(sub, %n, %one) : !s32i
+      %c = cir.call @rec_conv_b(%dec) : (!s32i) -> !s32i extra(#conv)
+      cir.yield %c : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.return %res : !s32i
+  }
+
+  // CHECK-LABEL: cir.func internal dso_local @rec_conv_b
+  // CHECK-SAME: extra(#[[CONV]])
+  cir.func internal dso_local @rec_conv_b(%n: !s32i) -> !s32i extra(#conv) {
+    cir.call @unknown_barrier() : () -> () extra(#conv)
+    %r = cir.call @rec_conv_a(%n) : (!s32i) -> !s32i extra(#conv)
+    cir.return %r : !s32i
+  }
+
+  // 7. Negative: inline asm (even non-sideeffect!) keeps `convergent`.
+  // CHECK-LABEL: cir.func internal dso_local @has_inline_asm()
+  // CHECK-SAME: extra(#[[CONV]])
+  cir.func internal dso_local @has_inline_asm() extra(#conv) {
+    cir.asm(x86_att, out = [], in = [], in_out = [], {"bar.sync 0;" ""})
+    cir.return
+  }
+
+  // 8. Negative: volatile and atomic loads keep `convergent`.
+  // CHECK-LABEL: cir.func internal dso_local @has_volatile
+  // CHECK-SAME: extra(#{{fn_attr[0-9]*}})
+  cir.func internal dso_local @has_volatile(%p: !cir.ptr<!s32i>) -> !s32i extra(#conv) {
+    %v = cir.load volatile %p : !cir.ptr<!s32i>, !s32i
+    cir.return %v : !s32i
+  }
+
+  // CHECK-LABEL: cir.func internal dso_local @has_atomic
+  // CHECK-SAME: extra(#{{fn_attr[0-9]*}})
+  cir.func internal dso_local @has_atomic(%p: !cir.ptr<!s32i>) -> !s32i extra(#conv) {
+    %v = cir.load atomic(acquire) %p : !cir.ptr<!s32i>, !s32i
+    cir.return %v : !s32i
+  }
+
+  // 9. Negative: indirect call keeps `convergent`.
+  // CHECK-LABEL: cir.func internal dso_local @has_indirect
+  // CHECK-SAME: extra(#[[CONV]])
+  cir.func internal dso_local @has_indirect(%fp: !cir.ptr<!cir.func<()>>) extra(#conv) {
+    cir.call %fp() : (!cir.ptr<!cir.func<()>>) -> () extra(#conv)
+    cir.return
+  }
+
+  // 10. Negative: calling external convergent decl keeps `convergent`.
+  // CHECK-LABEL: cir.func internal dso_local @calls_ext_barrier()
+  // CHECK-SAME: extra(#[[CONV]])
+  cir.func internal dso_local @calls_ext_barrier() extra(#conv) {
+    cir.call @unknown_barrier() : () -> () extra(#conv)
+    cir.return
+  }
+
+  // 11. Negative: explicit call-site `convergent` on an external non-convergent
+  //     decl keeps `convergent`.
+  // CHECK-LABEL: cir.func internal dso_local @calls_ext_site_conv()
+  // CHECK-SAME: extra(#[[CONV]])
+  cir.func internal dso_local @calls_ext_site_conv() extra(#conv) {
+    cir.call @ext_plain() : () -> () extra(#conv)
+    cir.return
+  }
+
+  // 12. Negative: interposable linkages (`weak`, `available_externally`) and
+  //     preemptible default-visibility `external`, `weak_odr`, and
+  //     `linkonce_odr` definitions keep `convergent` (and callers calling them
+  //     keep `convergent`).
+  // CHECK-LABEL: cir.func weak @weak_any_fn
+  // CHECK-SAME: extra(#[[CONV]])
+  cir.func weak @weak_any_fn(%x: !s32i) -> !s32i extra(#conv) {
+    cir.return %x : !s32i
+  }
+
+  // CHECK-LABEL: cir.func available_externally @avail_ext_fn
+  // CHECK-SAME: extra(#[[CONV]])
+  cir.func available_externally @avail_ext_fn(%x: !s32i) -> !s32i extra(#conv) {
+    cir.return %x : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @preemptible_ext_fn
+  // CHECK-SAME: extra(#[[CONV]])
+  cir.func @preemptible_ext_fn(%x: !s32i) -> !s32i extra(#conv) {
+    cir.return %x : !s32i
+  }
+
+  // CHECK-LABEL: cir.func weak_odr @preemptible_weak_odr_fn
+  // CHECK-SAME: extra(#[[CONV]])
+  cir.func weak_odr @preemptible_weak_odr_fn(%x: !s32i) -> !s32i extra(#conv) {
+    cir.return %x : !s32i
+  }
+
+  // CHECK-LABEL: cir.func linkonce_odr @preemptible_linkonce_odr_fn
+  // CHECK-SAME: extra(#[[CONV]])
+  cir.func linkonce_odr @preemptible_linkonce_odr_fn(%x: !s32i) -> !s32i extra(#conv) {
+    cir.return %x : !s32i
+  }
+
+  // CHECK-LABEL: cir.func dso_local @calls_preemptible_odr
+  // CHECK-SAME: extra(#[[CONV]])
+  cir.func dso_local @calls_preemptible_odr(%x: !s32i) -> !s32i extra(#conv) {
+    %a = cir.call @preemptible_weak_odr_fn(%x) : (!s32i) -> !s32i extra(#conv)
+    %b = cir.call @preemptible_linkonce_odr_fn(%a) : (!s32i) -> !s32i extra(#conv)
+    cir.return %b : !s32i
+  }
+
+  // 13. Negative: `optnone` callee AND `optnone` caller stay untouched.
+  // CHECK-LABEL: cir.func no_inline optnone internal dso_local @optnone_fn
+  // CHECK-SAME: extra(#[[CONV]])
+  // CHECK: cir.call @pure_leaf({{.*}}) : (!cir.float) -> !cir.float cc(fastcc) extra(#[[CONV]])
+  cir.func no_inline optnone internal dso_local @optnone_fn(%x: !f32) -> !f32 extra(#conv) {
+    %r = cir.call @pure_leaf(%x) : (!f32) -> !f32 extra(#conv)
+    cir.return %r : !f32
+  }
+
+  // LLVM-DAG: define internal fastcc float @pure_leaf(float %{{.*}}) #[[PURE_A:[0-9]+]]
+  // LLVM-DAG: define linkonce_odr dso_local float @odr_caller(float %{{.*}}) !dbg
+  // LLVM-DAG: define weak_odr dso_local float @weak_odr_caller(float %{{.*}}) !dbg
+  // LLVM-DAG: define dso_local float @dso_local_entry(float %{{.*}}) !dbg
+  // LLVM-DAG: define internal fastcc i32 @rec_a(i32 %{{.*}}) #[[REC_A:[0-9]+]]
+  // LLVM-DAG: define internal fastcc i32 @rec_conv_a(i32 %{{.*}}) #[[CONV_A:[0-9]+]]
+  // LLVM-DAG: define internal void @has_inline_asm() #[[CONV_A]]
+  // LLVM-DAG: define internal i32 @has_volatile(ptr %{{.*}}) #[[VOL_A:[0-9]+]]
+  // LLVM-DAG: define internal i32 @has_atomic(ptr {{.*}}%{{.*}}) #[[VOL_A]]
+  // LLVM-DAG: define weak i32 @weak_any_fn(i32 %{{.*}}) #[[CONV_A]]
+  // LLVM-DAG: define weak_odr i32 @preemptible_weak_odr_fn(i32 %{{.*}}) #[[CONV_A]]
+  // LLVM-DAG: define linkonce_odr i32 @preemptible_linkonce_odr_fn(i32 %{{.*}}) #[[CONV_A]]
+  // LLVM-DAG: define dso_local i32 @calls_preemptible_odr(i32 %{{.*}}) #[[CONV_A]]
+  // LLVM-DAG: attributes #[[PURE_A]] = { nofree norecurse nosync willreturn memory(none) }
+  // LLVM-DAG: attributes #[[REC_A]] = { nofree nosync memory(none) }
+  // LLVM-DAG: attributes #[[CONV_A]] = { convergent }
+  // LLVM-DAG: attributes #[[VOL_A]] = { convergent nofree norecurse }
+}

@@ -1,0 +1,53 @@
+// RUN: cir-opt %s -cir-goto-solver -o - | FileCheck %s
+
+// An asm goto with an output: GotoSolver gives it the fallthrough block and
+// the label blocks as successors. None of them takes the result as an
+// argument; the fallthrough block reads it directly, and the lowering stores
+// it on each indirect edge. The successors pass nothing, so the result
+// verifies (it used to fail with "branch has 1 operands for successor #1, but
+// target block has 0").
+
+!s32i = !cir.int<s, 32>
+
+module {
+  cir.func @single_output(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["cond", init] {alignment = 4 : i64}
+    %1 = cir.alloca !s32i, !cir.ptr<!s32i>, ["__retval"] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.load align(4) %0 : !cir.ptr<!s32i>, !s32i
+    %3 = cir.asm.goto(x86_att,
+      out = [],
+      in = [%2 : !s32i],
+      in_out = [],
+      {"testl $0, $0; jne ${2:l};" "=r,r,!i,!i"}) -> !s32i side_effects labels ["lab1", "lab2"]
+  ^bb1:
+    cir.store align(4) %3, %0 : !s32i, !cir.ptr<!s32i>
+    %4 = cir.const #cir.int<0> : !s32i
+    cir.store %4, %1 : !s32i, !cir.ptr<!s32i>
+    cir.br ^bb2
+  ^bb2:
+    %5 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    cir.return %5 : !s32i
+  ^bb3:
+    cir.label "lab2"
+    %6 = cir.const #cir.int<0> : !s32i
+    cir.store %6, %1 : !s32i, !cir.ptr<!s32i>
+    cir.br ^bb2
+  ^bb4:
+    cir.label "lab1"
+    %7 = cir.const #cir.int<1> : !s32i
+    cir.store %7, %1 : !s32i, !cir.ptr<!s32i>
+    cir.br ^bb2
+  }
+  // CHECK-LABEL: cir.func @single_output(
+  // CHECK:         %[[RES:.*]] = cir.asm.goto(x86_att,
+  // CHECK:         -> !s32i side_effects labels ["lab1", "lab2"] targets [^[[FALL:bb[0-9]+]], ^[[LAB1:bb[0-9]+]], ^[[LAB2:bb[0-9]+]]]
+  // CHECK:       ^[[FALL]]:
+  // CHECK-NEXT:    cir.store align(4) %[[RES]], %{{.*}}
+  // CHECK:       ^[[LAB2]]:
+  // CHECK-NOT:     cir.label
+  // CHECK:         cir.const #cir.int<0>
+  // CHECK:       ^[[LAB1]]:
+  // CHECK-NOT:     cir.label
+  // CHECK:         cir.const #cir.int<1>
+}

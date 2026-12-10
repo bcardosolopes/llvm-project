@@ -30,7 +30,9 @@ void calling_consteval_methods() {
 // LLVM: %[[B_ADDR:.*]] = alloca i32, i64 1, align 4
 // LLVM: %[[C_ADDR:.*]] = alloca { i32, i32 }, i64 1, align 4
 // LLVM: store i32 1, ptr %[[B_ADDR]], align 4
-// LLVM: store { i32, i32 } { i32 1, i32 2 }, ptr %[[C_ADDR]], align 4
+// LLVM: getelementptr inbounds nuw { i32, i32 }, ptr %[[C_ADDR]], i32 0, i32 0
+// LLVM: store i32 1, ptr {{.*}}, align 4
+// LLVM: store i32 2, ptr {{.*}}, align {{[0-9]+}}
 
 // OGCG: %[[A_ADDR:.*]] = alloca %struct.StructWithConstEval, align 1
 // OGCG: %[[B_ADDR:.*]] = alloca i32, align 4

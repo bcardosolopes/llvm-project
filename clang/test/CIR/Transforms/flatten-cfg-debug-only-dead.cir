@@ -1,0 +1,56 @@
+// RUN: cir-opt %s -cir-flatten-cfg -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: sed -e '/cir.debug/d' -e '/#cir.poison/d' %t.g.cir | cir-opt -o %t.g.stripped
+// RUN: sed -e '/cir.debug/d' %s | cir-opt -cir-flatten-cfg -o %t.n.cir
+// RUN: diff %t.g.stripped %t.n.cir
+//
+// cir-flatten-cfg erases the same dead code with and without debug ops
+// (-g). Its greedy driver erases a dead op, but counts debug uses, so with
+// -g it kept a value only a debug value uses, and the values that value
+// uses. The pass now erases them after the driver, and the debug value
+// takes poison.
+
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+module {
+  cir.func private @g(!u64i)
+
+  // A scope whose result nothing uses, and whose code only reads: without
+  // -g the driver erases it whole. With -g it is flattened, and its code is
+  // then dead but for the debug value.
+  // CHECK-LABEL: cir.func @dead_scope(
+  // CHECK-NEXT:    %[[P:.*]] = cir.const #cir.poison : !u64i
+  // CHECK-NEXT:    cir.call @g(%arg1)
+  // CHECK-NEXT:    cir.debug.value %[[P]] {varInfo = "v"} : !u64i
+  // CHECK-NEXT:    cir.return
+  cir.func @dead_scope(%arg0: !cir.ptr<!u64i>, %arg1: !u64i) {
+    cir.call @g(%arg1) : (!u64i) -> ()
+    %0 = cir.scope {
+      %1 = cir.load %arg0 : !cir.ptr<!u64i>, !u64i
+      %2 = cir.binop(and, %1, %arg1) : !u64i
+      cir.debug.value %2 {varInfo = "v"} : !u64i
+      cir.yield %2 : !u64i
+    } : !u64i
+    cir.return
+  }
+
+  // A scope that stores to a local stays. Its result goes once it is
+  // flattened, and so does the code that computed it.
+  // CHECK-LABEL: cir.func @dead_result(
+  // CHECK-NEXT:    %[[P:.*]] = cir.const #cir.poison : !u64i
+  // CHECK-NEXT:    %[[A:.*]] = cir.alloca !u64i
+  // CHECK-NEXT:    cir.store %arg1, %[[A]] : !u64i, !cir.ptr<!u64i>
+  // CHECK-NEXT:    cir.debug.value %[[P]] {varInfo = "v"} : !u64i
+  // CHECK-NEXT:    cir.return
+  cir.func @dead_result(%arg0: !cir.ptr<!u64i>, %arg1: !u64i) {
+    %0 = cir.scope {
+      %a = cir.alloca !u64i, !cir.ptr<!u64i>, ["tmp"] {alignment = 8 : i64}
+      cir.store %arg1, %a : !u64i, !cir.ptr<!u64i>
+      %1 = cir.load %a : !cir.ptr<!u64i>, !u64i
+      %2 = cir.binop(and, %1, %arg1) : !u64i
+      cir.debug.value %2 {varInfo = "v"} : !u64i
+      cir.yield %2 : !u64i
+    } : !u64i
+    cir.return
+  }
+}

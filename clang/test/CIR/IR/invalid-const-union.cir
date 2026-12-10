@@ -1,0 +1,49 @@
+// RUN: cir-opt %s -verify-diagnostics -split-input-file
+
+!s32i = !cir.int<s, 32>
+!rec_S = !cir.record<struct "S" {!s32i, !cir.float}>
+// expected-error @below {{expected a union type}}
+cir.global external @a = #cir.const_union<0 = #cir.int<1> : !s32i> : !rec_S
+
+// -----
+
+!s32i = !cir.int<s, 32>
+!rec_U = !cir.record<union "U" {!s32i, !cir.float}>
+// expected-error @below {{member index 2 is out of range for a union of 2 fields}}
+cir.global external @b = #cir.const_union<2 = #cir.int<1> : !s32i> : !rec_U
+
+// -----
+
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!rec_P = !cir.record<union "P" padded {!s8i, !s32i, !cir.array<!u8i x 4>}>
+// The padding member of a padded union is not a field.
+// expected-error @below {{member index 2 is out of range for a union of 2 fields}}
+cir.global external @c = #cir.const_union<2 = #cir.zero : !cir.array<!u8i x 4>> : !rec_P
+
+// -----
+
+!s32i = !cir.int<s, 32>
+!rec_U = !cir.record<union "U" {!s32i, !cir.float}>
+// expected-error @below {{value has type '!cir.int<s, 32>' but member 1 has type '!cir.float'}}
+cir.global external @d = #cir.const_union<1 = #cir.int<1> : !s32i> : !rec_U
+
+// -----
+
+!s32i = !cir.int<s, 32>
+!rec_U = !cir.record<union "U" {!s32i, !cir.float}>
+!rec_W = !cir.record<union "W" {!rec_U, !s32i}>
+// expected-error @below {{the value of a union member must be a #cir.const_union, #cir.zero or #cir.undef}}
+cir.global external @e = #cir.const_union<0 = #cir.const_record<{#cir.int<1> : !s32i, #cir.fp<0.0> : !cir.float}> : !rec_U> : !rec_W
+
+// -----
+
+!s32i = !cir.int<s, 32>
+!rec_U = !cir.record<union "U" {!s32i, !cir.float}>
+!rec_V = !cir.record<union "V" {!s32i, !cir.float}>
+cir.func @f() -> !rec_V {
+  // expected-error @below {{failed to verify that all of {value, res} have same type}}
+  %0 = "cir.const"() {value = #cir.const_union<0 = #cir.int<1> : !s32i> : !rec_U} : () -> !rec_V
+  cir.return %0 : !rec_V
+}

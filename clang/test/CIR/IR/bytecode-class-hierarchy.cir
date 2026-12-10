@@ -1,0 +1,20 @@
+// RUN: cir-opt -emit-bytecode %s -o %t.bc
+// RUN: cir-opt %t.bc | FileCheck %s
+// RUN: not grep -a -q 'vtable_slot<' %t.bc
+
+// The class hierarchy table's attributes have their own bytecode encodings, so
+// a slot's function type is a reference to the type, not its printed form with
+// every record expanded. The values are asymmetric so that a transposed pair
+// of parameters shows.
+
+!s32i = !cir.int<s, 32>
+!rec_B = !cir.record<struct "B" {!cir.vptr}>
+module {
+  cir.class_info linkonce_odr @"class:_ZTS1B" {address_points = [#cir.vtable_address_point<bases = [@"class:_ZTS1B"], offset = 24, vtable_index = 1, address_point_index = 2, offset_to_top = -24, slots = [#cir.vtable_slot<kind = method, fn = @_ZN1B1fEv, fn_type = !cir.func<(!cir.ptr<!rec_B>) -> !s32i>>, #cir.vtable_slot<kind = deleting_dtor, fn = @_ZThn8_N1BD0Ev, fn_type = !cir.func<(!cir.ptr<!rec_B>)>, is_thunk = true, may_be_absent = true>, #cir.vtable_slot<kind = pure>]>], bases = [#cir.class_base<base = @"class:_ZTS1A", offset = 16, is_virtual = true>], record = !rec_B, type_id = "_ZTS1B"}
+}
+
+// CHECK: cir.class_info linkonce_odr @"class:_ZTS1B" {address_points = [#cir.vtable_address_point<bases = [@"class:_ZTS1B"], offset = 24, vtable_index = 1, address_point_index = 2, offset_to_top = -24, slots = [
+// CHECK-SAME: #cir.vtable_slot<kind = method, fn = @_ZN1B1fEv, fn_type = !cir.func<(!cir.ptr<!rec_B>) -> !s32i>>,
+// CHECK-SAME: #cir.vtable_slot<kind = deleting_dtor, fn = @_ZThn8_N1BD0Ev, fn_type = !cir.func<(!cir.ptr<!rec_B>)>, is_thunk = true, may_be_absent = true>,
+// CHECK-SAME: #cir.vtable_slot<kind = pure>]>],
+// CHECK-SAME: bases = [#cir.class_base<base = @"class:_ZTS1A", offset = 16, is_virtual = true>], record = !rec_B, type_id = "_ZTS1B"}

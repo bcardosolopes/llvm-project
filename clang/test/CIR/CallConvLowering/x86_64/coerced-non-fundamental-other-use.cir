@@ -1,0 +1,29 @@
+// RUN: cir-opt %s -cir-call-conv-lowering -o - \
+// RUN:   | cir-translate --cir-to-llvmir -o %t.ll
+// RUN: opt -passes=verify -disable-output %t.ll
+// RUN: FileCheck %s < %t.ll
+
+// A returned record coerced to an integer that is not a power of two (a
+// 3-byte record to `i24`) whose load has another user. The store of the
+// record keeps the record; only the return takes the coerced integer.
+
+!s8i = !cir.int<s, 8>
+!rec_C3 = !cir.record<struct "C3" {!s8i, !s8i, !s8i}>
+module attributes {cir.triple = "x86_64-unknown-linux-gnu",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  // CHECK-LABEL: define i24 @storeAndReturn(ptr noundef %0)
+  // CHECK: %[[L:.*]] = alloca %struct.C3
+  // CHECK: %[[V:.*]] = load %struct.C3, ptr %[[L]], align 1
+  // CHECK-NEXT: store %struct.C3 %[[V]], ptr %0, align 1
+  // CHECK: call void @llvm.memcpy.p0.p0.i64(ptr {{.*}}%[[T:.*]], ptr {{.*}}%[[L]], i64 3, i1 false)
+  // CHECK-NEXT: %[[R:.*]] = load i24, ptr %[[T]]
+  // CHECK-NEXT: ret i24 %[[R]]
+  cir.func @storeAndReturn(%arg0: !cir.ptr<!rec_C3>) -> !rec_C3 {
+    %0 = cir.alloca !rec_C3, !cir.ptr<!rec_C3>, ["l"] {alignment = 1 : i64}
+    %1 = cir.load %arg0 : !cir.ptr<!rec_C3>, !rec_C3
+    cir.store %1, %0 : !rec_C3, !cir.ptr<!rec_C3>
+    %2 = cir.load %0 : !cir.ptr<!rec_C3>, !rec_C3
+    cir.store %2, %arg0 : !rec_C3, !cir.ptr<!rec_C3>
+    cir.return %2 : !rec_C3
+  }
+}

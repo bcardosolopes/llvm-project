@@ -1,0 +1,44 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(mem2reg))' -o - | FileCheck %s --check-prefix=ALL
+// RUN: cir-opt %s -cir-mem2reg-max-aggregate-bytes=16 -pass-pipeline='builtin.module(cir.func(mem2reg))' -o - | FileCheck %s --check-prefix=LIMIT
+// RUN: cir-opt %s -cir-mem2reg-max-aggregate-bytes=16 -pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg))' -o - | FileCheck %s --check-prefix=SLIMIT
+//
+// A record slot that only copies touch is promotable: mem2reg turns the
+// copies into a whole load and a whole store of the record. With
+// -cir-mem2reg-max-aggregate-bytes, a record or array slot larger than the
+// limit stays in memory, as LLVM keeps aggregates; a small one is still
+// promoted.
+
+!s32i = !cir.int<s, 32>
+!rec_Small = !cir.record<struct "Small" {!s32i, !s32i}>
+!rec_Big = !cir.record<struct "Big" {!cir.array<!s32i x 1024>}>
+module {
+  // ALL-LABEL:   cir.func @big(
+  // ALL-NOT:       cir.alloca
+  // ALL:           cir.load %arg0 : !cir.ptr<!rec_Big>, !rec_Big
+  // LIMIT-LABEL: cir.func @big(
+  // LIMIT:         %[[T:.*]] = cir.alloca !rec_Big
+  // LIMIT:         cir.copy %arg0 to %[[T]]
+  // LIMIT:         cir.copy %[[T]] to %arg1
+  // SLIMIT-LABEL: cir.func @big(
+  // SLIMIT:         %[[T:.*]] = cir.alloca !rec_Big
+  // SLIMIT:         cir.copy %arg0 to %[[T]]
+  // SLIMIT:         cir.copy %[[T]] to %arg1
+  cir.func @big(%arg0: !cir.ptr<!rec_Big>, %arg1: !cir.ptr<!rec_Big>) {
+    %0 = cir.alloca !rec_Big, !cir.ptr<!rec_Big>, ["tmp"] {alignment = 4 : i64}
+    cir.copy %arg0 to %0 : !cir.ptr<!rec_Big>
+    cir.copy %0 to %arg1 : !cir.ptr<!rec_Big>
+    cir.return
+  }
+
+  // ALL-LABEL:   cir.func @small(
+  // ALL-NOT:       cir.alloca
+  // LIMIT-LABEL: cir.func @small(
+  // LIMIT-NOT:     cir.alloca
+  // LIMIT:         cir.load %arg0 : !cir.ptr<!rec_Small>, !rec_Small
+  cir.func @small(%arg0: !cir.ptr<!rec_Small>, %arg1: !cir.ptr<!rec_Small>) {
+    %0 = cir.alloca !rec_Small, !cir.ptr<!rec_Small>, ["tmp"] {alignment = 4 : i64}
+    cir.copy %arg0 to %0 : !cir.ptr<!rec_Small>
+    cir.copy %0 to %arg1 : !cir.ptr<!rec_Small>
+    cir.return
+  }
+}

@@ -821,6 +821,14 @@ func.func @atomicrmw_expected_int(%f32_ptr : !llvm.ptr, %f32 : f32) {
 
 // -----
 
+func.func @atomicrmw_expected_int_width(%ptr : !llvm.ptr, %i24 : i24) {
+  // expected-error@+1 {{expected LLVM IR integer type}}
+  %0 = llvm.atomicrmw add %ptr, %i24 monotonic : !llvm.ptr, i24
+  llvm.return
+}
+
+// -----
+
 func.func @cmpxchg_mismatched_value_operands(%ptr : !llvm.ptr, %i32 : i32, %i64 : i64) {
   // expected-error@+1 {{op failed to verify that operand #1 and operand #2 have the same type}}
   %0 = "llvm.cmpxchg"(%ptr, %i32, %i64) {success_ordering=2,failure_ordering=2} : (!llvm.ptr, i32, i64) -> !llvm.struct<(i32, i1)>
@@ -1527,6 +1535,16 @@ llvm.func @invalid_func_comdat() comdat(@foo) {
 
 // -----
 
+llvm.comdat @__llvm_comdat_missing {
+  llvm.comdat_selector @any any
+}
+// expected-error@below {{expected comdat symbol}}
+llvm.func @missing_comdat_selector() comdat(@__llvm_comdat_missing::@nope) {
+  llvm.return
+}
+
+// -----
+
 func.func @invalid_zext_target_size_equal(%arg: i32)  {
   // expected-error@+1 {{integer width of the output type is smaller or equal to the integer width of the input type}}
   %0 = llvm.zext %arg : i32 to i32
@@ -2064,4 +2082,18 @@ llvm.func @invalid_sincos_non_struct_return_type(%f: f32) -> () {
 llvm.func @invalid_sincos_gt_2_element_struct_return_type(%f: f32) -> () {
   // expected-error@+1 {{op expected result type to be an homogeneous struct with two elements matching the operand type}}
   llvm.intr.sincos(%f) : (f32) -> !llvm.struct<(f32, f32, f32)>
+}
+
+// -----
+
+// `!func_sanitize` is exactly two words, and the export path indexes both.
+// expected-error@+1 {{'llvm.func' op attribute 'func_sanitize' failed to satisfy constraint: i32 dense array attribute with exactly 2 elements}}
+llvm.func @func_sanitize_one_word() attributes {func_sanitize = array<i32: 5>}
+
+// -----
+
+llvm.func @type_test_integer_without_constant(%p: !llvm.ptr) -> i1 {
+  // expected-error@+1 {{'llvm.intr.type.test' op failed to verify that type_id is an integer exactly when constant_type_id is set}}
+  %0 = llvm.intr.type.test %p {type_id = 1234 : i64} : !llvm.ptr
+  llvm.return %0 : i1
 }

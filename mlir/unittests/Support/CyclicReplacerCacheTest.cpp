@@ -262,6 +262,8 @@ public:
 
     DenseMap<Graph::Node, int64_t> recMap;
     auto cycleBreaker = [&](Graph::Node inNode) -> std::optional<Graph::Node> {
+      if (canBreak && !canBreak(inNode))
+        return std::nullopt;
       auto [node, recId] = output.addRecursiveSelfNode(inNode);
       recMap[inNode] = recId;
       return node;
@@ -299,6 +301,9 @@ public:
 
     return output;
   }
+
+  /// The nodes that can break a cycle; all of them when unset.
+  std::function<bool(Graph::Node)> canBreak;
 
   /// Helper for serialization tests that allow putting comments in the
   /// serialized format. Every line that begins with a `;` is considered a
@@ -479,3 +484,26 @@ edges
 18: 9 14 17
 )"));
 }
+
+TEST_F(CachedCyclicReplacerGraphReplacement, testUnbreakableNodeOnThreeLoops) {
+  // Three loops through 0, which cannot break a cycle:
+  // 0 -> 1 -> 0
+  // 0 -> 2 -> 0
+  // 0 -> 3 -> 0
+  // Starting at 0, its second replacement breaks the first loop at 1 and
+  // then enters 2, which is not on the stack yet, and its third enters 3.
+  // So 0 is repeated three times before every loop is broken.
+  Graph input = {{{0, {1, 2, 3}}, {1, {0}}, {2, {0}}, {3, {0}}}};
+  canBreak = [](Graph::Node node) { return node != 0; };
+  PrunedGraph output = breakCycles(input);
+  ASSERT_FALSE(output.isCyclic()) << output.serialize();
+}
+
+#if GTEST_HAS_DEATH_TEST && !defined(NDEBUG)
+TEST_F(CachedCyclicReplacerGraphReplacement, testLoopThatNoNodeBreaks) {
+  // 0 -> 1 -> 0, and neither node can break a cycle.
+  Graph input = {{{0, {1}}, {1, {0}}}};
+  canBreak = [](Graph::Node) { return false; };
+  EXPECT_DEATH(breakCycles(input), "no element of its cycle breaks cycles");
+}
+#endif

@@ -1,0 +1,44 @@
+// RUN: cir-opt %s --verify-each -cir-flatten-cfg -o - | FileCheck %s
+//
+// FlattenCFG folds a branch on a constant that a block passes on, and
+// removes the block if it only forwards. The entry block stays even then:
+// the next block would become the entry and run first.
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func private @use(!s32i)
+  cir.global external @g = #cir.int<0> : !s32i
+
+  // A ternary in the module turns the fold on.
+  cir.func @ternary(%c: !cir.bool, %a: !s32i, %b: !s32i) -> !s32i {
+    %r = cir.ternary(%c, true {
+      cir.yield %a : !s32i
+    }, false {
+      cir.yield %b : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.return %r : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @entry_forwards() {
+  // CHECK-NEXT:    cir.br ^[[ELSE:bb[0-9]+]]
+  // CHECK-NEXT:  ^[[ELSE]]:
+  // CHECK-NEXT:    cir.return
+  // CHECK-NEXT:  }
+  cir.func @entry_forwards() {
+    %f = cir.const #cir.bool<false> : !cir.bool
+    cir.br ^merge(%f : !cir.bool)
+  ^val:
+    %p = cir.get_global @g : !cir.ptr<!s32i>
+    %v = cir.load %p : !cir.ptr<!s32i>, !s32i
+    %b = cir.cast int_to_bool %v : !s32i -> !cir.bool
+    cir.br ^merge(%b : !cir.bool)
+  ^merge(%m: !cir.bool):
+    cir.brcond %m ^then, ^else
+  ^then:
+    %one = cir.const #cir.int<1> : !s32i
+    cir.call @use(%one) : (!s32i) -> ()
+    cir.br ^else
+  ^else:
+    cir.return
+  }
+}

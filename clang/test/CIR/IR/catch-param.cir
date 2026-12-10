@@ -29,4 +29,25 @@ cir.func @catch_param_inside_catch() {
 // CHECK:   cir.return
 // CHECK: }
 
+// `cir.catch_param end` takes no exception pointer, so the result of the op
+// after it is not read as one.
+cir.func @catch_param_markers(%arg0: !cir.ptr<!void>) -> !s32i {
+  %0 = cir.catch_param begin %arg0 : !cir.ptr<!s32i>
+  cir.catch_param end
+  %1 = cir.const #cir.int<1> : !s32i
+  %2 = cir.catch_param get_exception_ptr %arg0 : !cir.ptr<!s32i>
+  cir.catch_param end
+  %3 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+  %4 = cir.binop(add, %1, %3) : !s32i
+  cir.return %4 : !s32i
+}
+
+// CHECK: cir.func @catch_param_markers(%[[PTR:.*]]: !cir.ptr<!void>) -> !s32i {
+// CHECK:   %{{.*}} = cir.catch_param begin %[[PTR]] : !cir.ptr<!s32i>
+// CHECK:   cir.catch_param end
+// CHECK:   %[[ONE:.*]] = cir.const #cir.int<1> : !s32i
+// CHECK:   %[[ADJ:.*]] = cir.catch_param get_exception_ptr %[[PTR]] : !cir.ptr<!s32i>
+// CHECK:   cir.catch_param end
+// CHECK:   %{{.*}} = cir.load %[[ADJ]] : !cir.ptr<!s32i>, !s32i
+
 }

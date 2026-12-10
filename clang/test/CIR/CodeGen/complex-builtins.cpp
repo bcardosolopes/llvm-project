@@ -19,8 +19,14 @@ void foo() {
 // LLVM: %[[COMPLEX_A:.*]] = alloca { i32, i32 }, i64 1, align 4
 // LLVM: %[[COMPLEX_B:.*]] = alloca { i32, i32 }, i64 1, align 4
 // LLVM: %[[COMPLEX_R:.*]] = alloca { i32, i32 }, i64 1, align 4
-// LLVM: %[[TMP_A:.*]] = load { i32, i32 }, ptr %[[COMPLEX_A]], align 4
-// LLVM: store { i32, i32 } %[[TMP_A]], ptr %[[COMPLEX_R]], align 4
+// LLVM: getelementptr inbounds nuw { i32, i32 }, ptr %[[COMPLEX_A]], i32 0, i32 0
+// LLVM: %[[TMP_A_RE:.*]] = load i32, ptr {{.*}}, align 4
+// LLVM: %[[TMP_A_IM:.*]] = load i32, ptr {{.*}}, align {{[0-9]+}}
+// LLVM: %[[TMP_A:.*]] = insertvalue { i32, i32 } {{.*}}, i32 %[[TMP_A_IM]], 1
+// LLVM: extractvalue { i32, i32 } %[[TMP_A]], 0
+// LLVM: getelementptr inbounds nuw { i32, i32 }, ptr %[[COMPLEX_R]], i32 0, i32 0
+// LLVM: store i32 {{.*}}, ptr {{.*}}, align 4
+// LLVM: store i32 {{.*}}, ptr {{.*}}, align {{[0-9]+}}
 
 // OGCG: %[[COMPLEX_A:.*]] = alloca { i32, i32 }, align 4
 // OGCG: %[[COMPLEX_B:.*]] = alloca { i32, i32 }, align 4
@@ -47,7 +53,10 @@ void foo2() {
 
 // LLVM: %[[COMPLEX:.*]] = alloca { double, double }, i64 1, align 8
 // LLVM: %[[INIT:.*]] = alloca double, i64 1, align 8
-// LLVM: %[[TMP:.*]] = load { double, double }, ptr %[[COMPLEX]], align 8
+// LLVM: getelementptr inbounds nuw { double, double }, ptr %[[COMPLEX]], i32 0, i32 0
+// LLVM: %[[TMP_RE:.*]] = load double, ptr {{.*}}, align 8
+// LLVM: %[[TMP_IM:.*]] = load double, ptr {{.*}}, align {{[0-9]+}}
+// LLVM: %[[TMP:.*]] = insertvalue { double, double } {{.*}}, double %[[TMP_IM]], 1
 // LLVM: %[[REAL:.*]] = extractvalue { double, double } %[[TMP]], 0
 // LLVM: store double %[[REAL]], ptr %[[INIT]], align 8
 
@@ -72,7 +81,10 @@ void foo3() {
 
 // LLVM: %[[COMPLEX:.*]] = alloca { double, double }, i64 1, align 8
 // LLVM: %[[INIT:.*]] = alloca double, i64 1, align 8
-// LLVM: %[[TMP:.*]] = load { double, double }, ptr %[[COMPLEX]], align 8
+// LLVM: getelementptr inbounds nuw { double, double }, ptr %[[COMPLEX]], i32 0, i32 0
+// LLVM: %[[TMP_RE:.*]] = load double, ptr {{.*}}, align 8
+// LLVM: %[[TMP_IM:.*]] = load double, ptr {{.*}}, align {{[0-9]+}}
+// LLVM: %[[TMP:.*]] = insertvalue { double, double } {{.*}}, double %[[TMP_IM]], 1
 // LLVM: %[[IMAG:.*]] = extractvalue { double, double } %[[TMP]], 1
 // LLVM: store double %[[IMAG]], ptr %[[INIT]], align 8
 
@@ -100,13 +112,19 @@ void foo4() {
 
 // LLVM: %[[COMPLEX:.*]] = alloca { float, float }, i64 1, align 4
 // LLVM: %[[RESULT:.*]] = alloca { float, float }, i64 1, align 4
-// LLVM: %[[TMP:.*]] = load { float, float }, ptr %[[COMPLEX]], align 4
+// LLVM: getelementptr inbounds nuw { float, float }, ptr %[[COMPLEX]], i32 0, i32 0
+// LLVM: %[[TMP_RE:.*]] = load float, ptr {{.*}}, align 4
+// LLVM: %[[TMP_IM:.*]] = load float, ptr {{.*}}, align {{[0-9]+}}
+// LLVM: %[[TMP:.*]] = insertvalue { float, float } {{.*}}, float %[[TMP_IM]], 1
 // LLVM: %[[REAL:.*]] = extractvalue { float, float } %[[TMP]], 0
 // LLVM: %[[IMAG:.*]] = extractvalue { float, float } %[[TMP]], 1
 // LLVM: %[[IMAG_MINUS:.*]] = fneg float %[[IMAG]]
 // LLVM: %[[RESULT_TMP:.*]] = insertvalue { float, float } {{.*}}, float %[[REAL]], 0
 // LLVM: %[[RESULT_VAL:.*]] = insertvalue { float, float } %[[RESULT_TMP]], float %[[IMAG_MINUS]], 1
-// LLVM: store { float, float } %[[RESULT_VAL]], ptr %[[RESULT]], align 4
+// LLVM: extractvalue { float, float } %[[RESULT_VAL]], 0
+// LLVM: getelementptr inbounds nuw { float, float }, ptr %[[RESULT]], i32 0, i32 0
+// LLVM: store float {{.*}}, ptr {{.*}}, align 4
+// LLVM: store float {{.*}}, ptr {{.*}}, align {{[0-9]+}}
 
 // OGCG: %[[COMPLEX:.*]] = alloca { float, float }, align 4
 // OGCG: %[[RESULT:.*]] = alloca { float, float }, align 4

@@ -1,0 +1,34 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir-structured-ipsccp)' -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: sed -e '/cir.debug/d' -e '/#cir.poison/d' %t.g.cir | cir-opt -o %t.g.stripped
+// RUN: sed -e '/cir.debug/d' %s \
+// RUN:   | cir-opt -pass-pipeline='builtin.module(cir-structured-ipsccp)' -o %t.n.cir
+// RUN: diff %t.g.stripped %t.n.cir
+//
+// A debug value directly in a switch body, beside its cases, has no control
+// flow: the switch stays flat for ipsccp and for the region-branch model of
+// cir.case, so -g makes the same code.
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func private @use(!s32i)
+
+  // A debug value directly in a switch body (beside its cases) does not make
+  // the switch unmodeled: ipsccp still folds the function.
+  // CHECK-LABEL: cir.func @flat_switch(
+  // CHECK-NOT:     cir.binop
+  // CHECK:         cir.return
+  cir.func @flat_switch(%arg0: !s32i, %arg1: !s32i) -> !s32i {
+    %c = cir.const #cir.int<1> : !s32i
+    cir.switch (%arg0 : !s32i) {
+      cir.debug.value %arg1 {varInfo = "y"} : !s32i
+      cir.case (equal, [#cir.int<1> : !s32i]) {
+        cir.call @use(%arg1) : (!s32i) -> ()
+        cir.break
+      }
+      cir.yield
+    }
+    %r = cir.binop(add, %c, %c) nsw : !s32i
+    cir.return %r : !s32i
+  }
+}

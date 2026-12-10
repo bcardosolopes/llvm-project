@@ -1,0 +1,59 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-sroa))' -o - | FileCheck %s
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-sroa,cir-structured-mem2reg))' -o - | FileCheck %s --check-prefix=MEM2REG
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-sroa{refuse-unsplit-copies=false whole-copy-slices=false}))' -o - | FileCheck %s
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-sroa{refuse-unsplit-copies=false whole-copy-slices=false},cir-structured-mem2reg))' -o - | FileCheck %s --check-prefix=MEM2REG
+//
+// The last two runs turn the copy rules of cir-sroa off; every copy here
+// splits with the rules on or off, so both give the same output.
+//
+// A split copy moves a `bool` member as its byte. A copy moves bytes, so a
+// `bool` that holds 0x11, as memset, fread or JNI can leave one, keeps it.
+// Copied as a `bool`, the member's slot would be promoted, and a `!cir.bool`
+// load or store would make that byte 1.
+
+!s32i = !cir.int<s, 32>
+!rec_B = !cir.record<struct "B" {!cir.array<!cir.bool x 4>, !s32i}>
+!s8i = !cir.int<s, 8>
+!s16i = !cir.int<s, 16>
+!rec_C = !cir.record<struct "C" {!cir.bool, !s8i, !s16i, !s32i}>
+module {
+  // CHECK-LABEL: cir.func @boolArray(
+  // CHECK-NOT:     cir.copy {{.*}} : !cir.ptr<!cir.bool>
+  // CHECK:         %[[S:.*]] = cir.cast bitcast %{{.*}} : !cir.ptr<!cir.bool> -> !cir.ptr<!u8i>
+  // CHECK-NEXT:    %[[D:.*]] = cir.cast bitcast %{{.*}} : !cir.ptr<!cir.bool> -> !cir.ptr<!u8i>
+  // CHECK-NEXT:    %[[V:.*]] = cir.load align(4) %[[S]] : !cir.ptr<!u8i>, !u8i
+  // CHECK-NEXT:    cir.store align(4) %[[V]], %[[D]] : !u8i, !cir.ptr<!u8i>
+  // CHECK-NOT:     cir.copy {{.*}} : !cir.ptr<!cir.bool>
+  // CHECK:         cir.return
+  // MEM2REG-LABEL: cir.func @boolArray(
+  // MEM2REG-NOT:     : !cir.ptr<!cir.bool>, !cir.bool
+  // MEM2REG-NOT:     : !cir.bool, !cir.ptr<!cir.bool>
+  // MEM2REG:         cir.return
+  cir.func @boolArray(%src: !cir.ptr<!rec_B>, %dst: !cir.ptr<!rec_B>, %x: !s32i) {
+    %0 = cir.alloca !rec_B, !cir.ptr<!rec_B>, ["l"] {alignment = 4 : i64}
+    cir.copy %src to %0 : !cir.ptr<!rec_B>
+    %1 = cir.get_member %0[1] {name = "k"} : !cir.ptr<!rec_B> -> !cir.ptr<!s32i>
+    cir.store %x, %1 : !s32i, !cir.ptr<!s32i>
+    cir.copy %0 to %dst : !cir.ptr<!rec_B>
+    cir.return
+  }
+
+  // A `bool` member of a record with no gap moves as its byte too.
+  // CHECK-LABEL: cir.func @boolMember(
+  // CHECK-NOT:     cir.copy {{.*}} : !cir.ptr<!cir.bool>
+  // CHECK:         cir.load {{.*}} : !cir.ptr<!u8i>, !u8i
+  // CHECK:         cir.store {{.*}} : !u8i, !cir.ptr<!u8i>
+  // CHECK-NOT:     cir.copy {{.*}} : !cir.ptr<!cir.bool>
+  // CHECK:         cir.return
+  // MEM2REG-LABEL: cir.func @boolMember(
+  // MEM2REG-NOT:     : !cir.ptr<!cir.bool>, !cir.bool
+  // MEM2REG:         cir.return
+  cir.func @boolMember(%src: !cir.ptr<!rec_C>, %dst: !cir.ptr<!rec_C>, %x: !s32i) {
+    %0 = cir.alloca !rec_C, !cir.ptr<!rec_C>, ["l"] {alignment = 4 : i64}
+    cir.copy %src to %0 : !cir.ptr<!rec_C>
+    %1 = cir.get_member %0[3] {name = "k"} : !cir.ptr<!rec_C> -> !cir.ptr<!s32i>
+    cir.store %x, %1 : !s32i, !cir.ptr<!s32i>
+    cir.copy %0 to %dst : !cir.ptr<!rec_C>
+    cir.return
+  }
+}

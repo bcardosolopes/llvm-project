@@ -18,13 +18,31 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/Interfaces/FoldInterfaces.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/Compiler.h"
 #include "llvm/Support/ErrorHandling.h"
+#if LLVM_ADDRESS_SANITIZER_BUILD
+#include <sanitizer/lsan_interface.h>
+#endif
+#include <cstdlib>
+#include <mutex>
+#include <vector>
+#if __has_include(<execinfo.h>)
+#include <execinfo.h>
+#define MLIR_NOFREE_HAVE_BACKTRACE 1
+#endif
 #include <numeric>
 #include <optional>
 
 using namespace mlir;
+
+namespace mlir {
+Block *destroyedOpBlock();
+std::mutex &destroyTraceMutex();
+llvm::DenseMap<Operation *, std::vector<void *>> &destroyTraces();
+} // namespace mlir
 
 //===----------------------------------------------------------------------===//
 // Operation
@@ -206,12 +224,61 @@ Operation::~Operation() {
 
 /// Destroy this operation or one of its subclasses.
 void Operation::destroy() {
+  if (auto hook = destroyHook.load(std::memory_order_relaxed))
+    hook(this);
   // Operations may have additional prefixed allocation, which needs to be
   // accounted for here when computing the address to free.
   char *rawMem = reinterpret_cast<char *>(this) -
                  llvm::alignTo(prefixAllocSize(), alignof(Operation));
   this->~Operation();
+  // MLIR_NOFREE: a destroyed operation's memory is never reused, so a
+  // pass that reads one finds it as it was left (its block a sentinel that
+  // holds nothing) rather than whatever took its place: a debugging aid for
+  // use after free.
+  static const bool noFree = getenv("MLIR_NOFREE");
+  if (noFree) {
+    block = destroyedOpBlock();
+    // MLIR_NOFREE_TRACE: where each operation was destroyed (return
+    // addresses), for a check that finds one kept after its erase.
+    static const bool trace = getenv("MLIR_NOFREE_TRACE");
+#ifdef MLIR_NOFREE_HAVE_BACKTRACE
+    if (trace) {
+      void *frames[24];
+      int n = backtrace(frames, 24);
+      std::lock_guard<std::mutex> lock(destroyTraceMutex());
+      destroyTraces()[this].assign(frames, frames + n);
+    }
+#else
+    (void)trace;
+#endif
+#if LLVM_ADDRESS_SANITIZER_BUILD
+    // Kept on purpose: not a leak to LeakSanitizer.
+    __lsan_ignore_object(rawMem);
+#endif
+    return;
+  }
   free(rawMem);
+}
+
+std::atomic<void (*)(Operation *)> Operation::destroyHook{nullptr};
+std::atomic<void (*)(void *)> BlockArgument::destroyHook{nullptr};
+
+/// With MLIR_NOFREE, a destroyed operation keeps its memory and this
+/// block (which holds nothing) as its block, so that a debugging check can
+/// tell it from one not inserted yet. Declared where it is used.
+Block *mlir::destroyedOpBlock() {
+  static Block *sentinel = new Block();
+  return sentinel;
+}
+
+std::mutex &mlir::destroyTraceMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+llvm::DenseMap<Operation *, std::vector<void *>> &mlir::destroyTraces() {
+  static auto *traces = new llvm::DenseMap<Operation *, std::vector<void *>>();
+  return *traces;
 }
 
 /// Return true if this operation is a proper ancestor of the `other`

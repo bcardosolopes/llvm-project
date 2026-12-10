@@ -1,0 +1,125 @@
+// RUN: cir-opt %s --cir-loop-opt='transforms=interchange remarks=true' \
+// RUN:   -o /dev/null 2>&1 | FileCheck %s --check-prefix=MARKED --allow-empty
+// RUN: sed 's/ tls_init @/ @/' %s \
+// RUN:   | cir-opt --cir-loop-opt='transforms=interchange remarks=true' \
+// RUN:     -o /dev/null 2>&1 | FileCheck %s --check-prefix=TWIN
+
+// The ClangIR of a loop nest after the structured inliner and the `bounds`
+// transform, before LoweringPrepare: the bound of the inner loop names a
+// thread_local with a dynamic initializer through an access marked
+// `tls_init`. The interchange takes only operations that compute the bound
+// and run nothing; the marked access stands for the initializer, so the nest
+// is not a candidate. Without the mark (the second run), it is a candidate,
+// which a dependence then stops.
+
+// MARKED-NOT: interchange
+// TWIN: not interchanged: a dependence that interchange may reverse
+
+!s32i = !cir.int<s, 32>
+!s8i = !cir.int<s, 8>
+!u64i = !cir.int<u, 64>
+!void = !cir.void
+#fn_attr = #cir<extra({"min-legal-vector-width" = "0", "no-trapping-math" = "true", "stack-protector-buffer-size" = "8", "target-cpu" = "x86-64", "target-features" = "+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87", "tune-cpu" = "generic", uwtable = #cir.uwtable<async>})>
+#fn_attr1 = #cir<extra({"min-legal-vector-width" = "0", mustprogress, "no-trapping-math" = "true", "stack-protector-buffer-size" = "8", "target-cpu" = "x86-64", "target-features" = "+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87", "tune-cpu" = "generic", uwtable = #cir.uwtable<async>})>
+#fn_attr2 = #cir<extra({"no-trapping-math" = "true", "stack-protector-buffer-size" = "8", "target-cpu" = "x86-64", "target-features" = "+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87", "tune-cpu" = "generic"})>
+#fn_attr3 = #cir<extra({"no-trapping-math" = "true", "stack-protector-buffer-size" = "8", "target-cpu" = "x86-64", "target-features" = "+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87", "tune-cpu" = "generic", uwtable = #cir.uwtable<async>})>
+#fn_attr4 = #cir<extra({"min-legal-vector-width" = "0", mustprogress, "no-trapping-math" = "true", norecurse, "stack-protector-buffer-size" = "8", "target-cpu" = "x86-64", "target-features" = "+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87", "tune-cpu" = "generic", uwtable = #cir.uwtable<async>})>
+#tbaa_scalar = #cir.tbaa_scalar<id = "float", type = !cir.float>
+#tbaa_scalar1 = #cir.tbaa_scalar<id = "int", type = !s32i>
+#tbaa_scalar2 = #cir.tbaa_scalar<id = "any pointer", type = !cir.ptr<!void>>
+#tbaa_scalar3 = #cir.tbaa_scalar<id = "p1 float", type = !cir.ptr<!cir.array<!cir.array<!cir.float x 32> x 32>>, parent = #tbaa_scalar2>
+#tbaa_scalar4 = #cir.tbaa_scalar<id = "any p2 pointer", type = !cir.ptr<!void>, parent = #tbaa_scalar2>
+#tbaa_scalar5 = #cir.tbaa_scalar<id = "p2 omnipotent char", type = !cir.ptr<!cir.ptr<!s8i>>, parent = #tbaa_scalar4>
+module attributes {cir.default_internal_func_attrs = #fn_attr, cir.emit_errno_tbaa, cir.ident = "clang version 22.1.0-rc3", cir.lang = #cir.lang<cxx>, cir.llvm_datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128", cir.module_asm = [], cir.opt_info = #cir.opt_info<level = 2, size = 0>, cir.pic_level = 2 : i64, cir.pie_level = 2 : i64, cir.sob = #cir.signed_overflow_behavior<undefined>, cir.stage = "cir-prepare", cir.triple = "x86_64-unknown-linux-gnu", cir.type_size_info = #cir.type_size_info<char = 8, int = 32, size_t = 64>, cir.uwtable = #cir.uwtable<async>, cir.wchar_size = 4 : i64, dlti.dl_spec = #dlti.dl_spec<!llvm.ptr<270> = dense<32> : vector<4xi64>, !llvm.ptr<271> = dense<32> : vector<4xi64>, !llvm.ptr<272> = dense<64> : vector<4xi64>, i64 = dense<64> : vector<2xi64>, i128 = dense<128> : vector<2xi64>, f80 = dense<128> : vector<2xi64>, !llvm.ptr = dense<64> : vector<4xi64>, i1 = dense<8> : vector<2xi64>, i8 = dense<8> : vector<2xi64>, i16 = dense<16> : vector<2xi64>, i32 = dense<32> : vector<2xi64>, f16 = dense<16> : vector<2xi64>, f64 = dense<64> : vector<2xi64>, f128 = dense<128> : vector<2xi64>, "dlti.endianness" = "little", "dlti.mangling_mode" = "e", "dlti.legal_int_widths" = array<i32: 8, 16, 32, 64>, "dlti.stack_alignment" = 128 : i64>} {
+  cir.global "private"  constant cir_private dso_local  @".str" = #cir.const_array<"tn init ran\0A\00" : !cir.array<!s8i x 13>> : !cir.array<!s8i x 13> {alignment = 1 : i64, unnamed_addr}
+  cir.global  external tls_dyn dso_local  @tn = ctor : !s32i {
+    %0 = cir.get_global thread_local @tn : !cir.ptr<!s32i>
+    %1 = cir.call @_Z1gv() : () -> !s32i
+    cir.store align(4) %1, %0 : !s32i, !cir.ptr<!s32i> tbaa(#tbaa_scalar1)
+  } {alignment = 4 : i64, cir.global_init_order = 0 : i32}
+  cir.global  external dso_local  @m = #cir.zero : !cir.array<!cir.array<!cir.float x 32> x 32> {alignment = 16 : i64}
+  cir.global "private"  constant cir_private dso_local  @".str.1" = #cir.const_array<"done\0A\00" : !cir.array<!s8i x 6>> : !cir.array<!s8i x 6> {alignment = 1 : i64, unnamed_addr}
+  cir.func dso_local @_Z1gv() -> !s32i extra(#fn_attr1) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["__retval", return_slot] {alignment = 4 : i64}
+    %1 = cir.get_global @".str" : !cir.ptr<!cir.array<!s8i x 13>>
+    %2 = cir.cast array_to_ptrdecay %1 : !cir.ptr<!cir.array<!s8i x 13>> -> !cir.ptr<!s8i>
+    %3 = cir.call @printf(%2) : (!cir.ptr<!s8i>) -> !s32i
+    %4 = cir.const #cir.int<32> : !s32i
+    cir.store %4, %0 : !s32i, !cir.ptr<!s32i> tbaa(#tbaa_scalar1)
+    %5 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %5 : !s32i
+  }
+  cir.func private @printf(!cir.ptr<!s8i>, ...) -> !s32i extra(#fn_attr2) attributes {cir.extern_c}
+  cir.func comdat weak_odr private hidden @_ZTW2tn() -> !cir.ptr<!s32i> extra(#fn_attr3) {
+    %0 = cir.get_global thread_local tls_init @tn : !cir.ptr<!s32i>
+    cir.return %0 : !cir.ptr<!s32i>
+  }
+  cir.func no_inline dso_local @_Z5scaleRA32_A32_ffi(%arg0: !cir.ptr<!cir.array<!cir.array<!cir.float x 32> x 32>> {cir.align = 4 : i64, cir.callsite_nonnull, cir.dereferenceable = 4096 : i64, cir.nonnull}, %arg1: !cir.float, %arg2: !s32i) extra(#fn_attr1) {
+    %0 = cir.alloca !cir.ptr<!cir.array<!cir.array<!cir.float x 32> x 32>>, !cir.ptr<!cir.ptr<!cir.array<!cir.array<!cir.float x 32> x 32>>>, ["m", init, const] {alignment = 8 : i64}
+    %1 = cir.alloca !cir.float, !cir.ptr<!cir.float>, ["k", init] {alignment = 4 : i64}
+    %2 = cir.alloca !s32i, !cir.ptr<!s32i>, ["n", init] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !cir.ptr<!cir.array<!cir.array<!cir.float x 32> x 32>>, !cir.ptr<!cir.ptr<!cir.array<!cir.array<!cir.float x 32> x 32>>> tbaa(#tbaa_scalar3)
+    cir.store %arg1, %1 : !cir.float, !cir.ptr<!cir.float> tbaa(#tbaa_scalar)
+    cir.store %arg2, %2 : !s32i, !cir.ptr<!s32i> tbaa(#tbaa_scalar1)
+    cir.scope {
+      %3 = cir.alloca !s32i, !cir.ptr<!s32i>, ["j", init] {alignment = 4 : i64}
+      cir.lifetime.start %3 : !cir.ptr<!s32i>
+      %4 = cir.const #cir.int<0> : !s32i
+      cir.store align(4) %4, %3 : !s32i, !cir.ptr<!s32i> tbaa(#tbaa_scalar1)
+      %5 = cir.load align(4) %2 : !cir.ptr<!s32i>, !s32i tbaa(#tbaa_scalar1)
+      cir.for : cond {
+        %6 = cir.load align(4) %3 : !cir.ptr<!s32i>, !s32i tbaa(#tbaa_scalar1)
+        %7 = cir.cmp(lt, %6, %5) : !s32i, !cir.bool
+        cir.condition(%7)
+      } body {
+        cir.scope {
+          cir.scope {
+            %6 = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+            cir.lifetime.start %6 : !cir.ptr<!s32i>
+            %7 = cir.const #cir.int<0> : !s32i
+            cir.store align(4) %7, %6 : !s32i, !cir.ptr<!s32i> tbaa(#tbaa_scalar1)
+            %8 = cir.get_global thread_local tls_init @tn : !cir.ptr<!s32i>
+            %9 = cir.cast ptr_to_int %8 : !cir.ptr<!s32i> -> !u64i
+            %10 = cir.const #cir.int<31> : !u64i
+            %11 = cir.binop(and, %9, %10) : !u64i
+            %12 = cir.cast integral %11 : !u64i -> !s32i
+            cir.for : cond {
+              %13 = cir.load align(4) %6 : !cir.ptr<!s32i>, !s32i tbaa(#tbaa_scalar1)
+              %14 = cir.cmp(lt, %13, %12) : !s32i, !cir.bool
+              cir.condition(%14)
+            } body {
+              cir.scope {
+                %13 = cir.load align(4) %1 : !cir.ptr<!cir.float>, !cir.float tbaa(#tbaa_scalar)
+                %14 = cir.load align(4) %3 : !cir.ptr<!s32i>, !s32i tbaa(#tbaa_scalar1)
+                %15 = cir.load align(4) %6 : !cir.ptr<!s32i>, !s32i tbaa(#tbaa_scalar1)
+                %16 = cir.load %0 : !cir.ptr<!cir.ptr<!cir.array<!cir.array<!cir.float x 32> x 32>>>, !cir.ptr<!cir.array<!cir.array<!cir.float x 32> x 32>> {cir.nonnull, cir.ref_align = 4 : i64} tbaa(#tbaa_scalar3)
+                %17 = cir.get_element %16[%15 : !s32i] : !cir.ptr<!cir.array<!cir.array<!cir.float x 32> x 32>> -> !cir.ptr<!cir.array<!cir.float x 32>>
+                %18 = cir.get_element %17[%14 : !s32i] : !cir.ptr<!cir.array<!cir.float x 32>> -> !cir.ptr<!cir.float>
+                %19 = cir.load align(4) %18 : !cir.ptr<!cir.float>, !cir.float tbaa(#tbaa_scalar)
+                %20 = cir.binop(mul, %19, %13) : !cir.float
+                cir.store align(4) %20, %18 : !cir.float, !cir.ptr<!cir.float> tbaa(#tbaa_scalar)
+              }
+              cir.yield
+            } step {
+              %13 = cir.load align(4) %6 : !cir.ptr<!s32i>, !s32i tbaa(#tbaa_scalar1)
+              %14 = cir.unary(inc, %13) nsw : !s32i, !s32i
+              cir.store align(4) %14, %6 : !s32i, !cir.ptr<!s32i> tbaa(#tbaa_scalar1)
+              cir.yield
+            } {loopHint = {mustprogress = true}}
+            cir.lifetime.end %6 : !cir.ptr<!s32i>
+          }
+        }
+        cir.yield
+      } step {
+        %6 = cir.load align(4) %3 : !cir.ptr<!s32i>, !s32i tbaa(#tbaa_scalar1)
+        %7 = cir.unary(inc, %6) nsw : !s32i, !s32i
+        cir.store align(4) %7, %3 : !s32i, !cir.ptr<!s32i> tbaa(#tbaa_scalar1)
+        cir.yield
+      } {loopHint = {mustprogress = true}}
+      cir.lifetime.end %3 : !cir.ptr<!s32i>
+    }
+    cir.return
+  }
+}
+
+

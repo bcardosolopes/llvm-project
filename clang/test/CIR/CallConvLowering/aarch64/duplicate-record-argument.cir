@@ -1,0 +1,26 @@
+// RUN: cir-opt %s --cir-call-conv-lowering -o - | FileCheck %s
+//
+// A call that takes one loaded record twice. Call-conv lowering passes it
+// from the load's address and then erases the dead load; it used to erase
+// it once per operand, and the second erase touched freed memory.
+
+!s64i = !cir.int<s, 64>
+!rec_Big = !cir.record<struct "Big" {!s64i, !s64i, !s64i}>
+
+module @"test" attributes {
+  cir.lang = #cir.lang<cxx>,
+  cir.sob = #cir.signed_overflow_behavior<undefined>,
+  cir.triple = "aarch64-unknown-linux-android29",
+  dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">
+} {
+  cir.func private @use2(!rec_Big, !rec_Big)
+
+  // CHECK-LABEL: cir.func @twice(
+  // CHECK: cir.call @use2(
+  // CHECK: cir.return
+  cir.func @twice(%arg0: !cir.ptr<!rec_Big>) {
+    %0 = cir.load %arg0 : !cir.ptr<!rec_Big>, !rec_Big
+    cir.call @use2(%0, %0) : (!rec_Big, !rec_Big) -> ()
+    cir.return
+  }
+}

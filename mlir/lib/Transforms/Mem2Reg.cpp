@@ -140,13 +140,15 @@ private:
   /// Computes in which blocks the value stored in the slot is actually used,
   /// meaning blocks leading to a load. This method uses `definingBlocks`, the
   /// set of blocks containing a store to the slot (defining the value of the
-  /// slot).
+  /// slot), and `userToBlockingUses`, every operation the promotion rewrites.
   SmallPtrSet<Block *, 16>
-  computeSlotLiveIn(SmallPtrSetImpl<Block *> &definingBlocks);
+  computeSlotLiveIn(SmallPtrSetImpl<Block *> &definingBlocks,
+                    const BlockingUsesMap &userToBlockingUses);
 
   /// Computes the points in which multiple re-definitions of the slot's value
   /// (stores) may conflict.
-  void computeMergePoints(SmallPtrSetImpl<Block *> &mergePoints);
+  void computeMergePoints(SmallPtrSetImpl<Block *> &mergePoints,
+                          const BlockingUsesMap &userToBlockingUses);
 
   /// Ensures predecessors of merge points can properly provide their current
   /// definition of the value stored in the slot to the merge point. This can
@@ -208,7 +210,10 @@ private:
   /// Contains the reaching definition at this operation. Reaching definitions
   /// are only computed for promotable memory operations with blocking uses.
   DenseMap<PromotableMemOpInterface, Value> reachingDefs;
-  DenseMap<PromotableMemOpInterface, Value> replacedValuesMap;
+  /// The memory operations of each block that use the slot (the users in
+  /// `info.userToBlockingUses` that are PromotableMemOpInterface), in the
+  /// block's order: only they can read or define the slot.
+  DenseMap<Block *, SmallVector<PromotableMemOpInterface>> memOpsByBlock;
   DominanceInfo &dominance;
   const DataLayout &dataLayout;
   MemorySlotPromotionInfo info;
@@ -332,7 +337,8 @@ LogicalResult MemorySlotPromotionAnalyzer::computeBlockingUses(
 }
 
 SmallPtrSet<Block *, 16> MemorySlotPromotionAnalyzer::computeSlotLiveIn(
-    SmallPtrSetImpl<Block *> &definingBlocks) {
+    SmallPtrSetImpl<Block *> &definingBlocks,
+    const BlockingUsesMap &userToBlockingUses) {
   SmallPtrSet<Block *, 16> liveIn;
 
   // The worklist contains blocks in which it is known that the slot value is
@@ -343,8 +349,14 @@ SmallPtrSet<Block *, 16> MemorySlotPromotionAnalyzer::computeSlotLiveIn(
   // Blocks with a load before any other store to the slot are the starting
   // points of the analysis. The slot value is definitely live-in in those
   // blocks.
+  //
+  // The blocks are those of every operation the promotion rewrites: the
+  // direct users of the slot, and the users reached through the no-op pointer
+  // operations that forward their uses (a zero-index GEP, a bitcast), whose
+  // memory operations read and define the slot too -- a memcpy whose
+  // destination is a GEP of the slot is a definition of it.
   SmallPtrSet<Block *, 16> visited;
-  for (Operation *user : slot.ptr.getUsers()) {
+  for (auto &[user, blockingUses] : userToBlockingUses) {
     if (!visited.insert(user->getBlock()).second)
       continue;
 
@@ -389,21 +401,29 @@ SmallPtrSet<Block *, 16> MemorySlotPromotionAnalyzer::computeSlotLiveIn(
 
 using IDFCalculator = llvm::IDFCalculatorBase<Block, false>;
 void MemorySlotPromotionAnalyzer::computeMergePoints(
-    SmallPtrSetImpl<Block *> &mergePoints) {
+    SmallPtrSetImpl<Block *> &mergePoints,
+    const BlockingUsesMap &userToBlockingUses) {
   if (slot.ptr.getParentRegion()->hasOneBlock())
     return;
 
   IDFCalculator idfCalculator(dominance.getDomTree(slot.ptr.getParentRegion()));
 
+  // The blocks of the memory operations the promotion rewrites that store to
+  // the slot. They include those reached through the no-op pointer operations
+  // that forward their uses: the promotion counts a memcpy into a zero-index
+  // GEP of the slot as a definition, so its block must be a defining block
+  // here too, or a load after the join would read the definition from before
+  // the branch.
   SmallPtrSet<Block *, 16> definingBlocks;
-  for (Operation *user : slot.ptr.getUsers())
-    if (auto storeOp = dyn_cast<PromotableMemOpInterface>(user))
-      if (storeOp.storesTo(slot))
+  for (auto &[user, blockingUses] : userToBlockingUses)
+    if (auto memOp = dyn_cast<PromotableMemOpInterface>(user))
+      if (memOp.storesTo(slot))
         definingBlocks.insert(user->getBlock());
 
   idfCalculator.setDefiningBlocks(definingBlocks);
 
-  SmallPtrSet<Block *, 16> liveIn = computeSlotLiveIn(definingBlocks);
+  SmallPtrSet<Block *, 16> liveIn =
+      computeSlotLiveIn(definingBlocks, userToBlockingUses);
   idfCalculator.setLiveInBlocks(liveIn);
 
   SmallVector<Block *> mergePointsVec;
@@ -436,7 +456,7 @@ MemorySlotPromotionAnalyzer::computeInfo() {
   // Then, compute blocks in which two or more definitions of the allocated
   // variable may conflict. These blocks will need a new block argument to
   // accommodate this.
-  computeMergePoints(info.mergePoints);
+  computeMergePoints(info.mergePoints, info.userToBlockingUses);
 
   // The slot can be promoted if the block arguments to be created can
   // actually be populated with values, which may not be possible depending
@@ -449,22 +469,34 @@ MemorySlotPromotionAnalyzer::computeInfo() {
 
 Value MemorySlotPromoter::computeReachingDefInBlock(Block *block,
                                                     Value reachingDef) {
-  SmallVector<Operation *> blockOps;
+  // Only the slot's users can store to it. An operation that stores to the
+  // slot takes the slot's address as an operand, or reaches it through
+  // forwarding operations (all-zero GEPs and casts, which `storesTo` looks
+  // through), and every use of a forwarding operation is a blocking use, so
+  // the operation is a key of `userToBlockingUses` too. So the block's walk
+  // visits the slot's memory operations, in the block's order, and not every
+  // operation of the block, which made a slot cost its whole block (a
+  // function of one huge block, such as an unrolled sorting network, then
+  // costs its slots times its size).
+#ifdef EXPENSIVE_CHECKS
   for (Operation &op : block->getOperations())
-    blockOps.push_back(&op);
-  for (Operation *op : blockOps) {
-    if (auto memOp = dyn_cast<PromotableMemOpInterface>(op)) {
-      if (info.userToBlockingUses.contains(memOp))
-        reachingDefs.insert({memOp, reachingDef});
+    if (auto memOp = dyn_cast<PromotableMemOpInterface>(op))
+      assert(
+          (info.userToBlockingUses.contains(memOp) || !memOp.storesTo(slot)) &&
+          "an operation that stores to the slot must use it");
+#endif
+  auto it = memOpsByBlock.find(block);
+  if (it == memOpsByBlock.end())
+    return reachingDef;
+  for (PromotableMemOpInterface memOp : it->second) {
+    reachingDefs.insert({memOp, reachingDef});
 
-      if (memOp.storesTo(slot)) {
-        builder.setInsertionPointAfter(memOp);
-        Value stored = memOp.getStored(slot, builder, reachingDef, dataLayout);
-        assert(stored && "a memory operation storing to a slot must provide a "
-                         "new definition of the slot");
-        reachingDef = stored;
-        replacedValuesMap[memOp] = stored;
-      }
+    if (memOp.storesTo(slot)) {
+      builder.setInsertionPointAfter(memOp);
+      Value stored = memOp.getStored(slot, builder, reachingDef, dataLayout);
+      assert(stored && "a memory operation storing to a slot must provide a "
+                       "new definition of the slot");
+      reachingDef = stored;
     }
   }
 
@@ -474,6 +506,18 @@ Value MemorySlotPromoter::computeReachingDefInBlock(Block *block,
 void MemorySlotPromoter::computeReachingDefInRegion(Region *region,
                                                     Value reachingDef) {
   assert(reachingDef && "expected an initial reaching def to be provided");
+  // The slot's memory operations by block, each block's in its order. They
+  // are listed before the walk makes anything (merge points' arguments and
+  // stored values), so the order compares only operations already there.
+  memOpsByBlock.clear();
+  for (auto &[user, blockingUses] : info.userToBlockingUses)
+    if (auto memOp = dyn_cast<PromotableMemOpInterface>(user))
+      memOpsByBlock[user->getBlock()].push_back(memOp);
+  for (auto &[block, memOps] : memOpsByBlock)
+    llvm::sort(memOps,
+               [](PromotableMemOpInterface a, PromotableMemOpInterface b) {
+                 return a->isBeforeInBlock(b);
+               });
   if (region->hasOneBlock()) {
     computeReachingDefInBlock(&region->front(), reachingDef);
     return;
@@ -487,6 +531,36 @@ void MemorySlotPromoter::computeReachingDefInRegion(Region *region,
   SmallVector<DfsJob> dfsStack;
 
   auto &domTree = dominance.getDomTree(slot.ptr.getParentRegion());
+
+  // Only the memory operations that use the slot, directly or through the
+  // operations that forward it, can read or define it, so only their blocks
+  // need their operations visited; every other block passes the reaching
+  // definition through. Visiting every operation of the region for every slot
+  // made promotion quadratic in a function's size, which a function with tens
+  // of thousands of slots (one the inliner grew) does not survive.
+  SmallPtrSet<Block *, 16> blocksWithMemOps;
+  for (auto &[user, blockingUses] : info.userToBlockingUses)
+    if (isa<PromotableMemOpInterface>(user))
+      blocksWithMemOps.insert(user->getBlock());
+
+  // Nor does the walk have to enter a subtree of the dominator tree holding
+  // none of those blocks, no merge point and no predecessor of one: nothing
+  // there reads the reaching definition. So it only follows the paths from the
+  // entry to those blocks, and a slot costs its own blocks rather than the
+  // whole region.
+  SmallPtrSet<Block *, 16> onPath;
+  auto addPath = [&](Block *block) {
+    for (llvm::DomTreeNodeBase<Block> *node = domTree.getNode(block);
+         node && onPath.insert(node->getBlock()).second; node = node->getIDom())
+      ;
+  };
+  for (Block *block : blocksWithMemOps)
+    addPath(block);
+  for (Block *mergePoint : info.mergePoints) {
+    addPath(mergePoint);
+    for (Block *predecessor : mergePoint->getPredecessors())
+      addPath(predecessor);
+  }
 
   dfsStack.emplace_back<DfsJob>(
       {domTree.getNode(&region->front()), reachingDef});
@@ -506,7 +580,8 @@ void MemorySlotPromoter::computeReachingDefInRegion(Region *region,
         (*statistics.newBlockArgumentAmount)++;
     }
 
-    job.reachingDef = computeReachingDefInBlock(block, job.reachingDef);
+    if (blocksWithMemOps.contains(block))
+      job.reachingDef = computeReachingDefInBlock(block, job.reachingDef);
     assert(job.reachingDef);
 
     if (auto terminator = dyn_cast<BranchOpInterface>(block->getTerminator())) {
@@ -519,7 +594,8 @@ void MemorySlotPromoter::computeReachingDefInRegion(Region *region,
     }
 
     for (auto *child : job.block->children())
-      dfsStack.emplace_back<DfsJob>({child, job.reachingDef});
+      if (onPath.contains(child->getBlock()))
+        dfsStack.emplace_back<DfsJob>({child, job.reachingDef});
   }
 }
 
@@ -547,15 +623,48 @@ static void dominanceSort(SmallVector<Operation *> &ops, Region &region,
   const DenseMap<Block *, size_t> &topoBlockIndices =
       getOrCreateBlockIndices(blockIndexCache, &region);
 
-  // Combining the topological order of the basic blocks together with block
-  // internal operation order guarantees a deterministic, dominance respecting
-  // order.
+  // A user nested in a region of an op in `region` is not a memory operation
+  // on the slot (the analysis refuses those), but a use promotion only
+  // removes, such as a lifetime marker on an early-return path of structured
+  // control flow. It is ordered by its ancestor in `region`, then, among
+  // users under the same ancestor, by a pre-order walk of that ancestor.
+  bool anyNested = llvm::any_of(
+      ops, [&](Operation *op) { return op->getParentRegion() != &region; });
+  if (!anyNested) {
+    // Combining the topological order of the basic blocks together with block
+    // internal operation order guarantees a deterministic, dominance
+    // respecting order.
+    llvm::sort(ops, [&](Operation *lhs, Operation *rhs) {
+      size_t lhsBlockIndex = topoBlockIndices.at(lhs->getBlock());
+      size_t rhsBlockIndex = topoBlockIndices.at(rhs->getBlock());
+      if (lhsBlockIndex == rhsBlockIndex)
+        return lhs->isBeforeInBlock(rhs);
+      return lhsBlockIndex < rhsBlockIndex;
+    });
+    return;
+  }
+
+  DenseMap<Operation *, Operation *> ancestors;
+  DenseMap<Operation *, size_t> walkIndices;
+  for (Operation *op : ops) {
+    Operation *ancestor = region.findAncestorOpInRegion(*op);
+    ancestors[op] = ancestor;
+    if (ancestor != op && !walkIndices.count(ancestor)) {
+      size_t index = 0;
+      ancestor->walk<WalkOrder::PreOrder>(
+          [&](Operation *nested) { walkIndices[nested] = index++; });
+    }
+  }
   llvm::sort(ops, [&](Operation *lhs, Operation *rhs) {
-    size_t lhsBlockIndex = topoBlockIndices.at(lhs->getBlock());
-    size_t rhsBlockIndex = topoBlockIndices.at(rhs->getBlock());
-    if (lhsBlockIndex == rhsBlockIndex)
-      return lhs->isBeforeInBlock(rhs);
-    return lhsBlockIndex < rhsBlockIndex;
+    Operation *lhsAncestor = ancestors.lookup(lhs);
+    Operation *rhsAncestor = ancestors.lookup(rhs);
+    size_t lhsBlockIndex = topoBlockIndices.at(lhsAncestor->getBlock());
+    size_t rhsBlockIndex = topoBlockIndices.at(rhsAncestor->getBlock());
+    if (lhsBlockIndex != rhsBlockIndex)
+      return lhsBlockIndex < rhsBlockIndex;
+    if (lhsAncestor != rhsAncestor)
+      return lhsAncestor->isBeforeInBlock(rhsAncestor);
+    return walkIndices.lookup(lhs) < walkIndices.lookup(rhs);
   });
 }
 
@@ -570,6 +679,8 @@ void MemorySlotPromoter::removeBlockingUses() {
   llvm::SmallVector<Operation *> toErase;
   // List of all replaced values in the slot.
   llvm::SmallVector<std::pair<Operation *, Value>> replacedValuesList;
+  // Stores whose `getStored` result must feed `visitReplacedValues`.
+  llvm::SmallVector<PromotableMemOpInterface> replacedValueStores;
   // Ops to visit with the `visitReplacedValues` method.
   llvm::SmallVector<PromotableOpInterface> toVisit;
   for (Operation *toPromote : llvm::reverse(usersToRemoveUses)) {
@@ -586,8 +697,7 @@ void MemorySlotPromoter::removeBlockingUses() {
               dataLayout) == DeletionKind::Delete)
         toErase.push_back(toPromote);
       if (toPromoteMemOp.storesTo(slot))
-        if (Value replacedValue = replacedValuesMap[toPromoteMemOp])
-          replacedValuesList.push_back({toPromoteMemOp, replacedValue});
+        replacedValueStores.push_back(toPromoteMemOp);
       continue;
     }
 
@@ -599,6 +709,35 @@ void MemorySlotPromoter::removeBlockingUses() {
     if (toPromoteBasic.requiresReplacedValues())
       toVisit.push_back(toPromoteBasic);
   }
+
+  // Recompute the stored value via a fresh `getStored` call only when at
+  // least one op in `toVisit` actually consumes `replacedValuesList`. The
+  // value used by load reaching-def replacements is the one created during
+  // `computeReachingDefInBlock` (and whose insertion location the upstream
+  // `mem2reg.mlir` / `mem2reg-intrinsics.mlir` `bitcast` checks observe);
+  // for the dbg visitor we materialise a fresh duplicate after the
+  // storeOp. The duplicate is dead in MLIR but is exactly what LLVM-IR's
+  // `salvageDebugInfo` needs in order to decompose a partial store into a
+  // `DIExpression(DW_OP_constu, N, DW_OP_or, DW_OP_stack_value)` —
+  // required by `debug-info-mem2reg-byte-store.c` and the analogous LLVM
+  // dialect tests in `mem2reg-dbginfo.mlir`. For self-assign
+  // load-store-back patterns (`@self_assign` /
+  // `debug-info-mem2reg-self-assign.c`) the recompute uses the
+  // post-promotion `reachingDef`, avoiding the dangling cloned use the
+  // value cached during reaching-def computation would otherwise produce
+  // after `toErase` runs.
+  if (!toVisit.empty()) {
+    for (PromotableMemOpInterface storeOp : replacedValueStores) {
+      Value reachingDef = reachingDefs.lookup(storeOp);
+      if (!reachingDef)
+        reachingDef = getOrCreateDefaultValue();
+      builder.setInsertionPointAfter(storeOp);
+      if (Value rebuilt =
+              storeOp.getStored(slot, builder, reachingDef, dataLayout))
+        replacedValuesList.push_back({storeOp, rebuilt});
+    }
+  }
+
   for (PromotableOpInterface op : toVisit) {
     builder.setInsertionPointAfter(op);
     op.visitReplacedValues(replacedValuesList, builder);
@@ -644,7 +783,7 @@ MemorySlotPromoter::promoteSlot() {
 LogicalResult mlir::tryToPromoteMemorySlots(
     ArrayRef<PromotableAllocationOpInterface> allocators, OpBuilder &builder,
     const DataLayout &dataLayout, DominanceInfo &dominance,
-    Mem2RegStatistics statistics) {
+    Mem2RegStatistics statistics, bool /*followPromotableChains*/) {
   bool promotedAny = false;
 
   // A cache that stores deterministic block indices which are used to determine
@@ -730,7 +869,8 @@ struct Mem2Reg : impl::Mem2RegBase<Mem2Reg> {
 
       // Attempt promoting as many of the slots as possible.
       if (succeeded(tryToPromoteMemorySlots(allocators, builder, dataLayout,
-                                            dominance, statistics)))
+                                            dominance, statistics,
+                                            followPromotableChains)))
         changed = true;
     }
     if (!changed)

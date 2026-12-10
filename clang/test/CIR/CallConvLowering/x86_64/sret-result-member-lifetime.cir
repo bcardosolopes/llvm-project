@@ -1,0 +1,31 @@
+// RUN: cir-translate --cir-to-llvmir %s -o - | FileCheck %s
+//
+// A record returned through memory and stored into a member of a local
+// whose lifetime starts after the call: the call writes the member in place,
+// so the local's lifetime starts before it.
+
+!s64i = !cir.int<s, 64>
+!rec_Big = !cir.record<struct "Big" {!s64i, !s64i, !s64i}>
+!rec_Pair = !cir.record<struct "Pair" {!s64i, !rec_Big}>
+module attributes {cir.triple = "x86_64-unknown-linux-gnu", cir.opt_info = #cir.opt_info<level = 2, size = 0>, cir.lang = #cir.lang<c>, cir.stage = "cir-prepare"} {
+  cir.func private @consp(!cir.ptr<!rec_Pair>)
+  cir.func private @prod() -> !rec_Big
+
+  // CHECK-LABEL: define void @member()
+  // CHECK:         %[[X:[0-9]+]] = alloca %struct.Pair
+  // CHECK-NEXT:    %[[M:[0-9]+]] = getelementptr {{.*}}%struct.Pair, ptr %[[X]], i32 0, i32 1
+  // CHECK-NEXT:    call void @llvm.lifetime.start.p0(ptr %[[X]])
+  // CHECK-NEXT:    call void @prod(ptr {{.*}}sret(%struct.Big) {{.*}}%[[M]])
+  // CHECK-NEXT:    call void @consp(ptr {{.*}}%[[X]])
+  // CHECK-NEXT:    call void @llvm.lifetime.end.p0(ptr %[[X]])
+  cir.func @member() {
+    %x = cir.alloca !rec_Pair, !cir.ptr<!rec_Pair>, ["x"] {alignment = 8 : i64}
+    %m = cir.get_member %x[1] {name = "b"} : !cir.ptr<!rec_Pair> -> !cir.ptr<!rec_Big>
+    %0 = cir.call @prod() : () -> !rec_Big
+    cir.lifetime.start %x : !cir.ptr<!rec_Pair>
+    cir.store %0, %m : !rec_Big, !cir.ptr<!rec_Big>
+    cir.call @consp(%x) : (!cir.ptr<!rec_Pair>) -> ()
+    cir.lifetime.end %x : !cir.ptr<!rec_Pair>
+    cir.return
+  }
+}

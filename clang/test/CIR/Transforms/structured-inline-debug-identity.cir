@@ -1,0 +1,68 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg),cir-structured-inline{policy=slot-a})' -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: sed -e '/cir.debug/d' -e '/#cir.poison/d' %t.g.cir > %t.g.stripped
+// RUN: sed -e '/cir.debug/d' %s \
+// RUN:   | cir-opt -pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg),cir-structured-inline{policy=slot-a})' -o %t.n.cir
+// RUN: diff %t.g.stripped %t.n.cir
+//
+// The slot-a inliner guards what follows an inlined early return with
+// `__inline_done`. A read whose value nothing uses (`int unused = *p;`) is
+// code with or without -g, although with -g a debug value uses it: the
+// guard is the same either way. (With -g the read was taken for a debug-only
+// op and the guard left out.)
+//
+// int sink(int);
+// static void callee(int *p, int c) {
+//   if (c) { sink(1); return; }
+//   int unused = *p;
+// }
+// void caller(int *p, int c) { callee(p, c); sink(2); }
+
+// CHECK-LABEL: cir.func dso_local @_Z6callerPii(
+// CHECK:         cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["__inline_done"]
+// CHECK:         %[[DONE:.*]] = cir.load %{{.*}} : !cir.ptr<!cir.bool>, !cir.bool
+// CHECK:         %[[NOT:.*]] = cir.unary(not, %[[DONE]])
+// CHECK:         cir.if %[[NOT]] {
+// CHECK-NEXT:      %[[V:.*]] = cir.load align(4) %arg0
+// CHECK-NEXT:      cir.debug.value %[[V]] {varInfo = "unused"}
+
+!s32i = !cir.int<s, 32>
+!void = !cir.void
+#fn_attr = #cir<extra({mustprogress, "no-trapping-math" = "true", nothrow = #cir.nothrow, "stack-protector-buffer-size" = "8"})>
+#fn_attr1 = #cir<extra({"no-trapping-math" = "true", "stack-protector-buffer-size" = "8"})>
+module attributes {cir.triple = "aarch64-unknown-linux-android29", cir.lang = #cir.lang<cxx>} {
+  cir.func internal private dso_local @_ZL6calleePii(%arg0: !cir.ptr<!s32i>, %arg1: !s32i) extra(#fn_attr) {
+    %0 = cir.alloca !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, ["p", init] {alignment = 8 : i64}
+    %1 = cir.alloca !s32i, !cir.ptr<!s32i>, ["c", init] {alignment = 4 : i64}
+    %2 = cir.alloca !s32i, !cir.ptr<!s32i>, ["unused", init] {alignment = 4 : i64}
+    cir.debug.declare %2 {varInfo = "unused"} : !cir.ptr<!s32i>
+    cir.store %arg0, %0 : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>
+    cir.store %arg1, %1 : !s32i, !cir.ptr<!s32i>
+    %3 = cir.load align(4) %1 : !cir.ptr<!s32i>, !s32i
+    %4 = cir.cast int_to_bool %3 : !s32i -> !cir.bool
+    cir.if %4 {
+      %7 = cir.const #cir.int<1> : !s32i
+      %8 = cir.call @_Z4sinki(%7) : (!s32i) -> !s32i
+      cir.return
+    }
+    cir.lifetime.start %2 : !cir.ptr<!s32i>
+    %5 = cir.load deref align(8) %0 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i>
+    %6 = cir.load align(4) %5 : !cir.ptr<!s32i>, !s32i
+    cir.store align(4) %6, %2 : !s32i, !cir.ptr<!s32i>
+    cir.lifetime.end %2 : !cir.ptr<!s32i>
+    cir.return
+  }
+  cir.func dso_local @_Z6callerPii(%arg0: !cir.ptr<!s32i>, %arg1: !s32i) extra(#fn_attr) {
+    %0 = cir.alloca !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, ["p", init] {alignment = 8 : i64}
+    %1 = cir.alloca !s32i, !cir.ptr<!s32i>, ["c", init] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>
+    cir.store %arg1, %1 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.load align(8) %0 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i>
+    %3 = cir.load align(4) %1 : !cir.ptr<!s32i>, !s32i
+    cir.call @_ZL6calleePii(%2, %3) : (!cir.ptr<!s32i>, !s32i) -> ()
+    %4 = cir.const #cir.int<2> : !s32i
+    %5 = cir.call @_Z4sinki(%4) : (!s32i) -> !s32i
+    cir.return
+  }
+  cir.func private @_Z4sinki(!s32i) -> !s32i extra(#fn_attr1)
+}

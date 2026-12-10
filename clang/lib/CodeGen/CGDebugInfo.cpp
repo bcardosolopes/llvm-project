@@ -2581,6 +2581,28 @@ CGDebugInfo::CollectTemplateParams(std::optional<TemplateArgs> OArgs,
       QualType T = TA.getParamTypeForDecl().getDesugaredType(CGM.getContext());
       llvm::DIType *TTy = getOrCreateType(T, Unit);
       llvm::Constant *V = nullptr;
+      // setTemplateArgSymbolsByName: the address of a function or variable
+      // is the symbol's name, and no LLVM IR global is made for it.
+      if (TemplateArgSymbolsByName &&
+          !(CGM.getLangOpts().CUDA && !CGM.getLangOpts().CUDAIsDevice &&
+            D->hasAttr<CUDADeviceAttr>())) {
+        const auto *MD = dyn_cast<CXXMethodDecl>(D);
+        GlobalDecl Symbol;
+        if (isa<VarDecl>(D))
+          Symbol = GlobalDecl(cast<VarDecl>(D));
+        else if (isa<FunctionDecl>(D) &&
+                 !(MD && MD->isImplicitObjectMemberFunction()))
+          Symbol = GlobalDecl(cast<FunctionDecl>(D));
+        if (Symbol) {
+          TemplateParams.push_back(llvm::DITemplateValueParameter::get(
+              CGM.getLLVMContext(),
+              llvm::dwarf::DW_TAG_template_value_parameter, Name, TTy,
+              defaultParameter,
+              llvm::MDString::get(CGM.getLLVMContext(),
+                                  CGM.getMangledName(Symbol))));
+          break;
+        }
+      }
       // Skip retrieve the value if that template parameter has cuda device
       // attribute, i.e. that value is not available at the host side.
       if (!CGM.getLangOpts().CUDA || CGM.getLangOpts().CUDAIsDevice ||
@@ -2785,10 +2807,19 @@ StringRef CGDebugInfo::getVTableName(const CXXRecordDecl *RD) {
 // existing information in the DWARF. The type is assumed to be 'void *'.
 void CGDebugInfo::emitVTableSymbol(llvm::GlobalVariable *VTable,
                                    const CXXRecordDecl *RD) {
+  if (llvm::DIGlobalVariableExpression *GVE = describeVTableSymbol(
+          RD, {VTable->getName(), VTable->hasLocalLinkage()},
+          VTable->isDeclarationForLinker()))
+    VTable->addDebugInfo(GVE);
+}
+
+llvm::DIGlobalVariableExpression *
+CGDebugInfo::describeVTableSymbol(const CXXRecordDecl *RD, SymbolInfo VTable,
+                                  bool DeclarationForLinker) {
   if (!CGM.getTarget().getCXXABI().isItaniumFamily())
-    return;
+    return nullptr;
   if (DebugKind <= llvm::codegenoptions::DebugLineTablesOnly)
-    return;
+    return nullptr;
 
   // On COFF platform, we shouldn't emit a reference to an external entity (i.e.
   // VTable) into debug info, which is constructed within a discardable section.
@@ -2797,9 +2828,8 @@ void CGDebugInfo::emitVTableSymbol(llvm::GlobalVariable *VTable,
   // to emit such relocation). If the debug section is stripped, the runtime
   // pseudo-relocation points to memory space outside of the module, causing an
   // access violation.
-  if (CGM.getTarget().getTriple().isOSBinFormatCOFF() &&
-      VTable->isDeclarationForLinker())
-    return;
+  if (CGM.getTarget().getTriple().isOSBinFormatCOFF() && DeclarationForLinker)
+    return nullptr;
 
   ASTContext &Context = CGM.getContext();
   StringRef SymbolName = "_vtable$";
@@ -2831,23 +2861,20 @@ void CGDebugInfo::emitVTableSymbol(llvm::GlobalVariable *VTable,
 
   // The global variable is in the CU scope, and links back to the type it's
   // "within" via the declaration field.
-  llvm::DIGlobalVariableExpression *GVE =
-      DBuilder.createGlobalVariableExpression(
-          TheCU, SymbolName, VTable->getName(), Unit, /*LineNo=*/0,
-          getOrCreateType(VoidPtr, Unit), VTable->hasLocalLinkage(),
-          /*isDefined=*/true, nullptr, DT, /*TemplateParameters=*/nullptr,
-          PAlign);
-  VTable->addDebugInfo(GVE);
+  return DBuilder.createGlobalVariableExpression(
+      TheCU, SymbolName, VTable.Name, Unit, /*LineNo=*/0,
+      getOrCreateType(VoidPtr, Unit), VTable.LocalLinkage,
+      /*isDefined=*/true, nullptr, DT, /*TemplateParameters=*/nullptr, PAlign);
 }
 
 StringRef CGDebugInfo::getDynamicInitializerName(const VarDecl *VD,
                                                  DynamicInitKind StubKind,
-                                                 llvm::Function *InitFn) {
+                                                 StringRef InitFnName) {
   // If we're not emitting codeview, use the mangled name. For Itanium, this is
   // arbitrary.
   if (!CGM.getCodeGenOpts().EmitCodeView ||
       StubKind == DynamicInitKind::GlobalArrayDestructor)
-    return InitFn->getName();
+    return InitFnName;
 
   // Print the normal qualified name for the variable, then break off the last
   // NNS, and add the appropriate other text. Clang always prints the global
@@ -4786,6 +4813,25 @@ CGDebugInfo::getFunctionType(const FunctionDecl *FD, QualType RetTy,
 void CGDebugInfo::emitFunctionStart(GlobalDecl GD, SourceLocation Loc,
                                     SourceLocation ScopeLoc, QualType FnType,
                                     llvm::Function *Fn, bool CurFuncIsThunk) {
+  bool Reused = false;
+  llvm::DISubprogram *SP = beginFunction(GD, Loc, ScopeLoc, FnType,
+                                         {Fn->getName(), Fn->hasLocalLinkage()},
+                                         CurFuncIsThunk, Reused);
+  if (!Reused)
+    Fn->setSubprogram(SP);
+}
+
+llvm::DISubprogram *CGDebugInfo::beginFunctionDefinition(
+    GlobalDecl GD, SourceLocation Loc, SourceLocation ScopeLoc, QualType FnType,
+    SymbolInfo Fn, bool CurFnIsThunk, bool &Reused) {
+  Reused = false;
+  return beginFunction(GD, Loc, ScopeLoc, FnType, Fn, CurFnIsThunk, Reused);
+}
+
+llvm::DISubprogram *
+CGDebugInfo::beginFunction(GlobalDecl GD, SourceLocation Loc,
+                           SourceLocation ScopeLoc, QualType FnType,
+                           SymbolInfo Fn, bool CurFuncIsThunk, bool &Reused) {
   StringRef Name;
   StringRef LinkageName;
 
@@ -4802,7 +4848,7 @@ void CGDebugInfo::emitFunctionStart(GlobalDecl GD, SourceLocation Loc,
   bool KeyInstructions = CGM.getCodeGenOpts().DebugKeyInstructions;
   if (!HasDecl) {
     // Use llvm function name.
-    LinkageName = Fn->getName();
+    LinkageName = Fn.Name;
   } else if (const auto *FD = dyn_cast<FunctionDecl>(D)) {
     // If there is a subprogram for this function available then use it.
     auto FI = SPCache.find(FD->getCanonicalDecl());
@@ -4811,7 +4857,8 @@ void CGDebugInfo::emitFunctionStart(GlobalDecl GD, SourceLocation Loc,
       if (SP && SP->isDefinition()) {
         LexicalBlockStack.emplace_back(SP);
         RegionMap[D].reset(SP);
-        return;
+        Reused = true;
+        return SP;
       }
     }
     collectFunctionDeclProps(GD, Unit, Name, LinkageName, FDContext,
@@ -4826,9 +4873,9 @@ void CGDebugInfo::emitFunctionStart(GlobalDecl GD, SourceLocation Loc,
              GD.getDynamicInitKind() != DynamicInitKind::NoStub) {
     // This is a global initializer or atexit destructor for a global variable.
     Name = getDynamicInitializerName(cast<VarDecl>(D), GD.getDynamicInitKind(),
-                                     Fn);
+                                     Fn.Name);
   } else {
-    Name = Fn->getName();
+    Name = Fn.Name;
 
     if (isa<BlockDecl>(D))
       LinkageName = Name;
@@ -4851,7 +4898,7 @@ void CGDebugInfo::emitFunctionStart(GlobalDecl GD, SourceLocation Loc,
   if (CurFuncIsThunk)
     Flags |= llvm::DINode::FlagThunk;
 
-  if (Fn->hasLocalLinkage())
+  if (Fn.LocalLinkage)
     SPFlags |= llvm::DISubprogram::SPFlagLocalToUnit;
   if (CGM.getCodeGenOpts().OptimizationLevel != 0)
     SPFlags |= llvm::DISubprogram::SPFlagOptimized;
@@ -4881,7 +4928,6 @@ void CGDebugInfo::emitFunctionStart(GlobalDecl GD, SourceLocation Loc,
       FDContext, Name, LinkageName, Unit, LineNo, DIFnType, ScopeLine,
       FlagsForDef, SPFlagsForDef, TParamsArray.get(), Decl, nullptr,
       Annotations, "", KeyInstructions);
-  Fn->setSubprogram(SP);
 
   // We might get here with a VarDecl in the case we're generating
   // code for the initialization of globals. Do not record these decls
@@ -4894,16 +4940,27 @@ void CGDebugInfo::emitFunctionStart(GlobalDecl GD, SourceLocation Loc,
 
   if (HasDecl)
     RegionMap[D].reset(SP);
+  return SP;
 }
 
 void CGDebugInfo::EmitFunctionDecl(GlobalDecl GD, SourceLocation Loc,
                                    QualType FnType, llvm::Function *Fn) {
+  llvm::DISubprogram *SP =
+      createFunctionDeclaration(GD, Loc, FnType, /*IsDeclForCallSite=*/Fn);
+  if (Fn && SP)
+    Fn->setSubprogram(SP);
+}
+
+llvm::DISubprogram *
+CGDebugInfo::createFunctionDeclaration(GlobalDecl GD, SourceLocation Loc,
+                                       QualType FnType,
+                                       bool IsDeclForCallSite) {
   StringRef Name;
   StringRef LinkageName;
 
   const Decl *D = GD.getDecl();
   if (!D)
-    return;
+    return nullptr;
 
   llvm::TimeTraceScope TimeScope("DebugFunction", [&]() {
     return GetName(D, true);
@@ -4911,7 +4968,6 @@ void CGDebugInfo::EmitFunctionDecl(GlobalDecl GD, SourceLocation Loc,
 
   llvm::DINode::DIFlags Flags = llvm::DINode::FlagZero;
   llvm::DIFile *Unit = getOrCreateFile(Loc);
-  bool IsDeclForCallSite = Fn ? true : false;
   llvm::DIScope *FDContext =
       IsDeclForCallSite ? Unit : getDeclContextDescriptor(D);
   llvm::DINodeArray TParamsArray;
@@ -4965,8 +5021,7 @@ void CGDebugInfo::EmitFunctionDecl(GlobalDecl GD, SourceLocation Loc,
     }
   }
 
-  if (IsDeclForCallSite)
-    Fn->setSubprogram(SP);
+  return SP;
 }
 
 void CGDebugInfo::EmitFuncDeclForCallSite(llvm::CallBase *CallOrInvoke,
@@ -4980,6 +5035,17 @@ void CGDebugInfo::EmitFuncDeclForCallSite(llvm::CallBase *CallOrInvoke,
   if (Func->getSubprogram())
     return;
 
+  // If there is no DISubprogram attached to the function being called,
+  // create the one describing the function in order to have complete
+  // call site debug info.
+  if (llvm::DISubprogram *SP =
+          getCallSiteDeclaration(CalleeType, CalleeGlobalDecl))
+    Func->setSubprogram(SP);
+}
+
+llvm::DISubprogram *
+CGDebugInfo::getCallSiteDeclaration(QualType CalleeType,
+                                    GlobalDecl CalleeGlobalDecl) {
   const FunctionDecl *CalleeDecl =
       cast<FunctionDecl>(CalleeGlobalDecl.getDecl());
 
@@ -4987,14 +5053,12 @@ void CGDebugInfo::EmitFuncDeclForCallSite(llvm::CallBase *CallOrInvoke,
   // attribute, or if call site info isn't required.
   if (CalleeDecl->hasAttr<NoDebugAttr>() ||
       getCallSiteRelatedAttrs() == llvm::DINode::FlagZero)
-    return;
+    return nullptr;
 
-  // If there is no DISubprogram attached to the function being called,
-  // create the one describing the function in order to have complete
-  // call site debug info.
-  if (!CalleeDecl->isStatic() && !CalleeDecl->isInlined())
-    EmitFunctionDecl(CalleeGlobalDecl, CalleeDecl->getLocation(), CalleeType,
-                     Func);
+  if (CalleeDecl->isStatic() || CalleeDecl->isInlined())
+    return nullptr;
+  return createFunctionDeclaration(CalleeGlobalDecl, CalleeDecl->getLocation(),
+                                   CalleeType, /*IsDeclForCallSite=*/true);
 }
 
 void CGDebugInfo::EmitInlineFunctionStart(CGBuilderTy &Builder, GlobalDecl GD) {
@@ -5083,6 +5147,40 @@ void CGDebugInfo::EmitLexicalBlockEnd(CGBuilderTy &Builder,
     return;
 
   LexicalBlockStack.pop_back();
+}
+
+void CGDebugInfo::beginLexicalBlock(SourceLocation Loc) {
+  setLocation(Loc);
+  if (DebugKind <= llvm::codegenoptions::DebugLineTablesOnly)
+    return;
+  CreateLexicalBlock(Loc);
+}
+
+void CGDebugInfo::endLexicalBlock(SourceLocation Loc) {
+  assert(!LexicalBlockStack.empty() && "Region stack mismatch, stack empty!");
+  setLocation(Loc);
+  if (DebugKind <= llvm::codegenoptions::DebugLineTablesOnly)
+    return;
+  LexicalBlockStack.pop_back();
+}
+
+llvm::DIScope *CGDebugInfo::getCurrentScope() const {
+  if (LexicalBlockStack.empty())
+    return nullptr;
+  return cast<llvm::DIScope>(LexicalBlockStack.back());
+}
+
+void CGDebugInfo::endFunctionDefinition(llvm::DISubprogram *SP) {
+  assert(!LexicalBlockStack.empty() && "Region stack mismatch, stack empty!");
+  unsigned RCount = FnBeginRegionCount.back();
+  assert(RCount <= LexicalBlockStack.size() && "Region stack mismatch");
+  while (LexicalBlockStack.size() != RCount) {
+    setLocation(CurLoc);
+    LexicalBlockStack.pop_back();
+  }
+  FnBeginRegionCount.pop_back();
+  if (SP)
+    DBuilder.finalizeSubprogram(SP);
 }
 
 void CGDebugInfo::EmitFunctionEnd(CGBuilderTy &Builder, llvm::Function *Fn) {
@@ -5178,6 +5276,18 @@ llvm::DILocalVariable *CGDebugInfo::EmitDeclare(const VarDecl *VD,
                                                 std::optional<unsigned> ArgNo,
                                                 CGBuilderTy &Builder,
                                                 const bool UsePointerValue) {
+  return EmitDeclare(VD, ArgNo, UsePointerValue,
+                     [&](llvm::DILocalVariable *Var, llvm::DIExpression *Expr,
+                         llvm::DILocation *DL) {
+                       DBuilder.insertDeclare(Storage, Var, Expr, DL,
+                                              Builder.GetInsertBlock());
+                     });
+}
+
+llvm::DILocalVariable *CGDebugInfo::EmitDeclare(const VarDecl *VD,
+                                                std::optional<unsigned> ArgNo,
+                                                const bool UsePointerValue,
+                                                DeclareSink Sink) {
   assert(CGM.getCodeGenOpts().hasReducedDebugInfo());
   assert(!LexicalBlockStack.empty() && "Region stack mismatch, stack empty!");
   if (VD->hasAttr<NoDebugAttr>())
@@ -5284,11 +5394,9 @@ llvm::DILocalVariable *CGDebugInfo::EmitDeclare(const VarDecl *VD,
             Flags | llvm::DINode::FlagArtificial, FieldAlign);
 
         // Insert an llvm.dbg.declare into the current block.
-        DBuilder.insertDeclare(Storage, D, DBuilder.createExpression(Expr),
-                               llvm::DILocation::get(CGM.getLLVMContext(), Line,
-                                                     Column, Scope,
-                                                     CurInlinedAt),
-                               Builder.GetInsertBlock());
+        Sink(D, DBuilder.createExpression(Expr),
+             llvm::DILocation::get(CGM.getLLVMContext(), Line, Column, Scope,
+                                   CurInlinedAt));
       }
     }
   }
@@ -5354,10 +5462,9 @@ llvm::DILocalVariable *CGDebugInfo::EmitDeclare(const VarDecl *VD,
           CGM.getCodeGenOpts().OptimizationLevel != 0, Flags, Align);
   }
   // Insert an llvm.dbg.declare into the current block.
-  DBuilder.insertDeclare(Storage, D, DBuilder.createExpression(Expr),
-                         llvm::DILocation::get(CGM.getLLVMContext(), Line,
-                                               Column, Scope, CurInlinedAt),
-                         Builder.GetInsertBlock());
+  Sink(D, DBuilder.createExpression(Expr),
+       llvm::DILocation::get(CGM.getLLVMContext(), Line, Column, Scope,
+                             CurInlinedAt));
 
   return D;
 }
@@ -5367,6 +5474,18 @@ llvm::DILocalVariable *CGDebugInfo::EmitDeclare(const BindingDecl *BD,
                                                 std::optional<unsigned> ArgNo,
                                                 CGBuilderTy &Builder,
                                                 const bool UsePointerValue) {
+  return EmitDeclare(BD, ArgNo, UsePointerValue,
+                     [&](llvm::DILocalVariable *Var, llvm::DIExpression *Expr,
+                         llvm::DILocation *DL) {
+                       DBuilder.insertDeclare(Storage, Var, Expr, DL,
+                                              Builder.GetInsertBlock());
+                     });
+}
+
+llvm::DILocalVariable *CGDebugInfo::EmitDeclare(const BindingDecl *BD,
+                                                std::optional<unsigned> ArgNo,
+                                                const bool UsePointerValue,
+                                                DeclareSink Sink) {
   assert(CGM.getCodeGenOpts().hasReducedDebugInfo());
   assert(!LexicalBlockStack.empty() && "Region stack mismatch, stack empty!");
   if (BD->hasAttr<NoDebugAttr>())
@@ -5460,10 +5579,9 @@ llvm::DILocalVariable *CGDebugInfo::EmitDeclare(const BindingDecl *BD,
   }
 
   // Insert an llvm.dbg.declare into the current block.
-  DBuilder.insertDeclare(Storage, D, DBuilder.createExpression(Expr),
-                         llvm::DILocation::get(CGM.getLLVMContext(), Line,
-                                               Column, Scope, CurInlinedAt),
-                         Builder.GetInsertBlock());
+  Sink(D, DBuilder.createExpression(Expr),
+       llvm::DILocation::get(CGM.getLLVMContext(), Line, Column, Scope,
+                             CurInlinedAt));
 
   return D;
 }
@@ -5472,26 +5590,46 @@ llvm::DILocalVariable *
 CGDebugInfo::EmitDeclareOfAutoVariable(const VarDecl *VD, llvm::Value *Storage,
                                        CGBuilderTy &Builder,
                                        const bool UsePointerValue) {
+  return declareAutoVariable(VD, UsePointerValue,
+                             [&](llvm::DILocalVariable *Var,
+                                 llvm::DIExpression *Expr,
+                                 llvm::DILocation *DL) {
+                               DBuilder.insertDeclare(Storage, Var, Expr, DL,
+                                                      Builder.GetInsertBlock());
+                             });
+}
+
+llvm::DILocalVariable *CGDebugInfo::declareAutoVariable(const VarDecl *VD,
+                                                        bool UsePointerValue,
+                                                        DeclareSink Sink) {
   assert(CGM.getCodeGenOpts().hasReducedDebugInfo());
 
   if (auto *DD = dyn_cast<DecompositionDecl>(VD)) {
     for (BindingDecl *B : DD->flat_bindings())
-      EmitDeclare(B, Storage, std::nullopt, Builder,
-                  VD->getType()->isReferenceType());
+      EmitDeclare(B, std::nullopt, VD->getType()->isReferenceType(), Sink);
     // Don't emit an llvm.dbg.declare for the composite storage as it doesn't
     // correspond to a user variable.
     return nullptr;
   }
 
-  return EmitDeclare(VD, Storage, std::nullopt, Builder, UsePointerValue);
+  return EmitDeclare(VD, std::nullopt, UsePointerValue, Sink);
 }
 
 void CGDebugInfo::EmitLabel(const LabelDecl *D, CGBuilderTy &Builder) {
+  auto [L, DL] = describeLabel(D);
+  if (!L)
+    return;
+  // Insert an llvm.dbg.label into the current block.
+  DBuilder.insertLabel(L, DL, Builder.GetInsertBlock()->end());
+}
+
+std::pair<llvm::DILabel *, llvm::DILocation *>
+CGDebugInfo::describeLabel(const LabelDecl *D) {
   assert(CGM.getCodeGenOpts().hasReducedDebugInfo());
   assert(!LexicalBlockStack.empty() && "Region stack mismatch, stack empty!");
 
   if (D->hasAttr<NoDebugAttr>())
-    return;
+    return {nullptr, nullptr};
 
   auto *Scope = cast<llvm::DIScope>(LexicalBlockStack.back());
   llvm::DIFile *Unit = getOrCreateFile(D->getLocation());
@@ -5507,12 +5645,8 @@ void CGDebugInfo::EmitLabel(const LabelDecl *D, CGBuilderTy &Builder) {
                                  /*IsArtificial=*/false,
                                  /*CoroSuspendIdx=*/std::nullopt,
                                  CGM.getCodeGenOpts().OptimizationLevel != 0);
-
-  // Insert an llvm.dbg.label into the current block.
-  DBuilder.insertLabel(L,
-                       llvm::DILocation::get(CGM.getLLVMContext(), Line, Column,
-                                             Scope, CurInlinedAt),
-                       Builder.GetInsertBlock()->end());
+  return {L, llvm::DILocation::get(CGM.getLLVMContext(), Line, Column, Scope,
+                                   CurInlinedAt)};
 }
 
 llvm::DIType *CGDebugInfo::CreateSelfType(const QualType &QualTy,
@@ -5601,6 +5735,14 @@ CGDebugInfo::EmitDeclareOfArgVariable(const VarDecl *VD, llvm::Value *AI,
                                       bool UsePointerValue) {
   assert(CGM.getCodeGenOpts().hasReducedDebugInfo());
   return EmitDeclare(VD, AI, ArgNo, Builder, UsePointerValue);
+}
+
+llvm::DILocalVariable *CGDebugInfo::declareArgVariable(const VarDecl *VD,
+                                                       unsigned ArgNo,
+                                                       bool UsePointerValue,
+                                                       DeclareSink Sink) {
+  assert(CGM.getCodeGenOpts().hasReducedDebugInfo());
+  return EmitDeclare(VD, ArgNo, UsePointerValue, Sink);
 }
 
 namespace {
@@ -5799,7 +5941,9 @@ CGDebugInfo::getOrCreateStaticDataMemberDeclarationOrNull(const VarDecl *D) {
 
 llvm::DIGlobalVariableExpression *CGDebugInfo::CollectAnonRecordDecls(
     const RecordDecl *RD, llvm::DIFile *Unit, unsigned LineNo,
-    StringRef LinkageName, llvm::GlobalVariable *Var, llvm::DIScope *DContext) {
+    StringRef LinkageName, bool LocalLinkage,
+    llvm::function_ref<void(llvm::DIGlobalVariableExpression *)> Attach,
+    llvm::DIScope *DContext) {
   llvm::DIGlobalVariableExpression *GVE = nullptr;
 
   for (const auto *Field : RD->fields()) {
@@ -5810,14 +5954,14 @@ llvm::DIGlobalVariableExpression *CGDebugInfo::CollectAnonRecordDecls(
     if (FieldName.empty()) {
       if (const auto *RT = dyn_cast<RecordType>(Field->getType()))
         GVE = CollectAnonRecordDecls(RT->getDecl()->getDefinitionOrSelf(), Unit,
-                                     LineNo, LinkageName, Var, DContext);
+                                     LineNo, LinkageName, LocalLinkage, Attach,
+                                     DContext);
       continue;
     }
     // Use VarDecl's Tag, Scope and Line number.
     GVE = DBuilder.createGlobalVariableExpression(
-        DContext, FieldName, LinkageName, Unit, LineNo, FieldTy,
-        Var->hasLocalLinkage());
-    Var->addDebugInfo(GVE);
+        DContext, FieldName, LinkageName, Unit, LineNo, FieldTy, LocalLinkage);
+    Attach(GVE);
   }
   return GVE;
 }
@@ -6050,6 +6194,14 @@ std::string CGDebugInfo::GetName(const Decl *D, bool Qualified) const {
 
 void CGDebugInfo::EmitGlobalVariable(llvm::GlobalVariable *Var,
                                      const VarDecl *D) {
+  describeGlobalVariable(
+      D, {Var->getName(), Var->hasLocalLinkage()},
+      [Var](llvm::DIGlobalVariableExpression *GVE) { Var->addDebugInfo(GVE); });
+}
+
+void CGDebugInfo::describeGlobalVariable(
+    const VarDecl *D, SymbolInfo Var,
+    llvm::function_ref<void(llvm::DIGlobalVariableExpression *)> Attach) {
   assert(CGM.getCodeGenOpts().hasReducedDebugInfo());
   if (D->hasAttr<NoDebugAttr>())
     return;
@@ -6062,8 +6214,7 @@ void CGDebugInfo::EmitGlobalVariable(llvm::GlobalVariable *Var,
   // it to the llvm::GlobalVariable.
   auto Cached = DeclCache.find(D->getCanonicalDecl());
   if (Cached != DeclCache.end())
-    return Var->addDebugInfo(
-        cast<llvm::DIGlobalVariableExpression>(Cached->second));
+    return Attach(cast<llvm::DIGlobalVariableExpression>(Cached->second));
 
   // Create global variable debug descriptor.
   llvm::DIFile *Unit = nullptr;
@@ -6086,7 +6237,8 @@ void CGDebugInfo::EmitGlobalVariable(llvm::GlobalVariable *Var,
     const auto *RD = T->castAsRecordDecl();
     assert(RD->isAnonymousStructOrUnion() &&
            "unnamed non-anonymous struct or union?");
-    GVE = CollectAnonRecordDecls(RD, Unit, LineNo, LinkageName, Var, DContext);
+    GVE = CollectAnonRecordDecls(RD, Unit, LineNo, LinkageName,
+                                 Var.LocalLinkage, Attach, DContext);
   } else {
     auto Align = getDeclAlignIfRequired(D, CGM.getContext());
 
@@ -6105,11 +6257,11 @@ void CGDebugInfo::EmitGlobalVariable(llvm::GlobalVariable *Var,
     llvm::DINodeArray Annotations = CollectBTFDeclTagAnnotations(D);
     GVE = DBuilder.createGlobalVariableExpression(
         DContext, DeclName, LinkageName, Unit, LineNo, getOrCreateType(T, Unit),
-        Var->hasLocalLinkage(), true,
+        Var.LocalLinkage, true,
         Expr.empty() ? nullptr : DBuilder.createExpression(Expr),
         getOrCreateStaticDataMemberDeclarationOrNull(D), TemplateParameters,
         Align, Annotations);
-    Var->addDebugInfo(GVE);
+    Attach(GVE);
   }
   DeclCache[D->getCanonicalDecl()].reset(GVE);
 }
@@ -6290,18 +6442,22 @@ void CGDebugInfo::EmitGlobalAlias(const llvm::GlobalValue *GV,
 
 void CGDebugInfo::AddStringLiteralDebugInfo(llvm::GlobalVariable *GV,
                                             const StringLiteral *S) {
+  if (llvm::DIGlobalVariableExpression *Debug = describeStringLiteral(S))
+    GV->addDebugInfo(Debug);
+}
+
+llvm::DIGlobalVariableExpression *
+CGDebugInfo::describeStringLiteral(const StringLiteral *S) {
   SourceLocation Loc = S->getStrTokenLoc(0);
   SourceManager &SM = CGM.getContext().getSourceManager();
   PresumedLoc PLoc = SM.getPresumedLoc(getMacroDebugLoc(CGM, Loc));
   if (!PLoc.isValid())
-    return;
+    return nullptr;
 
   llvm::DIFile *File = getOrCreateFile(Loc);
-  llvm::DIGlobalVariableExpression *Debug =
-      DBuilder.createGlobalVariableExpression(
-          nullptr, StringRef(), StringRef(), getOrCreateFile(Loc),
-          getLineNumber(Loc), getOrCreateType(S->getType(), File), true);
-  GV->addDebugInfo(Debug);
+  return DBuilder.createGlobalVariableExpression(
+      nullptr, StringRef(), StringRef(), getOrCreateFile(Loc),
+      getLineNumber(Loc), getOrCreateType(S->getType(), File), true);
 }
 
 llvm::DIScope *CGDebugInfo::getCurrentContextDescriptor(const Decl *D) {

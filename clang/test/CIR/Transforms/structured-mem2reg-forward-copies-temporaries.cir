@@ -1,0 +1,126 @@
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir.func( \
+// RUN:   cir-structured-mem2reg{forward-members=true forward-copies=true}))' \
+// RUN:   -o - | FileCheck %s
+
+// A read of a local that a copy out of a temporary filled is forwarded onto
+// the temporary only when the local then goes, or when an argument fills the
+// temporary. A temporary that only passes a record on gains nothing from a
+// member read, and LLVM's SROA would split it into member stores where it
+// keeps one copy: libc++'s `std::make_pair` result passed by value to a
+// function that keeps the parameter in memory.
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!rec_P = !cir.record<struct "P" {!cir.ptr<!s64i>, !s32i}>
+module attributes {cir.triple = "aarch64-unknown-linux-android26",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @escape(!cir.ptr<!rec_P>)
+  cir.func private @sink(!cir.ptr<!s64i>)
+  cir.func private @sink32(!s32i)
+
+  // A copy out keeps the local: its read stays on it, and the temporary
+  // keeps only its two copies.
+  // CHECK-LABEL: cir.func @kept(
+  // CHECK: cir.copy %0 to %[[T:.*]] : !cir.ptr<!rec_P>
+  // CHECK-NEXT: cir.copy %[[T]] to %[[D:.*]] : !cir.ptr<!rec_P>
+  // CHECK-NOT: cir.get_member %[[T]]
+  // CHECK: %[[M:.*]] = cir.get_member %[[D]][0] {name = "first"}
+  // CHECK-NEXT: cir.load align(8) %[[M]]
+  cir.func @kept(%arg0: !cir.ptr<!s64i>, %arg1: !s32i) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["__retval"] {alignment = 8 : i64}
+    %1 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["agg.tmp0"] {alignment = 8 : i64}
+    %2 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["d"] {alignment = 8 : i64}
+    %7 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["captured"] {alignment = 8 : i64}
+    %3 = cir.get_member %0[0] {name = "first"} : !cir.ptr<!rec_P> -> !cir.ptr<!cir.ptr<!s64i>>
+    cir.store align(8) %arg0, %3 : !cir.ptr<!s64i>, !cir.ptr<!cir.ptr<!s64i>>
+    %4 = cir.get_member %0[1] {name = "second"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store align(8) %arg1, %4 : !s32i, !cir.ptr<!s32i>
+    cir.copy %0 to %1 : !cir.ptr<!rec_P>
+    cir.copy %1 to %2 : !cir.ptr<!rec_P>
+    cir.copy %2 to %7 : !cir.ptr<!rec_P>
+    cir.call @escape(%7) : (!cir.ptr<!rec_P>) -> ()
+    %5 = cir.get_member %2[0] {name = "first"} : !cir.ptr<!rec_P> -> !cir.ptr<!cir.ptr<!s64i>>
+    %6 = cir.load align(8) %5 : !cir.ptr<!cir.ptr<!s64i>>, !cir.ptr<!s64i>
+    cir.call @sink(%6) : (!cir.ptr<!s64i>) -> ()
+    cir.return
+  }
+
+  // Nothing else reads the local: its read goes onto the temporary, and the
+  // local goes.
+  // CHECK-LABEL: cir.func @erased(
+  // CHECK-NOT: ["d"]
+  // CHECK: cir.copy %0 to %[[T:.*]] : !cir.ptr<!rec_P>
+  // CHECK-NEXT: %[[M:.*]] = cir.get_member %[[T]][0] {name = "first"}
+  // CHECK-NEXT: %[[V:.*]] = cir.load align(8) %[[M]]
+  // CHECK: cir.call @sink(%[[V]])
+  cir.func @erased(%arg0: !cir.ptr<!s64i>, %arg1: !s32i) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["__retval"] {alignment = 8 : i64}
+    %1 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["agg.tmp0"] {alignment = 8 : i64}
+    %2 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["d"] {alignment = 8 : i64}
+    %3 = cir.get_member %0[0] {name = "first"} : !cir.ptr<!rec_P> -> !cir.ptr<!cir.ptr<!s64i>>
+    cir.store align(8) %arg0, %3 : !cir.ptr<!s64i>, !cir.ptr<!cir.ptr<!s64i>>
+    %4 = cir.get_member %0[1] {name = "second"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store align(8) %arg1, %4 : !s32i, !cir.ptr<!s32i>
+    cir.copy %0 to %1 : !cir.ptr<!rec_P>
+    cir.copy %1 to %2 : !cir.ptr<!rec_P>
+    %5 = cir.get_member %2[0] {name = "first"} : !cir.ptr<!rec_P> -> !cir.ptr<!cir.ptr<!s64i>>
+    %6 = cir.load align(8) %5 : !cir.ptr<!cir.ptr<!s64i>>, !cir.ptr<!s64i>
+    cir.call @sink(%6) : (!cir.ptr<!s64i>) -> ()
+    cir.return
+  }
+
+  // An argument fills the temporary: the read goes onto the temporary, from
+  // where it can go on to the argument.
+  // CHECK-LABEL: cir.func @fromArgument(
+  // CHECK: cir.copy %arg0 to %[[T:.*]] : !cir.ptr<!rec_P>
+  // CHECK: %[[M:.*]] = cir.get_member %[[T]][0] {name = "first"}
+  // CHECK-NEXT: %[[V:.*]] = cir.load align(8) %[[M]]
+  // CHECK: cir.call @sink(%[[V]])
+  cir.func @fromArgument(%arg0: !cir.ptr<!rec_P>) {
+    %1 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["agg.tmp0"] {alignment = 8 : i64}
+    %2 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["d"] {alignment = 8 : i64}
+    %7 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["captured"] {alignment = 8 : i64}
+    cir.copy %arg0 to %1 : !cir.ptr<!rec_P>
+    cir.copy %1 to %2 : !cir.ptr<!rec_P>
+    cir.copy %2 to %7 : !cir.ptr<!rec_P>
+    cir.call @escape(%7) : (!cir.ptr<!rec_P>) -> ()
+    %5 = cir.get_member %2[0] {name = "first"} : !cir.ptr<!rec_P> -> !cir.ptr<!cir.ptr<!s64i>>
+    %6 = cir.load align(8) %5 : !cir.ptr<!cir.ptr<!s64i>>, !cir.ptr<!s64i>
+    cir.call @sink(%6) : (!cir.ptr<!s64i>) -> ()
+    cir.return
+  }
+
+  // A member the pass cannot forward keeps the local: here a store in a
+  // scope that ends in a return, whose value cannot leave the scope. The
+  // other member's read then stays on the local too, not on the temporary.
+  // CHECK-LABEL: cir.func @notAllForwarded(
+  // CHECK: cir.copy %0 to %[[T:.*]] : !cir.ptr<!rec_P>
+  // CHECK-NEXT: cir.copy %[[T]] to %[[D:.*]] : !cir.ptr<!rec_P>
+  // CHECK-NOT: cir.get_member %[[T]]
+  // CHECK: %[[M:.*]] = cir.get_member %[[D]][0] {name = "first"}
+  // CHECK-NEXT: cir.load align(8) %[[M]]
+  cir.func @notAllForwarded(%arg0: !cir.ptr<!s64i>, %arg1: !s32i) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["__retval"] {alignment = 8 : i64}
+    %1 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["agg.tmp0"] {alignment = 8 : i64}
+    %2 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["d"] {alignment = 8 : i64}
+    %3 = cir.get_member %0[0] {name = "first"} : !cir.ptr<!rec_P> -> !cir.ptr<!cir.ptr<!s64i>>
+    cir.store align(8) %arg0, %3 : !cir.ptr<!s64i>, !cir.ptr<!cir.ptr<!s64i>>
+    %4 = cir.get_member %0[1] {name = "second"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store align(8) %arg1, %4 : !s32i, !cir.ptr<!s32i>
+    cir.copy %0 to %1 : !cir.ptr<!rec_P>
+    cir.copy %1 to %2 : !cir.ptr<!rec_P>
+    cir.scope {
+      %c = cir.const #cir.int<7> : !s32i
+      %m = cir.get_member %2[1] {name = "second"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+      cir.store align(8) %c, %m : !s32i, !cir.ptr<!s32i>
+      cir.return
+    }
+    %5 = cir.get_member %2[0] {name = "first"} : !cir.ptr<!rec_P> -> !cir.ptr<!cir.ptr<!s64i>>
+    %6 = cir.load align(8) %5 : !cir.ptr<!cir.ptr<!s64i>>, !cir.ptr<!s64i>
+    cir.call @sink(%6) : (!cir.ptr<!s64i>) -> ()
+    %7 = cir.get_member %2[1] {name = "second"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %8 = cir.load align(8) %7 : !cir.ptr<!s32i>, !s32i
+    cir.call @sink32(%8) : (!s32i) -> ()
+    cir.return
+  }
+}

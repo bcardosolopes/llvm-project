@@ -19,7 +19,9 @@
 #include "mlir/Target/LLVMIR/Import.h"
 #include "mlir/Target/LLVMIR/LLVMImportInterface.h"
 #include "mlir/Target/LLVMIR/TypeFromLLVM.h"
+
 #include "llvm/IR/Module.h"
+#include "llvm/IR/ModuleSlotTracker.h"
 
 namespace llvm {
 class BasicBlock;
@@ -49,7 +51,9 @@ class ModuleImport {
 public:
   ModuleImport(ModuleOp mlirModule, std::unique_ptr<llvm::Module> llvmModule,
                bool emitExpensiveWarnings, bool importEmptyDICompositeTypes,
-               bool preferUnregisteredIntrinsics, bool importStructsAsLiterals);
+               bool preferUnregisteredIntrinsics, bool importStructsAsLiterals,
+               bool flatCompositeTypes = false, bool compactLocations = false,
+               bool passImport = false, bool keepCallTypes = false);
 
   /// Calls the LLVMImportInterface initialization that queries the registered
   /// dialect interfaces for the supported LLVM IR intrinsics and metadata kinds
@@ -58,6 +62,10 @@ public:
   LogicalResult initializeImportInterface() {
     return iface.initializeImport(llvmModule->getContext());
   }
+
+  /// Whether the import is the one MLIR ports of LLVM passes need
+  /// (`passImport`).
+  bool isPassImport() const { return passImport; }
 
   /// Converts all functions of the LLVM module to MLIR functions.
   LogicalResult convertFunctions();
@@ -184,6 +192,13 @@ public:
   FailureOr<SmallVector<AliasScopeAttr>>
   matchAliasScopeAttrs(llvm::Value *value);
 
+  /// Converts a type identifier, as found in `!type` metadata and type tests,
+  /// to the attribute ModuleTranslation::getTypeIdMetadata takes back, and
+  /// whether it is an integer constant. A distinct node becomes a
+  /// `DistinctAttr`, the same one for every use of the node in this import and
+  /// none other's. Returns failure for anything else.
+  FailureOr<std::pair<Attribute, bool>> translateTypeId(llvm::Metadata *typeId);
+
   /// Translates the debug location.
   Location translateLoc(llvm::DILocation *loc);
 
@@ -238,9 +253,37 @@ public:
   /// attribute.
   LogicalResult convertCommandlineMetadata();
 
+  /// Records `!ro_after_init`, the marker a read-only-after-init pass writes
+  /// so it does not run twice on the same module.
+  LogicalResult convertRoAfterInitMetadata();
+  /// Converts `!llvm.pseudo_probe_desc` metadata to the
+  /// `llvm.pseudo_probe_desc` ModuleOp attribute.
+  LogicalResult convertPseudoProbeDescMetadata();
+
   /// Converts !llvm.dependent-libraries metadata to llvm.dependent_libraries
   /// LLVM ModuleOp attribute.
   LogicalResult convertDependentLibrariesMetadata();
+
+  /// Records the compile units named by `!llvm.dbg.cu` that nothing else in
+  /// the module reaches. A compile unit normally arrives through the
+  /// subprogram that points at it; one with no subprogram left has no such
+  /// path and would otherwise stop being named at all.
+  ///
+  /// Cannot fail: an operand that is not a compile unit, or one that will not
+  /// translate, is reported and skipped, so the rest of the import finishes
+  /// and the loss is counted rather than aborting.
+  void convertDebugCompileUnitsMetadata();
+
+  /// Converts !llvm.cfi_exports metadata to llvm.cfi_exports LLVM ModuleOp
+  /// attribute.
+  LogicalResult convertCfiExportsMetadata();
+  /// With flat composite types, imports in full each composite type something
+  /// named, into the module's `llvm.di_composite_types`. Runs last, once
+  /// nothing more can name one.
+  void convertDebugCompositeTypes();
+  /// Records the globals template value parameters name
+  /// (`llvm.dbg.template_value_globals`).
+  void convertDebugTemplateValueGlobals();
 
   /// Converts all LLVM metadata nodes that translate to attributes such as
   /// alias analysis or access group metadata, and builds a map from the
@@ -278,6 +321,17 @@ public:
   FailureOr<SmallVector<AliasScopeAttr>>
   lookupAliasScopeAttrs(const llvm::MDNode *node) const;
 
+  /// Returns the debug info type attribute that corresponds to the given LLVM
+  /// debug info type, or nullptr if it cannot be translated. Shares the
+  /// importer's node cache, so a type already reached through the debug info
+  /// graph is not translated twice.
+  DITypeAttr translateDebugType(llvm::DIType *type);
+
+  /// Translates the given LLVM assignment-tracking identity. Goes through the
+  /// importer's cache, so a store and the `#dbg_assign` describing it come back
+  /// naming one identity -- which is the entire content of the node.
+  DIAssignIDAttr translateDIAssignID(llvm::DIAssignID *node);
+
   /// Adds a debug intrinsics to the list of intrinsics that should be converted
   /// after the function conversion has finished.
   void addDebugIntrinsic(llvm::CallInst *intrinsic);
@@ -314,6 +368,19 @@ public:
   }
 
 private:
+  /// The global variable expressions the compile units of `!llvm.dbg.cu`
+  /// list, made on first use: a variable's expression not among them (one a
+  /// pass gave a new variable) is marked `llvm.dbg.unlisted`.
+  std::optional<DenseSet<const llvm::DIGlobalVariableExpression *>>
+      listedGlobalExpressions;
+  /// Renders `value` into a bounded string for a diagnostic.
+  std::string renderValue(const llvm::Value &value);
+  /// Renders `node` into a bounded string for a diagnostic.
+  std::string renderMetadata(const llvm::Metadata *node);
+  /// Returns the slot tracker shared by every diagnostic this importer renders,
+  /// creating it on first use.
+  llvm::ModuleSlotTracker &getDiagSlotTracker();
+
   /// Clears the accumulated state before processing a new region.
   void clearRegionState() {
     valueMapping.clear();
@@ -370,6 +437,14 @@ private:
   /// Converts an LLVM intrinsic to an MLIR LLVM dialect operation if an MLIR
   /// counterpart exists. Otherwise, returns failure.
   LogicalResult convertIntrinsic(llvm::CallInst *inst);
+  /// Records an intrinsic call's call-site attributes on the op it became.
+  void setIntrinsicCallAttrs(llvm::CallInst *inst, Operation *op);
+  /// Records each phi's incoming order where it differs from the export's
+  /// default; see `LLVMDialect::getPhiPositionsAttrName`.
+  void setPhiPositions(const SetVector<llvm::BasicBlock *> &blocks);
+  /// Records the fast-math flags of each block's phis on the edges into it;
+  /// see `LLVMDialect::getPhiFastmathAttrName`.
+  void setPhiFastmath(const SetVector<llvm::BasicBlock *> &blocks);
   /// Converts an LLVM instruction to an MLIR LLVM dialect operation if an MLIR
   /// counterpart exists. Otherwise, returns failure.
   LogicalResult convertInstruction(llvm::Instruction *inst);
@@ -414,8 +489,15 @@ private:
   DictionaryAttr convertArgOrResultAttrSet(llvm::AttributeSet llvmAttrSet);
   /// Converts the attributes attached to `inst` and adds them to the `op`.
   LogicalResult convertCallAttributes(llvm::CallInst *inst, CallOp op);
+  /// Converts the call-site function and result attributes of the inline asm
+  /// call `inst` to `op`.
+  LogicalResult convertInlineAsmAttributes(llvm::CallInst *inst,
+                                           InlineAsmOp op);
   /// Converts the attributes attached to `inst` and adds them to the `op`.
   LogicalResult convertInvokeAttributes(llvm::InvokeInst *inst, InvokeOp op);
+  /// Converts the call-site function attributes of the callbr `inst` to
+  /// `op`.
+  LogicalResult convertCallBrAttributes(llvm::CallBrInst *inst, CallBrOp op);
   /// Returns the builtin type equivalent to the given LLVM dialect type or
   /// nullptr if there is no equivalent. The returned type can be used to create
   /// an attribute for a GlobalOp or a ConstantOp.
@@ -479,6 +561,8 @@ private:
   Operation *constantInsertionOp = nullptr;
   /// Operation to insert the next global after.
   Operation *globalInsertionOp = nullptr;
+  /// Operation to insert the next alias after.
+  Operation *aliasInsertionOp = nullptr;
   /// Operation to insert comdat selector operations into.
   ComdatOp globalComdatOp = nullptr;
   /// The current context.
@@ -513,6 +597,8 @@ private:
   /// Mapping between LLVM alias scope and domain metadata nodes and
   /// attributes in the LLVM dialect corresponding to these nodes.
   DenseMap<const llvm::MDNode *, Attribute> aliasScopeMapping;
+  /// The `DistinctAttr` each distinct type identifier node became.
+  DenseMap<const llvm::MDNode *, DistinctAttr> typeIdNodes;
   /// Mapping between LLVM TBAA metadata nodes and LLVM dialect TBAA attributes
   /// corresponding to these nodes.
   DenseMap<const llvm::MDNode *, Attribute> tbaaMapping;
@@ -525,6 +611,14 @@ private:
   std::unique_ptr<detail::DebugImporter> debugImporter;
   /// Loop annotation importer.
   std::unique_ptr<detail::LoopAnnotationImporter> loopAnnotationImporter;
+  /// Slot tracker shared by every diagnostic that renders an LLVM entity.
+  /// Metadata::print and Value::print each construct their own tracker when not
+  /// given one, and SlotTracker::processModule then walks the metadata of every
+  /// function in the module -- so a per-call tracker makes a per-instruction
+  /// diagnostic quadratic in module size. Sharing one makes that walk a
+  /// per-import cost instead. Created lazily, so an import that renders nothing
+  /// never pays for it at all.
+  std::unique_ptr<llvm::ModuleSlotTracker> diagSlotTracker;
 
   /// An option to control if expensive but uncritical diagnostics should be
   /// emitted. Avoids generating warnings for unhandled debug intrinsics and
@@ -534,6 +628,25 @@ private:
   /// An option to control whether the importer should try to convert all
   /// intrinsics to llvm.call_intrinsic instead of dialect supported operations.
   bool preferUnregisteredIntrinsics;
+  /// Import what MLIR ports of LLVM passes need to match LLVM exactly (see
+  /// `translateLLVMIRToModule`); off, the import is the upstream one.
+  bool passImport;
+
+  /// Whether a direct call whose type differs from the type of its variadic
+  /// callee keeps its own type (see translateLLVMIRToModule).
+  bool keepCallTypes;
+
+  /// The operand bundles of a call or invoke, converted.
+  struct OperandBundles {
+    SmallVector<Value> operands;
+    DenseI32ArrayAttr sizes;
+    ArrayAttr tags;
+  };
+
+  /// Converts the operand bundles of `call`, in order, empty bundles
+  /// included. Fails, naming the call and the bundle's tag, on a bundle
+  /// input that has no dialect representation.
+  FailureOr<OperandBundles> convertOperandBundles(llvm::CallBase *call);
 };
 
 } // namespace LLVM

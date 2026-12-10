@@ -21,6 +21,7 @@
 #include "llvm/Support/Casting.h"
 #include <cassert>
 #include <deque>
+#include <functional>
 #include <memory>
 
 namespace llvm {
@@ -110,6 +111,14 @@ public:
     return Invariants;
   }
 
+  /// Fail the evaluation on any store to, invariant.start of, or load from a
+  /// non-constant global variable of the module for which \p Filter returns
+  /// false.
+  void
+  setGlobalAccessFilter(std::function<bool(const GlobalVariable &)> Filter) {
+    AccessFilter = std::move(Filter);
+  }
+
 private:
   bool EvaluateBlock(BasicBlock::iterator CurInst, BasicBlock *&NextBB,
                      bool &StrippedPointerCastsForAliasAnalysis);
@@ -133,6 +142,8 @@ private:
   /// values converting them when necessary
   bool getFormalParams(CallBase &CB, Function *F,
                        SmallVectorImpl<Constant *> &Formals);
+
+  bool mayAccess(const GlobalVariable &GV, bool IsWrite) const;
 
   Constant *ComputeLoadResult(Constant *P, Type *Ty);
   Constant *ComputeLoadResult(GlobalVariable *GV, Type *Ty,
@@ -164,6 +175,8 @@ private:
   /// These are constants we have checked and know to be simple enough to live
   /// in a static initializer of a global.
   SmallPtrSet<Constant*, 8> SimpleConstants;
+
+  std::function<bool(const GlobalVariable &)> AccessFilter;
 
   const DataLayout &DL;
   const TargetLibraryInfo *TLI;

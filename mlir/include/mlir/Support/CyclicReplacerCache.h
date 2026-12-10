@@ -43,8 +43,16 @@ namespace mlir {
 /// are repeated. This is useful for cases where not all elements in a cycle can
 /// perform pruning. The user still must guarantee that at least one element in
 /// any given cycle can perform pruning. Even if not, an assertion will
-/// eventually be tripped instead of infinite recursion (the run-time is
-/// linearly bounded by the maximum cycle length of its input).
+/// eventually be tripped instead of infinite recursion.
+///
+/// An element that cannot prune may lie on several cycles. Each time it is
+/// repeated, it is replaced again, and that replacement can enter a cycle
+/// whose pruning element is not on the stack yet. So such an element can be
+/// repeated more than twice. After its second repeat, each repeat needs an
+/// element that is new to the stack since the previous one, so the depth
+/// stays bounded by the number of distinct inputs. A repeat with no new
+/// element in between can only come from a cycle where no element can prune,
+/// which trips the assertion.
 ///
 /// WARNING: This class works best with InT & OutT that are trivial scalar
 /// types. The input/output elements will be frequently copied and hashed.
@@ -136,6 +144,9 @@ private:
     /// The set of frame indices that this current frame's replacement is
     /// dependent on, ordered from highest to lowest.
     std::set<size_t, std::greater<size_t>> dependentFrames;
+    /// The number of frames up to and including this one whose element was
+    /// not on the stack when its frame was pushed.
+    size_t firstEntries = 0;
   };
   /// Every element currently in the progress of being replaced pushes a frame
   /// onto this stack.
@@ -185,16 +196,27 @@ CyclicReplacerCache<InT, OutT>::lookupOrInit(InT element) {
 
     // Cycle could not be broken.
     // A legal setup must ensure at least one element of each cycle can break
-    // cycles. Under this setup, each element can be seen at most twice before
-    // the cycle is broken. If we see an element more than twice, we know this
-    // is an illegal setup.
-    assert(it->second.size() <= 2 && "illegal 3rd repeat of input");
+    // cycles. An element on one cycle is then entered at most three times
+    // before the cycle is broken, and that is always allowed, as before. An
+    // element on several cycles can be entered again for each of them. Then
+    // some element entered the stack for the first time since this element's
+    // last frame: its cycle back here is broken where it repeats. If no such
+    // element was entered, every element since that frame was a repeat that
+    // could not break a cycle, which is an illegal setup.
+    assert((it->second.size() <= 2 ||
+            replacementStack.back().firstEntries >
+                replacementStack[it->second.back()].firstEntries) &&
+           "illegal repeat of input: no element of its cycle breaks cycles");
   }
 
   // Otherwise, either this is the first time we see this element, or this
   // element could not break this cycle.
+  size_t firstEntries =
+      (replacementStack.empty() ? 0 : replacementStack.back().firstEntries) +
+      (inserted ? 1 : 0);
   it->second.push_back(replacementStack.size());
   replacementStack.emplace_back();
+  replacementStack.back().firstEntries = firstEntries;
 
   return CacheEntry(*this, element);
 }

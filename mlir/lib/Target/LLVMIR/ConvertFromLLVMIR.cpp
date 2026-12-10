@@ -58,6 +58,30 @@ void registerFromLLVMIRTranslation() {
                      "structs, i.e., nameless structs."),
       llvm::cl::init(false));
 
+  static llvm::cl::opt<bool> flatCompositeTypes(
+      "flat-composite-types",
+      llvm::cl::desc("Import each DICompositeType in full once, into "
+                     "llvm.di_composite_types, and name it elsewhere by its "
+                     "recursive id"),
+      llvm::cl::init(false));
+
+  static llvm::cl::opt<bool> compactLocations(
+      "compact-locations",
+      llvm::cl::desc("Import only what the export reads of debug locations"),
+      llvm::cl::init(false));
+
+  static llvm::cl::opt<bool> keepCallTypes(
+      "keep-call-types",
+      llvm::cl::desc("Import a direct call whose type differs from the type "
+                     "of its variadic callee as a call of its own type"),
+      llvm::cl::init(false));
+
+  static llvm::cl::opt<bool> passImport(
+      "pass-import",
+      llvm::cl::desc("Import what MLIR ports of LLVM passes need to match "
+                     "LLVM exactly (debug records' argument lists, ...)"),
+      llvm::cl::init(false));
+
   TranslateToMLIRRegistration registration(
       "import-llvm", "Translate LLVMIR to MLIR",
       [](llvm::SourceMgr &sourceMgr,
@@ -85,7 +109,8 @@ void registerFromLLVMIRTranslation() {
         return translateLLVMIRToModule(
             std::move(llvmModule), context, emitExpensiveWarnings,
             dropDICompositeTypeElements, /*loadAllDialects=*/true,
-            preferUnregisteredIntrinsics, importStructsAsLiterals);
+            preferUnregisteredIntrinsics, importStructsAsLiterals,
+            flatCompositeTypes, compactLocations, passImport, keepCallTypes);
       },
       [](DialectRegistry &registry) {
         // Register the DLTI dialect used to express the data layout

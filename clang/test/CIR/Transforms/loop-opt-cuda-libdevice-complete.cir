@@ -1,0 +1,252 @@
+// RUN: cir-opt %s --split-input-file --cir-loop-opt="transforms=licm" | FileCheck %s
+//
+// Verifies `LoopAnalysis.cpp::isPureScalarMathCall` hoists the remaining 16
+// mechanically-verified CUDA 12.4-13.5 `libdevice.10.bc` pure scalar math
+// functions (`__nv_cospi`, `__nv_sinpi`, `__nv_lgamma`, `__nv_tgamma`,
+// `__nv_j0{,f}`, `__nv_j1{,f}`, `__nv_jn{,f}`, `__nv_y0{,f}`, `__nv_y1{,f}`,
+// `__nv_yn{,f}`) on NVPTX triples, while refusing to hoist on host triples,
+// under `strictfp`, under `-fno-builtin`, or on wrong-signature decoys.
+
+// 1. NVPTX positive: all 16 functions hoist out of the counted loop!
+!s32i = !cir.int<s, 32>
+!f32 = !cir.float
+!f64 = !cir.double
+
+module attributes {cir.triple = "nvptx64-nvidia-cuda"} {
+  cir.func private @__nv_cospi(!f64) -> !f64
+  cir.func private @__nv_sinpi(!f64) -> !f64
+  cir.func private @__nv_lgamma(!f64) -> !f64
+  cir.func private @__nv_tgamma(!f64) -> !f64
+  cir.func private @__nv_j0(!f64) -> !f64
+  cir.func private @__nv_j0f(!f32) -> !f32
+  cir.func private @__nv_j1(!f64) -> !f64
+  cir.func private @__nv_j1f(!f32) -> !f32
+  cir.func private @__nv_jn(!s32i, !f64) -> !f64
+  cir.func private @__nv_jnf(!s32i, !f32) -> !f32
+  cir.func private @__nv_y0(!f64) -> !f64
+  cir.func private @__nv_y0f(!f32) -> !f32
+  cir.func private @__nv_y1(!f64) -> !f64
+  cir.func private @__nv_y1f(!f32) -> !f32
+  cir.func private @__nv_yn(!s32i, !f64) -> !f64
+  cir.func private @__nv_ynf(!s32i, !f32) -> !f32
+
+  // CHECK-LABEL: cir.func dso_local @nv_hoist_all16
+  // CHECK: cir.call @__nv_cospi
+  // CHECK: cir.call @__nv_sinpi
+  // CHECK: cir.call @__nv_lgamma
+  // CHECK: cir.call @__nv_tgamma
+  // CHECK: cir.call @__nv_j0
+  // CHECK: cir.call @__nv_j0f
+  // CHECK: cir.call @__nv_j1
+  // CHECK: cir.call @__nv_j1f
+  // CHECK: cir.call @__nv_jn
+  // CHECK: cir.call @__nv_jnf
+  // CHECK: cir.call @__nv_y0
+  // CHECK: cir.call @__nv_y0f
+  // CHECK: cir.call @__nv_y1
+  // CHECK: cir.call @__nv_y1f
+  // CHECK: cir.call @__nv_yn
+  // CHECK: cir.call @__nv_ynf
+  // CHECK: cir.for : cond {
+  // CHECK-NOT: cir.call @__nv_
+  // CHECK: cir.return
+  cir.func dso_local @nv_hoist_all16(%out: !cir.ptr<!f64>, %n: !s32i, %xd: !f64, %xf: !f32, %ord: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    cir.store %c0, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %a0 = cir.call @__nv_cospi(%xd) : (!f64) -> !f64
+      %a1 = cir.call @__nv_sinpi(%xd) : (!f64) -> !f64
+      %a2 = cir.call @__nv_lgamma(%xd) : (!f64) -> !f64
+      %a3 = cir.call @__nv_tgamma(%xd) : (!f64) -> !f64
+      %a4 = cir.call @__nv_j0(%xd) : (!f64) -> !f64
+      %a5 = cir.call @__nv_j0f(%xf) : (!f32) -> !f32
+      %a6 = cir.call @__nv_j1(%xd) : (!f64) -> !f64
+      %a7 = cir.call @__nv_j1f(%xf) : (!f32) -> !f32
+      %a8 = cir.call @__nv_jn(%ord, %xd) : (!s32i, !f64) -> !f64
+      %a9 = cir.call @__nv_jnf(%ord, %xf) : (!s32i, !f32) -> !f32
+      %a10 = cir.call @__nv_y0(%xd) : (!f64) -> !f64
+      %a11 = cir.call @__nv_y0f(%xf) : (!f32) -> !f32
+      %a12 = cir.call @__nv_y1(%xd) : (!f64) -> !f64
+      %a13 = cir.call @__nv_y1f(%xf) : (!f32) -> !f32
+      %a14 = cir.call @__nv_yn(%ord, %xd) : (!s32i, !f64) -> !f64
+      %a15 = cir.call @__nv_ynf(%ord, %xf) : (!s32i, !f32) -> !f32
+      %s0 = cir.binop(add, %a0, %a1) : !f64
+      %s1 = cir.binop(add, %a2, %a3) : !f64
+      %s2 = cir.binop(add, %a4, %a6) : !f64
+      %s3 = cir.binop(add, %a8, %a10) : !f64
+      %s4 = cir.binop(add, %a12, %a14) : !f64
+      %f0 = cir.binop(add, %a5, %a7) : !f32
+      %f1 = cir.binop(add, %a9, %a11) : !f32
+      %f2 = cir.binop(add, %a13, %a15) : !f32
+      %ft = cir.binop(add, %f0, %f1) : !f32
+      %ft2 = cir.binop(add, %ft, %f2) : !f32
+      %ftd = cir.cast floating %ft2 : !f32 -> !f64
+      %t0 = cir.binop(add, %s0, %s1) : !f64
+      %t1 = cir.binop(add, %s2, %s3) : !f64
+      %t2 = cir.binop(add, %s4, %ftd) : !f64
+      %t3 = cir.binop(add, %t0, %t1) : !f64
+      %t4 = cir.binop(add, %t3, %t2) : !f64
+      %dst = cir.ptr_stride %out, %iv : (!cir.ptr<!f64>, !s32i) -> !cir.ptr<!f64>
+      cir.store %t4, %dst : !f64, !cir.ptr<!f64>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c1 = cir.const #cir.int<1> : !s32i
+      %next = cir.binop(add, %iv, %c1) nsw : !s32i
+      cir.store %next, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 2. NVPTX negatives: `strictfp`, `-fno-builtin`, and wrong-signature decoy
+  //    (`__nv_jn(f64, f64)` / `__nv_cospi(f32)`) MUST stay inside the loop!
+  cir.func private @__nv_cospi_bad(!f32) -> !f32
+
+  // CHECK-LABEL: cir.func dso_local @nv_neg_strictfp
+  // CHECK-NOT: cir.call @__nv_cospi
+  // CHECK: cir.for : cond {
+  // CHECK: cir.call @__nv_cospi
+  cir.func dso_local @nv_neg_strictfp(%out: !cir.ptr<!f64>, %n: !s32i, %xd: !f64) extra(#cir<extra({strictfp})>) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    cir.store %c0, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %v = cir.call @__nv_cospi(%xd) : (!f64) -> !f64
+      %dst = cir.ptr_stride %out, %iv : (!cir.ptr<!f64>, !s32i) -> !cir.ptr<!f64>
+      cir.store %v, %dst : !f64, !cir.ptr<!f64>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c1 = cir.const #cir.int<1> : !s32i
+      %next = cir.binop(add, %iv, %c1) nsw : !s32i
+      cir.store %next, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func dso_local @nv_neg_nobuiltin
+  // CHECK-NOT: cir.call @__nv_j0
+  // CHECK: cir.for : cond {
+  // CHECK: cir.call @__nv_j0
+  cir.func dso_local @nv_neg_nobuiltin(%out: !cir.ptr<!f64>, %n: !s32i, %xd: !f64) extra(#cir<extra({"no-builtins"})>) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    cir.store %c0, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %v = cir.call @__nv_j0(%xd) : (!f64) -> !f64
+      %dst = cir.ptr_stride %out, %iv : (!cir.ptr<!f64>, !s32i) -> !cir.ptr<!f64>
+      cir.store %v, %dst : !f64, !cir.ptr<!f64>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c1 = cir.const #cir.int<1> : !s32i
+      %next = cir.binop(add, %iv, %c1) nsw : !s32i
+      cir.store %next, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+}
+
+// -----
+
+// 3. Host triple negative: `__nv_cospi` on `x86_64-unknown-linux-gnu` MUST NOT
+//    hoist!
+!s32i = !cir.int<s, 32>
+!f64 = !cir.double
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  cir.func private @__nv_cospi(!f64) -> !f64
+
+  // CHECK-LABEL: cir.func dso_local @host_neg_cospi
+  // CHECK-NOT: cir.call @__nv_cospi
+  // CHECK: cir.for : cond {
+  // CHECK: cir.call @__nv_cospi
+  cir.func dso_local @host_neg_cospi(%out: !cir.ptr<!f64>, %n: !s32i, %xd: !f64) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    cir.store %c0, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %v = cir.call @__nv_cospi(%xd) : (!f64) -> !f64
+      %dst = cir.ptr_stride %out, %iv : (!cir.ptr<!f64>, !s32i) -> !cir.ptr<!f64>
+      cir.store %v, %dst : !f64, !cir.ptr<!f64>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c1 = cir.const #cir.int<1> : !s32i
+      %next = cir.binop(add, %iv, %c1) nsw : !s32i
+      cir.store %next, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+}
+
+// -----
+
+// 4. Wrong-signature decoy on NVPTX (`__nv_cospi(!f32) -> !f32`,
+//    `__nv_jn(!f64, !f64) -> !f64`) MUST NOT hoist!
+!s32i = !cir.int<s, 32>
+!f32 = !cir.float
+!f64 = !cir.double
+
+module attributes {cir.triple = "nvptx64-nvidia-cuda"} {
+  cir.func private @__nv_cospi(!f32) -> !f32
+  cir.func private @__nv_jn(!f64, !f64) -> !f64
+
+  // CHECK-LABEL: cir.func dso_local @nv_neg_decoys
+  // CHECK-NOT: cir.call @__nv_cospi
+  // CHECK-NOT: cir.call @__nv_jn
+  // CHECK: cir.for : cond {
+  // CHECK: cir.call @__nv_cospi
+  // CHECK: cir.call @__nv_jn
+  cir.func dso_local @nv_neg_decoys(%out: !cir.ptr<!f64>, %n: !s32i, %xd: !f64, %xf: !f32) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    cir.store %c0, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %a = cir.call @__nv_cospi(%xf) : (!f32) -> !f32
+      %b = cir.call @__nv_jn(%xd, %xd) : (!f64, !f64) -> !f64
+      %ad = cir.cast floating %a : !f32 -> !f64
+      %s = cir.binop(add, %ad, %b) : !f64
+      %dst = cir.ptr_stride %out, %iv : (!cir.ptr<!f64>, !s32i) -> !cir.ptr<!f64>
+      cir.store %s, %dst : !f64, !cir.ptr<!f64>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c1 = cir.const #cir.int<1> : !s32i
+      %next = cir.binop(add, %iv, %c1) nsw : !s32i
+      cir.store %next, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+}

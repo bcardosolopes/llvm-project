@@ -1,0 +1,53 @@
+// RUN: cir-opt %s --canonicalize="region-simplify=aggressive" | FileCheck %s
+
+// With the edges of a cir.try_call visible to the region simplifier, it merges
+// two landing pads that differ only in the value each call passes, and drops
+// a landing-pad argument that every call passes the same value for.
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func private @__gxx_personality_v0(...) -> !s32i
+  cir.func private @may_throw(!s32i)
+  cir.func private @use(!s32i)
+
+  // CHECK-LABEL: cir.func @sibling_landing_pads
+  // CHECK:         cir.try_call @may_throw(%arg0) ^{{bb[0-9]+}}, ^[[LP:bb[0-9]+]](%arg0 : !s32i) : (!s32i) -> ()
+  // CHECK:         cir.try_call @may_throw(%arg1) ^{{bb[0-9]+}}, ^[[LP]](%arg1 : !s32i) : (!s32i) -> ()
+  // CHECK:       ^[[LP]](%[[X:.*]]: !s32i):
+  // CHECK-NEXT:    cir.eh.inflight_exception cleanup
+  // CHECK-NEXT:    cir.call @use(%[[X]])
+  // CHECK-NOT:     cir.eh.inflight_exception
+  cir.func @sibling_landing_pads(%a: !s32i, %b: !s32i) personality(@__gxx_personality_v0) {
+    cir.try_call @may_throw(%a) ^bb1, ^bb3(%a : !s32i) : (!s32i) -> ()
+  ^bb1:
+    cir.try_call @may_throw(%b) ^bb2, ^bb4(%b : !s32i) : (!s32i) -> ()
+  ^bb2:
+    cir.return
+  ^bb3(%x: !s32i):
+    %e1, %t1 = cir.eh.inflight_exception cleanup
+    cir.call @use(%x) : (!s32i) -> ()
+    cir.resume.flat %e1, %t1
+  ^bb4(%y: !s32i):
+    %e2, %t2 = cir.eh.inflight_exception cleanup
+    cir.call @use(%y) : (!s32i) -> ()
+    cir.resume.flat %e2, %t2
+  }
+
+  // CHECK-LABEL: cir.func @same_value
+  // CHECK:         cir.try_call @may_throw(%arg0) ^{{bb[0-9]+}}, ^[[LP:bb[0-9]+]] : (!s32i) -> ()
+  // CHECK:         cir.try_call @may_throw(%arg1) ^{{bb[0-9]+}}, ^[[LP]] : (!s32i) -> ()
+  // CHECK:       ^[[LP]]:
+  // CHECK-NEXT:    cir.eh.inflight_exception cleanup
+  // CHECK-NEXT:    cir.call @use(%arg0)
+  cir.func @same_value(%a: !s32i, %b: !s32i) personality(@__gxx_personality_v0) {
+    cir.try_call @may_throw(%a) ^bb1, ^bb3(%a : !s32i) : (!s32i) -> ()
+  ^bb1:
+    cir.try_call @may_throw(%b) ^bb2, ^bb3(%a : !s32i) : (!s32i) -> ()
+  ^bb2:
+    cir.return
+  ^bb3(%x: !s32i):
+    %e1, %t1 = cir.eh.inflight_exception cleanup
+    cir.call @use(%x) : (!s32i) -> ()
+    cir.resume.flat %e1, %t1
+  }
+}

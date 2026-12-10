@@ -1,0 +1,15 @@
+// RUN: cir-opt %s --cir-canonicalize -o - | FileCheck %s
+
+module {
+  cir.func @self_branch() {
+    cir.return
+  ^bb1:
+    cir.br ^bb1
+  }
+}
+
+// CHECK-LABEL: cir.func @self_branch(
+// CHECK-NEXT:    cir.return
+// CHECK-NEXT:  ^bb1:
+// CHECK-NEXT:    cir.br ^bb1
+// CHECK-NEXT:  }

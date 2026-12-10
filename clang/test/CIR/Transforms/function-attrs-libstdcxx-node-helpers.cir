@@ -1,0 +1,41 @@
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir-function-attrs)' \
+// RUN:   | FileCheck %s
+//
+// Verifies `cir-function-attrs` infers `nothrow`, `nofree`, `nosync`,
+// `norecurse`, `nocallback`, and `memory = [3, 3, 0, 0]` (`readwrite` on
+// accessible memory only, no inaccessible/errno memory, no pointer `nocapture`
+// or `readonly`) on the seven disassembly-verified zero-call GNU libstdc++
+// node-wiring helpers, adding `willreturn` only to the four loop-free
+// straight-line list helpers.
+
+!s32i = !cir.int<s, 32>
+!node = !cir.record<struct "_Rb_tree_node_base" {!s32i}>
+!lnode = !cir.record<struct "_List_node_base" {!s32i}>
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  // CHECK-DAG: #[[LOOPING:.*]] = #cir<extra({memory = array<i32: 3, 3, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow})>
+  // CHECK-DAG: #[[STRAIGHT:.*]] = #cir<extra({memory = array<i32: 3, 3, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+
+  // Looping helpers: no `willreturn`, no pointer `nocapture`/`readonly`.
+  // CHECK-DAG: cir.func private @_ZSt29_Rb_tree_insert_and_rebalancebPSt18_Rb_tree_node_baseS0_RS_(!cir.bool, !cir.ptr<!rec__Rb_tree_node_base>, !cir.ptr<!rec__Rb_tree_node_base>, !cir.ptr<!rec__Rb_tree_node_base>) extra(#[[LOOPING]])
+  cir.func private @_ZSt29_Rb_tree_insert_and_rebalancebPSt18_Rb_tree_node_baseS0_RS_(!cir.bool, !cir.ptr<!node>, !cir.ptr<!node>, !cir.ptr<!node>)
+
+  // CHECK-DAG: cir.func private @_ZSt28_Rb_tree_rebalance_for_erasePSt18_Rb_tree_node_baseRS_(!cir.ptr<!rec__Rb_tree_node_base>, !cir.ptr<!rec__Rb_tree_node_base>) -> !cir.ptr<!rec__Rb_tree_node_base> extra(#[[LOOPING]])
+  cir.func private @_ZSt28_Rb_tree_rebalance_for_erasePSt18_Rb_tree_node_baseRS_(!cir.ptr<!node>, !cir.ptr<!node>) -> !cir.ptr<!node>
+
+  // CHECK-DAG: cir.func private @_ZNSt8__detail15_List_node_base10_M_reverseEv(!cir.ptr<!rec__List_node_base>) extra(#[[LOOPING]])
+  cir.func private @_ZNSt8__detail15_List_node_base10_M_reverseEv(!cir.ptr<!lnode>)
+
+  // Straight-line loop-free helpers: include `willreturn`, no pointer `nocapture`/`readonly`.
+  // CHECK-DAG: cir.func private @_ZNSt8__detail15_List_node_base7_M_hookEPS0_(!cir.ptr<!rec__List_node_base>, !cir.ptr<!rec__List_node_base>) extra(#[[STRAIGHT]])
+  cir.func private @_ZNSt8__detail15_List_node_base7_M_hookEPS0_(!cir.ptr<!lnode>, !cir.ptr<!lnode>)
+
+  // CHECK-DAG: cir.func private @_ZNSt8__detail15_List_node_base9_M_unhookEv(!cir.ptr<!rec__List_node_base>) extra(#[[STRAIGHT]])
+  cir.func private @_ZNSt8__detail15_List_node_base9_M_unhookEv(!cir.ptr<!lnode>)
+
+  // CHECK-DAG: cir.func private @_ZNSt8__detail15_List_node_base11_M_transferEPS0_S1_(!cir.ptr<!rec__List_node_base>, !cir.ptr<!rec__List_node_base>, !cir.ptr<!rec__List_node_base>) extra(#[[STRAIGHT]])
+  cir.func private @_ZNSt8__detail15_List_node_base11_M_transferEPS0_S1_(!cir.ptr<!lnode>, !cir.ptr<!lnode>, !cir.ptr<!lnode>)
+
+  // CHECK-DAG: cir.func private @_ZNSt8__detail15_List_node_base4swapERS0_S1_(!cir.ptr<!rec__List_node_base>, !cir.ptr<!rec__List_node_base>) extra(#[[STRAIGHT]])
+  cir.func private @_ZNSt8__detail15_List_node_base4swapERS0_S1_(!cir.ptr<!lnode>, !cir.ptr<!lnode>)
+}

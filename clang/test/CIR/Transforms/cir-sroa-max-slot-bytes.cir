@@ -1,0 +1,40 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-sroa{refuse-unsplit-copies=false whole-copy-slices=false}))' --verify-each -o - | FileCheck %s --check-prefix=ALL
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-sroa{max-slot-bytes=32 refuse-unsplit-copies=false whole-copy-slices=false}))' --verify-each -o - | FileCheck %s --check-prefix=CAP
+//
+// The rules of cir-sroa are off here: this file tests how locals split;
+// sroa-rules.cir tests the rules.
+//
+// With `max-slot-bytes`, cir-sroa leaves a local larger than the limit whole:
+// its copy stays one copy instead of a copy per member. A small local still
+// splits. Here the limit is 32 bytes: the 40-byte `Big` stays whole and the
+// 8-byte `P` splits.
+
+!s32i = !cir.int<s, 32>
+!rec_Big = !cir.record<struct "Big" {!s32i, !s32i, !s32i, !s32i, !s32i, !s32i, !s32i, !s32i, !s32i, !s32i}>
+!rec_P = !cir.record<struct "P" {!s32i, !s32i}>
+module {
+  // Without a limit both split, and each copy becomes one copy per member.
+  // ALL-LABEL: cir.func @f(
+  // ALL-NOT:     cir.alloca !rec_Big
+  // ALL-NOT:     cir.alloca !rec_P
+  // ALL-COUNT-12: cir.copy {{.*}} : !cir.ptr<!s32i>
+  // ALL-NOT:     cir.copy
+  // CAP-LABEL: cir.func @f(
+  // CAP:         %[[BIG:.*]] = cir.alloca !rec_Big, !cir.ptr<!rec_Big>, ["big"]
+  // CAP-NOT:     cir.alloca !rec_P
+  // CAP:         cir.copy %arg0 to %[[BIG]] : !cir.ptr<!rec_Big>
+  // CAP-COUNT-2: cir.copy {{.*}} : !cir.ptr<!s32i>
+  // CAP-NOT:     cir.copy
+  cir.func @f(%arg0: !cir.ptr<!rec_Big>, %arg1: !cir.ptr<!rec_P>) -> !s32i {
+    %0 = cir.alloca !rec_Big, !cir.ptr<!rec_Big>, ["big"] {alignment = 4 : i64}
+    %1 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 4 : i64}
+    cir.copy %arg0 to %0 : !cir.ptr<!rec_Big>
+    cir.copy %arg1 to %1 : !cir.ptr<!rec_P>
+    %2 = cir.get_member %0[3] {name = "m3"} : !cir.ptr<!rec_Big> -> !cir.ptr<!s32i>
+    %3 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    %4 = cir.get_member %1[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    %5 = cir.load %4 : !cir.ptr<!s32i>, !s32i
+    %6 = cir.binop(add, %3, %5) : !s32i
+    cir.return %6 : !s32i
+  }
+}

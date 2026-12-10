@@ -1,0 +1,30 @@
+// cir.vtable.typeid_load, the marked RTTI read of a polymorphic typeid, lowers
+// to llvm.intr.typeid.load and then to llvm.typeid.load, keeping its type name
+// and layout. cir.polymorphic_typeid_marked becomes the Min module flag
+// "Polymorphic Typeid Marked".
+//
+// RUN: cir-opt %s | cir-opt | FileCheck %s --check-prefix=CIR
+// RUN: cir-opt %s --cir-to-llvm | FileCheck %s --check-prefix=MLIR
+// RUN: cir-translate %s -cir-to-llvmir --target aarch64-linux-android \
+// RUN:   --disable-cc-lowering | FileCheck %s --check-prefix=LLVM
+
+!u8i = !cir.int<u, 8>
+
+module attributes {cir.polymorphic_typeid_marked} {
+  // CIR-LABEL:  cir.func @reads(
+  // CIR:          cir.vtable.typeid_load %{{.*}}, "_ZTS1A" : !cir.vptr -> !cir.ptr<!u8i>
+  // CIR:          cir.vtable.typeid_load %{{.*}}, "_ZTSN12_GLOBAL__N_11BE" relative_layout : !cir.vptr -> !cir.ptr<!u8i>
+  // MLIR-LABEL: llvm.func @reads(
+  // MLIR:         llvm.intr.typeid.load %{{.*}} {type_name = "_ZTS1A"} : !llvm.ptr
+  // MLIR:         llvm.intr.typeid.load %{{.*}} {relative, type_name = "_ZTSN12_GLOBAL__N_11BE"} : !llvm.ptr
+  // LLVM-LABEL: define {{.*}}ptr @reads(
+  // LLVM:         call ptr @llvm.typeid.load(ptr %{{.*}}, metadata !"_ZTS1A", i1 false)
+  // LLVM:         call ptr @llvm.typeid.load(ptr %{{.*}}, metadata !"_ZTSN12_GLOBAL__N_11BE", i1 true)
+  cir.func @reads(%arg0: !cir.vptr, %arg1: !cir.vptr) -> !cir.ptr<!u8i> {
+    %0 = cir.vtable.typeid_load %arg0, "_ZTS1A" : !cir.vptr -> !cir.ptr<!u8i>
+    %1 = cir.vtable.typeid_load %arg1, "_ZTSN12_GLOBAL__N_11BE" relative_layout : !cir.vptr -> !cir.ptr<!u8i>
+    cir.return %1 : !cir.ptr<!u8i>
+  }
+}
+
+// LLVM: !{i32 8, !"Polymorphic Typeid Marked", i32 1}

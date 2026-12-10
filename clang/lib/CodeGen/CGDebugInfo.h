@@ -181,6 +181,9 @@ class CGDebugInfo {
   /// The key is coroutine real parameters, value is DIVariable in LLVM IR.
   Param2DILocTy ParamDbgMappings;
 
+  /// setTemplateArgSymbolsByName.
+  bool TemplateArgSymbolsByName = false;
+
   /// Key Instructions bookkeeping.
   /// Source atoms are identified by a {AtomGroup, InlinedAt} pair, meaning
   /// AtomGroup numbers can be repeated across different functions.
@@ -618,6 +621,94 @@ public:
   void addHeapAllocSiteMetadata(llvm::CallBase *CallSite, QualType AllocatedTy,
                                 SourceLocation Loc);
 
+  /// \name Debug information without LLVM IR objects
+  /// ClangIR's CIRGen describes its functions, variables and scopes with
+  /// this class but makes no LLVM IR. These build the nodes the Emit*
+  /// functions above build and return them, instead of attaching them to an
+  /// llvm::Function or llvm::GlobalVariable or inserting a debug record. The
+  /// Emit* functions are built on them, so both give the same nodes.
+  /// @{
+
+  /// What a description reads from a function's or a variable's LLVM IR
+  /// object, for one described without it.
+  struct SymbolInfo {
+    StringRef Name;
+    bool LocalLinkage = false;
+  };
+
+  /// Receives one declaration of a local variable: what a dbg.declare record
+  /// would carry.
+  using DeclareSink = llvm::function_ref<void(
+      llvm::DILocalVariable *, llvm::DIExpression *, llvm::DILocation *)>;
+
+  /// Begins a function definition as emitFunctionStart does, and returns its
+  /// subprogram. \p Reused is set when the subprogram is an earlier
+  /// definition's, which emitFunctionStart does not attach.
+  llvm::DISubprogram *beginFunctionDefinition(GlobalDecl GD, SourceLocation Loc,
+                                              SourceLocation ScopeLoc,
+                                              QualType FnType, SymbolInfo Fn,
+                                              bool CurFnIsThunk, bool &Reused);
+
+  /// Ends the function definition begun last, as EmitFunctionEnd does.
+  /// \p SP is its subprogram.
+  void endFunctionDefinition(llvm::DISubprogram *SP);
+
+  /// The declaration subprogram that a call to \p Callee names for call-site
+  /// information, as EmitFuncDeclForCallSite makes it, or null when it makes
+  /// none.
+  llvm::DISubprogram *getCallSiteDeclaration(QualType CalleeType,
+                                             GlobalDecl Callee);
+
+  /// Opens a lexical block, as EmitLexicalBlockStart does.
+  void beginLexicalBlock(SourceLocation Loc);
+
+  /// Closes the innermost lexical block, as EmitLexicalBlockEnd does.
+  void endLexicalBlock(SourceLocation Loc);
+
+  /// The innermost scope: a lexical block or the function's subprogram, or
+  /// null outside a function.
+  llvm::DIScope *getCurrentScope() const;
+
+  /// Declares a local variable, as EmitDeclareOfAutoVariable does. \p Sink
+  /// receives each declaration. Returns the variable, or null.
+  llvm::DILocalVariable *declareAutoVariable(const VarDecl *VD,
+                                             bool UsePointerValue,
+                                             DeclareSink Sink);
+
+  /// Declares a parameter, as EmitDeclareOfArgVariable does.
+  llvm::DILocalVariable *declareArgVariable(const VarDecl *VD, unsigned ArgNo,
+                                            bool UsePointerValue,
+                                            DeclareSink Sink);
+
+  /// Describes a global variable, as EmitGlobalVariable does. \p Attach
+  /// receives each expression the variable gets.
+  void describeGlobalVariable(
+      const VarDecl *D, SymbolInfo Var,
+      llvm::function_ref<void(llvm::DIGlobalVariableExpression *)> Attach);
+
+  /// Describes a label, as EmitLabel does: the label and the location of its
+  /// record, or nulls.
+  std::pair<llvm::DILabel *, llvm::DILocation *>
+  describeLabel(const LabelDecl *D);
+
+  /// Describes the vtable symbol of \p RD, as emitVTableSymbol does, or null.
+  llvm::DIGlobalVariableExpression *
+  describeVTableSymbol(const CXXRecordDecl *RD, SymbolInfo VTable,
+                       bool DeclarationForLinker);
+
+  /// Describes the global of string literal \p S, as
+  /// AddStringLiteralDebugInfo does, or null.
+  llvm::DIGlobalVariableExpression *
+  describeStringLiteral(const StringLiteral *S);
+
+  /// With \p ByName, a template value parameter whose value is the address
+  /// of a function or variable holds the symbol's name as an MDString,
+  /// instead of an LLVM IR global that would have to be made for it.
+  void setTemplateArgSymbolsByName(bool ByName) {
+    TemplateArgSymbolsByName = ByName;
+  }
+  /// @}
+
   void completeType(const EnumDecl *ED);
   void completeType(const RecordDecl *RD);
   void completeRequiredType(const RecordDecl *RD);
@@ -682,6 +773,21 @@ public:
   /// that it is supported and enabled.
   llvm::DINode::DIFlags getCallSiteRelatedAttrs() const;
 
+  /// For ClangIR, which builds the rest of its debug info itself and takes
+  /// record types and the declarations of members from here.
+  StringRef getRecordName(const RecordDecl *RD) { return getClassName(RD); }
+  unsigned getDeclLine(SourceLocation Loc) { return getLineNumber(Loc); }
+  llvm::DIFile *getDeclFile(SourceLocation Loc) { return getOrCreateFile(Loc); }
+  llvm::DISubprogram *getMethodDeclaration(const CXXMethodDecl *MD) {
+    return getFunctionDeclaration(MD);
+  }
+  llvm::DIDerivedType *getStaticDataMemberDeclaration(const VarDecl *VD) {
+    return getOrCreateStaticDataMemberDeclarationOrNull(VD);
+  }
+  void setFunctionScope(const Decl *D, llvm::DISubprogram *SP) {
+    RegionMap[D].reset(SP);
+  }
+
 private:
   /// Amend \p I's DebugLoc with \p Group (its source atom group) and \p
   /// Rank (lower nonzero rank is higher precedence). Does nothing if \p I
@@ -697,6 +803,10 @@ private:
                                      std::optional<unsigned> ArgNo,
                                      CGBuilderTy &Builder,
                                      const bool UsePointerValue = false);
+  llvm::DILocalVariable *EmitDeclare(const VarDecl *decl,
+                                     std::optional<unsigned> ArgNo,
+                                     const bool UsePointerValue,
+                                     DeclareSink Sink);
 
   /// Emit call to llvm.dbg.declare for a binding declaration.
   /// Returns a pointer to the DILocalVariable associated with the
@@ -705,6 +815,23 @@ private:
                                      std::optional<unsigned> ArgNo,
                                      CGBuilderTy &Builder,
                                      const bool UsePointerValue = false);
+  llvm::DILocalVariable *EmitDeclare(const BindingDecl *decl,
+                                     std::optional<unsigned> ArgNo,
+                                     const bool UsePointerValue,
+                                     DeclareSink Sink);
+
+  /// The subprogram of a function definition beginning. \p Reused is set when
+  /// the function already had a definition subprogram, which is returned.
+  llvm::DISubprogram *beginFunction(GlobalDecl GD, SourceLocation Loc,
+                                    SourceLocation ScopeLoc, QualType FnType,
+                                    SymbolInfo Fn, bool CurFuncIsThunk,
+                                    bool &Reused);
+
+  /// The subprogram EmitFunctionDecl makes, or null without a declaration.
+  llvm::DISubprogram *createFunctionDeclaration(GlobalDecl GD,
+                                                SourceLocation Loc,
+                                                QualType FnType,
+                                                bool IsDeclForCallSite);
 
   struct BlockByRefType {
     /// The wrapper struct used inside the __block_literal struct.
@@ -826,10 +953,11 @@ private:
   /// anonymous decl and create static variables for them. The first
   /// time this is called it needs to be on a union and then from
   /// there we can have additional unnamed fields.
-  llvm::DIGlobalVariableExpression *
-  CollectAnonRecordDecls(const RecordDecl *RD, llvm::DIFile *Unit,
-                         unsigned LineNo, StringRef LinkageName,
-                         llvm::GlobalVariable *Var, llvm::DIScope *DContext);
+  llvm::DIGlobalVariableExpression *CollectAnonRecordDecls(
+      const RecordDecl *RD, llvm::DIFile *Unit, unsigned LineNo,
+      StringRef LinkageName, bool LocalLinkage,
+      llvm::function_ref<void(llvm::DIGlobalVariableExpression *)> Attach,
+      llvm::DIScope *DContext);
 
   /// Get the printing policy for producing names for debug info.
   PrintingPolicy getPrintingPolicy() const;
@@ -857,7 +985,7 @@ private:
   /// stub function.
   StringRef getDynamicInitializerName(const VarDecl *VD,
                                       DynamicInitKind StubKind,
-                                      llvm::Function *InitFn);
+                                      StringRef InitFnName);
 
   /// Get line number for the location. If location is invalid
   /// then use current location.

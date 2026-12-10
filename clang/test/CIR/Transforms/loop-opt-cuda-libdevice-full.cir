@@ -1,0 +1,124 @@
+// RUN: cir-opt %s --cir-loop-opt="transforms=licm,parallel" | FileCheck %s
+
+// Verifies `LoopAnalysis.cpp::isPureScalarMathDeclName` recognizes all 316
+// mechanically audited scalar CUDA 12.8 `libdevice.10.bc` `__nv_*` functions
+// for LICM and `parallel = true` (GELU `__nv_erff`, normalization
+// `__nv_norm3df`, quantization `__nv_float2int_rn`, fast `__nv_fast_exp10f`,
+// `__nv_atan2f`), while rejecting `strictfp`-constrained calls and out-pointer
+// `__nv_sincosf` / `__nv_nanf`.
+
+!s32i = !cir.int<s, 32>
+!f32 = !cir.float
+#fn_strict = #cir<extra({strictfp})>
+
+module {
+  cir.func private @__nv_erff(!f32) -> !f32
+  cir.func private @__nv_norm3df(!f32, !f32, !f32) -> !f32
+  cir.func private @__nv_float2int_rn(!f32) -> !s32i
+  cir.func private @__nv_fast_exp10f(!f32) -> !f32
+  cir.func private @__nv_atan2f(!f32, !f32) -> !f32
+  cir.func private @__nv_sincosf(!f32, !cir.ptr<!f32>, !cir.ptr<!f32>)
+
+  // 1. Positive: loop-invariant CUDA 12.8 `libdevice` scalar calls hoist out
+  //    of `cir.for` and keep `parallel = true`.
+  // CHECK-LABEL: cir.func dso_local @pos_cuda_libdevice_licm
+  // CHECK: cir.call @__nv_erff
+  // CHECK: cir.call @__nv_norm3df
+  // CHECK: cir.call @__nv_fast_exp10f
+  // CHECK: cir.call @__nv_atan2f
+  // CHECK: cir.call @__nv_float2int_rn
+  // CHECK: cir.for : cond {
+  // CHECK-NOT: cir.call @__nv_erff
+  // CHECK-NOT: cir.call @__nv_norm3df
+  // CHECK-NOT: cir.call @__nv_fast_exp10f
+  // CHECK-NOT: cir.call @__nv_atan2f
+  // CHECK-NOT: cir.call @__nv_float2int_rn
+  // CHECK: parallel = true
+  cir.func dso_local @pos_cuda_libdevice_licm(%out: !cir.ptr<!s32i>, %n: !s32i, %a: !f32, %b: !f32, %c: !f32) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %zero = cir.const #cir.int<0> : !s32i
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %e = cir.call @__nv_erff(%a) : (!f32) -> !f32
+      %nm = cir.call @__nv_norm3df(%a, %b, %c) : (!f32, !f32, !f32) -> !f32
+      %ex = cir.call @__nv_fast_exp10f(%b) : (!f32) -> !f32
+      %at = cir.call @__nv_atan2f(%a, %b) : (!f32, !f32) -> !f32
+      %s1 = cir.binop(add, %e, %nm) : !f32
+      %s2 = cir.binop(add, %ex, %at) : !f32
+      %s3 = cir.binop(add, %s1, %s2) : !f32
+      %q = cir.call @__nv_float2int_rn(%s3) : (!f32) -> !s32i
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      cir.store %q, %p : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 2. NEGATIVE: `cir.call_strictfp` MUST stay inside the loop (never hoisted)!
+  // CHECK-LABEL: cir.func dso_local @neg_cuda_strictfp_no_hoist
+  // CHECK-NOT: cir.call @__nv_erff
+  // CHECK: cir.for : cond {
+  // CHECK: cir.call @__nv_erff
+  cir.func dso_local @neg_cuda_strictfp_no_hoist(%out: !cir.ptr<!f32>, %n: !s32i, %a: !f32) extra(#fn_strict) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %zero = cir.const #cir.int<0> : !s32i
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %e = cir.call @__nv_erff(%a) : (!f32) -> !f32
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+      cir.store %e, %p : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 3. NEGATIVE: out-pointer `__nv_sincosf` writes through pointers -> MUST
+  //    stay inside the loop and never mark `parallel = true`!
+  // CHECK-LABEL: cir.func dso_local @neg_cuda_sincosf_out_ptr
+  // CHECK-NOT: cir.call @__nv_sincosf
+  // CHECK: cir.for : cond {
+  // CHECK: cir.call @__nv_sincosf
+  // CHECK-NOT: parallel = true
+  cir.func dso_local @neg_cuda_sincosf_out_ptr(%s: !cir.ptr<!f32>, %c: !cir.ptr<!f32>, %n: !s32i, %a: !f32) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %zero = cir.const #cir.int<0> : !s32i
+    cir.store %zero, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      cir.call @__nv_sincosf(%a, %s, %c) : (!f32, !cir.ptr<!f32>, !cir.ptr<!f32>) -> ()
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+}

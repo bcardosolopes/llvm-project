@@ -1,0 +1,29 @@
+// RUN: cir-opt %s | cir-opt | FileCheck %s
+// RUN: cir-opt %S/Inputs/asm-goto-target-operands-invalid.cir -split-input-file -verify-diagnostics
+
+// Each target of a `cir.asm.goto` takes the values of its block's arguments,
+// as a `cir.br` does: here the label block `^bb2` merges a value that the asm
+// goto passes with one that a plain branch passes.
+
+!s32i = !cir.int<s, 32>
+
+module {
+  cir.func @label_merge(%arg0: !s32i, %arg1: !s32i) -> !s32i {
+    cir.asm.goto(x86_att,
+      out = [],
+      in = [%arg0 : !s32i],
+      in_out = [],
+      {"testl $0, $0; jne ${1:l}" "r,!i"}) side_effects labels ["lab"] targets [^bb1, ^bb2(%arg1 : !s32i)]
+  ^bb1:
+    cir.br ^bb2(%arg0 : !s32i)
+  ^bb2(%0: !s32i):
+    cir.return %0 : !s32i
+  }
+  // CHECK-LABEL: cir.func @label_merge(
+  // CHECK:         cir.asm.goto(x86_att,
+  // CHECK:         side_effects labels ["lab"] targets [^[[FALL:bb[0-9]+]], ^[[LAB:bb[0-9]+]](%arg1 : !s32i)]
+  // CHECK:       ^[[FALL]]:
+  // CHECK-NEXT:    cir.br ^[[LAB]](%arg0 : !s32i)
+  // CHECK:       ^[[LAB]](%[[V:.*]]: !s32i):
+  // CHECK-NEXT:    cir.return %[[V]]
+}

@@ -1,0 +1,76 @@
+// RUN: cir-opt %s -cir-sccp -o - | FileCheck %s
+
+!s32i = !cir.int<s, 32>
+
+module {
+  // The comparison folds, the false arm is erased, and the value that
+  // reaches the join only through the true arm is a constant.
+  // CHECK-LABEL: cir.func @decided_branch
+  // CHECK-NOT:     cir.brcond
+  // CHECK-NOT:     cir.binop(mul
+  // CHECK:         %[[V:.*]] = cir.binop(add, %arg0, %{{.*}}) : !s32i
+  // CHECK-NEXT:    cir.br ^bb{{[0-9]+}}(%[[V]] : !s32i)
+  cir.func @decided_branch(%arg0: !s32i) -> !s32i {
+    %0 = cir.const #cir.int<1> : !s32i
+    %1 = cir.cmp(eq, %0, %0) : !s32i, !cir.bool
+    cir.brcond %1 ^bb1, ^bb2
+  ^bb1:
+    %2 = cir.binop(add, %arg0, %0) : !s32i
+    cir.br ^bb3(%2 : !s32i)
+  ^bb2:
+    %3 = cir.binop(mul, %arg0, %arg0) : !s32i
+    cir.br ^bb3(%3 : !s32i)
+  ^bb3(%4: !s32i):
+    cir.return %4 : !s32i
+  }
+
+  // A block argument with one live incoming constant.
+  // CHECK-LABEL: cir.func @constant_block_arg
+  // CHECK:         %[[C:.*]] = cir.const #cir.int<7> : !s32i
+  // CHECK-NOT:     cir.brcond
+  // CHECK:         cir.return %[[C]]
+  cir.func @constant_block_arg(%arg0: !s32i) -> !s32i {
+    %0 = cir.const #cir.int<7> : !s32i
+    %1 = cir.const #cir.bool<false> : !cir.bool
+    cir.brcond %1 ^bb1(%arg0 : !s32i), ^bb2
+  ^bb2:
+    cir.br ^bb1(%0 : !s32i)
+  ^bb1(%2: !s32i):
+    cir.return %2 : !s32i
+  }
+
+  // A switch on a constant takes its case.
+  // CHECK-LABEL: cir.func @decided_switch
+  // CHECK-NOT:     cir.switch.flat
+  // CHECK:         %[[C:.*]] = cir.const #cir.int<20> : !s32i
+  // CHECK:         cir.return %[[C]]
+  cir.func @decided_switch() -> !s32i {
+    %0 = cir.const #cir.int<2> : !s32i
+    cir.switch.flat %0 : !s32i, ^bb1 [
+      1: ^bb2,
+      2: ^bb3
+    ]
+  ^bb1:
+    %1 = cir.const #cir.int<0> : !s32i
+    cir.return %1 : !s32i
+  ^bb2:
+    %2 = cir.const #cir.int<10> : !s32i
+    cir.return %2 : !s32i
+  ^bb3:
+    %3 = cir.const #cir.int<20> : !s32i
+    cir.return %3 : !s32i
+  }
+
+  // A branch on an argument stays.
+  // CHECK-LABEL: cir.func @undecided
+  // CHECK:         cir.brcond %arg0
+  cir.func @undecided(%arg0: !cir.bool) -> !s32i {
+    %0 = cir.const #cir.int<1> : !s32i
+    %1 = cir.const #cir.int<2> : !s32i
+    cir.brcond %arg0 ^bb1, ^bb2
+  ^bb1:
+    cir.return %0 : !s32i
+  ^bb2:
+    cir.return %1 : !s32i
+  }
+}

@@ -1,0 +1,86 @@
+// RUN: cir-opt %s \
+// RUN:   --pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg{forward-records=true}))' \
+// RUN:   -o - | FileCheck %s --check-prefix=REC
+// RUN: cir-opt %s \
+// RUN:   --pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg{forward-members=true}))' \
+// RUN:   -o - | FileCheck %s --check-prefix=MEM
+//
+// A case label inside an earlier case's compound statement, as in Duff's
+// device, is a `cir.case` nested in that case's scope after a store. The
+// switch enters it past the store, so neither forwarding may give a read in
+// it the stored value. Both keep their locals in a function with such a
+// switch.
+
+!s32i = !cir.int<s, 32>
+!rec_S = !cir.record<struct "S" {!s32i, !s32i}>
+
+module {
+  // S s; int r = -1; switch (k) { case 0: { s = *p; case 1: r = s.a; } }
+  // Forwarded, the read in case 1 would use the load of *p, which the switch
+  // skips for k == 1.
+  // REC-LABEL: cir.func @records_case(
+  // REC-NEXT: cir.alloca !rec_S
+  // REC-NOT: cir.extract_member
+  // REC: cir.return
+  cir.func @records_case(%k: !s32i, %p: !cir.ptr<!rec_S>) -> !s32i {
+    %s = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s"] {alignment = 4 : i64}
+    %r = cir.alloca !s32i, !cir.ptr<!s32i>, ["r", init] {alignment = 4 : i64}
+    %m1 = cir.const #cir.int<-1> : !s32i
+    cir.store %m1, %r : !s32i, !cir.ptr<!s32i>
+    cir.switch(%k : !s32i) {
+      cir.case(equal, [#cir.int<0> : !s32i]) {
+        cir.scope {
+          %v = cir.load align(4) %p : !cir.ptr<!rec_S>, !rec_S
+          cir.store align(4) %v, %s : !rec_S, !cir.ptr<!rec_S>
+          cir.case(equal, [#cir.int<1> : !s32i]) {
+            %a = cir.get_member %s[0] {name = "a"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+            %x = cir.load align(4) %a : !cir.ptr<!s32i>, !s32i
+            cir.store %x, %r : !s32i, !cir.ptr<!s32i>
+            cir.yield
+          }
+        }
+        cir.yield
+      }
+      cir.yield
+    }
+    %res = cir.load %r : !cir.ptr<!s32i>, !s32i
+    cir.return %res : !s32i
+  }
+
+  // S s; s.a = 0; int r = -1;
+  // switch (k) { case 0: { s.a = 7; case 1: r = s.a; } }
+  // For k == 1 the load reads 0, not 7.
+  // MEM-LABEL: cir.func @members_case(
+  // MEM: cir.case(equal, [#cir.int<1> : !s32i]) {
+  // MEM-NEXT: %[[A:.*]] = cir.get_member %{{.*}}[0] {name = "a"}
+  // MEM-NEXT: %[[X:.*]] = cir.load align(4) %[[A]] : !cir.ptr<!s32i>, !s32i
+  // MEM-NEXT: cir.store %[[X]], %{{.*}} : !s32i, !cir.ptr<!s32i>
+  cir.func @members_case(%k: !s32i) -> !s32i {
+    %s = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s"] {alignment = 4 : i64}
+    %r = cir.alloca !s32i, !cir.ptr<!s32i>, ["r", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    %a0 = cir.get_member %s[0] {name = "a"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+    cir.store align(4) %z, %a0 : !s32i, !cir.ptr<!s32i>
+    %m1 = cir.const #cir.int<-1> : !s32i
+    cir.store %m1, %r : !s32i, !cir.ptr<!s32i>
+    cir.switch(%k : !s32i) {
+      cir.case(equal, [#cir.int<0> : !s32i]) {
+        cir.scope {
+          %seven = cir.const #cir.int<7> : !s32i
+          %a1 = cir.get_member %s[0] {name = "a"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+          cir.store align(4) %seven, %a1 : !s32i, !cir.ptr<!s32i>
+          cir.case(equal, [#cir.int<1> : !s32i]) {
+            %a2 = cir.get_member %s[0] {name = "a"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+            %x = cir.load align(4) %a2 : !cir.ptr<!s32i>, !s32i
+            cir.store %x, %r : !s32i, !cir.ptr<!s32i>
+            cir.yield
+          }
+        }
+        cir.yield
+      }
+      cir.yield
+    }
+    %res = cir.load %r : !cir.ptr<!s32i>, !s32i
+    cir.return %res : !s32i
+  }
+}

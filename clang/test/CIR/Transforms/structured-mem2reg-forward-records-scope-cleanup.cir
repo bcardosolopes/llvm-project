@@ -1,0 +1,77 @@
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir.func( \
+// RUN:   cir-structured-mem2reg{forward-records=true}))' -o - | FileCheck %s
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir.func( \
+// RUN:   cir-structured-mem2reg{forward-records=true \
+// RUN:   forward-records-auto-var-init=true}))' -o - | FileCheck %s
+
+// A `cir.scope` may carry a cleanup region, which runs when the scope is
+// left. The record forwarding does not model it, so it skips a function
+// that has one, as member forwarding does. CIRGen leaves that region
+// empty; these come from text.
+
+!s32i = !cir.int<s, 32>
+!void = !cir.void
+!u64i = !cir.int<u, 64>
+!rec_S = !cir.record<struct "S" {!s32i, !s32i}>
+module attributes {cir.triple = "aarch64-unknown-linux-android26",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @use(!s32i)
+
+  // A read in the cleanup of a scope after the store keeps the local.
+  // CHECK-LABEL: cir.func @readInCleanup(
+  // CHECK: cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s"]
+  // CHECK: } cleanup {
+  // CHECK: cir.load %{{.*}} : !cir.ptr<!s32i>, !s32i
+  cir.func @readInCleanup(%arg0: !cir.ptr<!rec_S>) {
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s"] {alignment = 4 : i64}
+    %v = cir.load %arg0 : !cir.ptr<!rec_S>, !rec_S
+    cir.store %v, %0 : !rec_S, !cir.ptr<!rec_S>
+    cir.scope {
+      cir.yield
+    } cleanup {
+      %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+      %2 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+      cir.call @use(%2) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // A function with a cleanup region elsewhere keeps the local too.
+  // CHECK-LABEL: cir.func @cleanupElsewhere(
+  // CHECK: cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s"]
+  cir.func @cleanupElsewhere(%arg0: !cir.ptr<!rec_S>, %arg1: !s32i) {
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s"] {alignment = 4 : i64}
+    %v = cir.load %arg0 : !cir.ptr<!rec_S>, !rec_S
+    cir.store %v, %0 : !rec_S, !cir.ptr<!rec_S>
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+    %2 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    cir.call @use(%2) : (!s32i) -> ()
+    cir.scope {
+      cir.yield
+    } cleanup {
+      cir.call @use(%arg1) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // The same read without a cleanup region forwards, and the local goes.
+  // CHECK-LABEL: cir.func @noCleanup(
+  // CHECK-NOT: cir.alloca
+  // CHECK: %[[V:.*]] = cir.load %arg0 : !cir.ptr<!rec_S>, !rec_S
+  // CHECK: %[[A:.*]] = cir.extract_member %[[V]][0] : !rec_S -> !s32i
+  // CHECK: cir.call @use(%[[A]])
+  cir.func @noCleanup(%arg0: !cir.ptr<!rec_S>) {
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s"] {alignment = 4 : i64}
+    %v = cir.load %arg0 : !cir.ptr<!rec_S>, !rec_S
+    cir.store %v, %0 : !rec_S, !cir.ptr<!rec_S>
+    cir.scope {
+      %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+      %2 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+      cir.call @use(%2) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+}

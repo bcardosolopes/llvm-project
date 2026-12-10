@@ -1,0 +1,66 @@
+// RUN: cir-opt %s -cir-flatten-cfg -o - | FileCheck %s
+// RUN: sed -e '/cir.debug.value/d' %s | cir-opt -cir-flatten-cfg -o - \
+// RUN:   | FileCheck %s
+//
+// CIRGen ends a handler with its own call of __cxa_end_catch when cleanups
+// enclose the try (here `outer`'s destructor). FlattenCFG then must not end
+// the catch again. A debug value after that call (-g, the CIRGen producer)
+// hid the call from the check, and the handler's normal exit called
+// __cxa_end_catch twice. The output is the same with and without it.
+
+// CHECK-LABEL: cir.func dso_local @_Z1hi(
+// CHECK:         cir.try_call @__cxa_end_catch() ^{{bb[0-9]+}}, ^{{bb[0-9]+}} {cir.end_catch_call}
+// CHECK-NOT:     cir.catch_param end
+// CHECK:         cir.return
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+#fn_attr = #cir<extra({mustprogress, "no-trapping-math" = "true", "stack-protector-buffer-size" = "8"})>
+#fn_attr1 = #cir<extra({nothrow = #cir.nothrow})>
+#fn_attr2 = #cir<extra({"no-trapping-math" = "true", "stack-protector-buffer-size" = "8"})>
+#fn_attr3 = #cir<extra({"no-trapping-math" = "true", nothrow = #cir.nothrow, "stack-protector-buffer-size" = "8", unnamed_addr})>
+!rec_Guard = !cir.record<struct "Guard" padded {!u8i}>
+module attributes {cir.triple = "aarch64-unknown-linux-android29", cir.lang = #cir.lang<cxx>} {
+  cir.global "private"  constant external  @_ZTIi : !cir.ptr<!u8i>
+  cir.func private @__gxx_personality_v0(...) -> i32 attributes {cir.no_proto_attrs}
+  cir.func private @_Z1gi(!s32i) -> !s32i extra(#fn_attr2)
+  cir.func private @_ZN5GuardD1Ev(!cir.ptr<!rec_Guard>) extra(#fn_attr1)
+  cir.func private @_Z9may_throwi(!s32i) extra(#fn_attr2)
+  cir.func private @__cxa_end_catch() attributes {cir.no_proto_attrs}
+  cir.func dso_local @_Z1hi(%arg0: !s32i) -> !s32i personality(@__gxx_personality_v0) extra(#fn_attr)  {
+    %0 = cir.const #cir.int<2> : !s32i
+    %1 = cir.const #cir.int<0> : !s32i
+    %2 = cir.alloca !rec_Guard, !cir.ptr<!rec_Guard>, ["outer"] {alignment = 1 : i64}
+    %3 = cir.alloca !s32i, !cir.ptr<!s32i>, ["r", init] {alignment = 4 : i64}
+    cir.lifetime.start %2 : !cir.ptr<!rec_Guard>
+    cir.lifetime.start %3 : !cir.ptr<!s32i>
+    cir.store align(4) %1, %3 : !s32i, !cir.ptr<!s32i>
+    cir.scope {
+      cir.try {
+        cir.call exception @_Z9may_throwi(%arg0) : (!s32i) -> ()
+        cir.yield
+      } catch all {
+        %5 = cir.catch_param : !cir.ptr<!void> {cir.end_catch_normal_cleanup}
+        %6 = cir.call exception @_Z1gi(%arg0) : (!s32i) -> !s32i cleanup {
+          cir.catch_param end {cir.end_catch_eh_cleanup}
+          cir.call @_ZN5GuardD1Ev(%2) nothrow : (!cir.ptr<!rec_Guard>) -> () extra(#fn_attr1)
+          cir.yield
+        }
+        %7 = cir.binop(mul, %6, %0) nsw : !s32i
+        cir.store align(4) %7, %3 : !s32i, !cir.ptr<!s32i>
+        cir.call exception @__cxa_end_catch() {cir.end_catch_call} : () -> () cleanup {
+          cir.call @_ZN5GuardD1Ev(%2) nothrow : (!cir.ptr<!rec_Guard>) -> () extra(#fn_attr1)
+          cir.yield
+        }
+        cir.debug.value %arg0 {varInfo = "x"} : !s32i
+        cir.yield
+      }
+    }
+    %4 = cir.load align(4) %3 : !cir.ptr<!s32i>, !s32i
+    cir.lifetime.end %3 : !cir.ptr<!s32i>
+    cir.call @_ZN5GuardD1Ev(%2) nothrow : (!cir.ptr<!rec_Guard>) -> () extra(#fn_attr1)
+    cir.lifetime.end %2 : !cir.ptr<!rec_Guard>
+    cir.return %4 : !s32i
+  }
+}

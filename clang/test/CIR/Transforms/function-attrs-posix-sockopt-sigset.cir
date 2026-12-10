@@ -1,0 +1,86 @@
+// RUN: cir-opt %s --split-input-file --cir-function-attrs -o - | FileCheck %s
+//
+// Verifies `FunctionAttrs.cpp` annotates 9 disassembly-verified POSIX/Linux
+// networking, epoll, timestamp, and signal-set operations (`epoll_ctl`,
+// `setsockopt`, `getsockopt`, `utimensat`, `sigemptyset`, `sigfillset`,
+// `sigaddset`, `sigdelset`, `sigismember`) with precise `readonly` /
+// `writeonly` / `noescape` and `argmem` / `inaccessiblemem` / `errnomem`
+// effects, gating Linux-only `epoll_ctl` on Linux triples and keeping Windows,
+// wrong-signature decoys, and `-fno-builtin` bare.
+
+// 1. Positive (Linux): all 9 annotated cleanly.
+// CHECK-LABEL: module attributes {cir.triple = "x86_64-unknown-linux-gnu"}
+// CHECK: cir.func private @epoll_ctl(!s32i, !s32i, !s32i, !cir.ptr<!void> {cir.noescape, cir.readonly}) -> !s32i extra(
+// CHECK: cir.func private @setsockopt(!s32i, !s32i, !s32i, !cir.ptr<!void> {cir.noescape, cir.readonly}, !u32i) -> !s32i extra(
+// CHECK: cir.func private @getsockopt(!s32i, !s32i, !s32i, !cir.ptr<!void> {cir.noescape, cir.writeonly}, !cir.ptr<!u32i> {cir.noescape}) -> !s32i extra(
+// CHECK: cir.func private @utimensat(!s32i, !cir.ptr<!s8i> {cir.noescape, cir.readonly}, !cir.ptr<!void> {cir.noescape, cir.readonly}, !s32i) -> !s32i extra(
+// CHECK: cir.func private @sigemptyset(!cir.ptr<!void> {cir.noescape, cir.writeonly}) -> !s32i extra(
+// CHECK: cir.func private @sigfillset(!cir.ptr<!void> {cir.noescape, cir.writeonly}) -> !s32i extra(
+// CHECK: cir.func private @sigaddset(!cir.ptr<!void> {cir.noescape}, !s32i) -> !s32i extra(
+// CHECK: cir.func private @sigdelset(!cir.ptr<!void> {cir.noescape}, !s32i) -> !s32i extra(
+// CHECK: cir.func private @sigismember(!cir.ptr<!void> {cir.noescape, cir.readonly}, !s32i) -> !s32i extra(
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!s8i = !cir.int<s, 8>
+!void = !cir.void
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  cir.func private @epoll_ctl(!s32i, !s32i, !s32i, !cir.ptr<!void>) -> !s32i
+  cir.func private @setsockopt(!s32i, !s32i, !s32i, !cir.ptr<!void>, !u32i) -> !s32i
+  cir.func private @getsockopt(!s32i, !s32i, !s32i, !cir.ptr<!void>, !cir.ptr<!u32i>) -> !s32i
+  cir.func private @utimensat(!s32i, !cir.ptr<!s8i>, !cir.ptr<!void>, !s32i) -> !s32i
+  cir.func private @sigemptyset(!cir.ptr<!void>) -> !s32i
+  cir.func private @sigfillset(!cir.ptr<!void>) -> !s32i
+  cir.func private @sigaddset(!cir.ptr<!void>, !s32i) -> !s32i
+  cir.func private @sigdelset(!cir.ptr<!void>, !s32i) -> !s32i
+  cir.func private @sigismember(!cir.ptr<!void>, !s32i) -> !s32i
+}
+
+// -----
+
+// 2. Darwin: POSIX `setsockopt`/`getsockopt`/`sig*`/`utimensat` annotate;
+//    Linux-only `epoll_ctl` stays bare!
+// CHECK-LABEL: module attributes {cir.triple = "arm64-apple-macosx14.0.0"}
+// CHECK: cir.func private @epoll_ctl(!s32i, !s32i, !s32i, !cir.ptr<!void>) -> !s32i{{$}}
+// CHECK: cir.func private @setsockopt(!s32i, !s32i, !s32i, !cir.ptr<!void> {cir.noescape, cir.readonly}, !u32i) -> !s32i extra(
+// CHECK: cir.func private @sigemptyset(!cir.ptr<!void> {cir.noescape, cir.writeonly}) -> !s32i extra(
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!void = !cir.void
+
+module attributes {cir.triple = "arm64-apple-macosx14.0.0"} {
+  cir.func private @epoll_ctl(!s32i, !s32i, !s32i, !cir.ptr<!void>) -> !s32i
+  cir.func private @setsockopt(!s32i, !s32i, !s32i, !cir.ptr<!void>, !u32i) -> !s32i
+  cir.func private @sigemptyset(!cir.ptr<!void>) -> !s32i
+}
+
+// -----
+
+// 3. Windows & `-fno-builtin`: stay bare!
+// CHECK-LABEL: module attributes {cir.triple = "x86_64-pc-windows-msvc"}
+// CHECK: cir.func private @setsockopt(!s32i, !s32i, !s32i, !cir.ptr<!void>, !u32i) -> !s32i{{$}}
+// CHECK: cir.func private @sigismember(!cir.ptr<!void>, !s32i) -> !s32i{{$}}
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!void = !cir.void
+
+module attributes {cir.triple = "x86_64-pc-windows-msvc"} {
+  cir.func private @setsockopt(!s32i, !s32i, !s32i, !cir.ptr<!void>, !u32i) -> !s32i
+  cir.func private @sigismember(!cir.ptr<!void>, !s32i) -> !s32i
+}
+
+// -----
+
+// 4. Blanket `-fno-builtin` suppresses on Linux too!
+// CHECK-LABEL: module attributes {cir.triple = "x86_64-unknown-linux-gnu"}
+// CHECK: cir.func private @epoll_ctl(!s32i, !s32i, !s32i, !cir.ptr<!void>) -> !s32i{{$}}
+!s32i = !cir.int<s, 32>
+!void = !cir.void
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  cir.func private @epoll_ctl(!s32i, !s32i, !s32i, !cir.ptr<!void>) -> !s32i
+  cir.func dso_local @caller(%a: !s32i, %p: !cir.ptr<!void>) -> !s32i extra(#cir<extra({"no-builtins"})>) {
+    %r = cir.call @epoll_ctl(%a, %a, %a, %p) : (!s32i, !s32i, !s32i, !cir.ptr<!void>) -> !s32i
+    cir.return %r : !s32i
+  }
+}

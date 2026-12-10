@@ -1,0 +1,15 @@
+// RUN: cir-translate -cir-to-llvmir --target aarch64-unknown-linux-android29 --disable-cc-lowering -o - %s | FileCheck %s
+
+// In C, CIRGen zeroes the padding of a constant, so a record rebuilt around a
+// union constant gets zero padding too. The CHECK line is CIRGen's output for
+//   struct S { int a; union U { int i; float f; double d; } u; };
+//   struct S cs = { 1, { .f = 2.0f } };
+
+!s32i = !cir.int<s, 32>
+!rec_U = !cir.record<union "U" {!s32i, !cir.float, !cir.double}>
+!rec_S = !cir.record<struct "S" {!s32i, !rec_U}>
+
+module attributes {cir.lang = #cir.lang<c>} {
+  cir.global external @cs = #cir.const_record<{#cir.int<1> : !s32i, #cir.const_union<1 = #cir.fp<2.0> : !cir.float, zero_padding> : !rec_U}> : !rec_S {alignment = 8 : i64}
+  // CHECK: @cs = global { i32, [4 x i8], { float, [4 x i8] } } { i32 1, [4 x i8] zeroinitializer, { float, [4 x i8] } { float 2.000000e+00, [4 x i8] zeroinitializer } }, align 8
+}

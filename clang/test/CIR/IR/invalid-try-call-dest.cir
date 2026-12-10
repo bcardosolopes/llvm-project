@@ -1,0 +1,79 @@
+// RUN: cir-opt %s -verify-diagnostics -split-input-file
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func private @may_throw(!s32i)
+  cir.func @too_few(%a: !s32i) {
+    // expected-error@+1 {{branch has 0 operands for successor #1, but target block has 1}}
+    cir.try_call @may_throw(%a) ^bb1, ^bb2 : (!s32i) -> ()
+  ^bb1:
+    cir.return
+  ^bb2(%y: !s32i):
+    %exn, %sel = cir.eh.inflight_exception cleanup
+    cir.resume.flat %exn, %sel
+  }
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func private @may_throw(!s32i)
+  cir.func @wrong_type(%a: !s32i, %p: !cir.ptr<!s32i>) {
+    // expected-error@+1 {{type mismatch for bb argument #0 of successor #0}}
+    cir.try_call @may_throw(%a) ^bb1(%p : !cir.ptr<!s32i>), ^bb2 : (!s32i) -> ()
+  ^bb1(%x: !s32i):
+    cir.return
+  ^bb2:
+    %exn, %sel = cir.eh.inflight_exception cleanup
+    cir.resume.flat %exn, %sel
+  }
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func private @may_throw(!s32i)
+  cir.func @negative_count(%a: !s32i) {
+    // expected-error@+1 {{dest_operand_segments counts cannot be negative}}
+    "cir.try_call"(%a) [^bb1, ^bb2] <{callee = @may_throw, dest_operand_segments = array<i32: -1, 1>}> : (!s32i) -> ()
+  ^bb1:
+    cir.return
+  ^bb2:
+    %exn, %sel = cir.eh.inflight_exception cleanup
+    cir.resume.flat %exn, %sel
+  }
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func private @may_throw(!s32i)
+  cir.func @counts_past_the_operands(%a: !s32i) {
+    // expected-error@+1 {{dest_operand_segments counts more operands than the op has}}
+    "cir.try_call"(%a) [^bb1, ^bb2] <{callee = @may_throw, dest_operand_segments = array<i32: 1, 1>}> : (!s32i) -> ()
+  ^bb1:
+    cir.return
+  ^bb2:
+    %exn, %sel = cir.eh.inflight_exception cleanup
+    cir.resume.flat %exn, %sel
+  }
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func private @may_throw(!s32i)
+  cir.func @three_counts(%a: !s32i) {
+    // expected-error@+1 {{dest_operand_segments needs two counts}}
+    "cir.try_call"(%a) [^bb1, ^bb2] <{callee = @may_throw, dest_operand_segments = array<i32: 0, 0, 0>}> : (!s32i) -> ()
+  ^bb1:
+    cir.return
+  ^bb2:
+    %exn, %sel = cir.eh.inflight_exception cleanup
+    cir.resume.flat %exn, %sel
+  }
+}

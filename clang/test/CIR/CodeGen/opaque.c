@@ -32,23 +32,30 @@ void foo2() {
 // LLVM: %[[A_ADDR:.*]] = alloca { float, float }, i64 1, align 4
 // LLVM: %[[B_ADDR:.*]] = alloca { float, float }, i64 1, align 4
 // LLVM: %[[C_ADDR:.*]] = alloca { float, float }, i64 1, align 4
-// LLVM: %[[TMP_A:.*]] = load { float, float }, ptr %[[A_ADDR]], align 4
+// LLVM: getelementptr inbounds nuw { float, float }, ptr %[[A_ADDR]], i32 0, i32 0
+// LLVM: %[[TMP_A_RE:.*]] = load float, ptr {{.*}}, align 4
+// LLVM: %[[TMP_A_IM:.*]] = load float, ptr {{.*}}, align {{[0-9]+}}
+// LLVM: %[[TMP_A:.*]] = insertvalue { float, float } {{.*}}, float %[[TMP_A_IM]], 1
 // LLVM: %[[A_REAL:.*]] = extractvalue { float, float } %[[TMP_A]], 0
 // LLVM: %[[A_IMAG:.*]] = extractvalue { float, float } %[[TMP_A]], 1
 // LLVM: %[[A_REAL_BOOL:.*]] = fcmp une float %[[A_REAL]], 0.000000e+00
 // LLVM: %[[A_IMAG_BOOL:.*]] = fcmp une float %[[A_IMAG]], 0.000000e+00
-// LLVM: %[[COND:.*]] = or i1 %[[A_REAL_BOOL]], %[[A_IMAG_BOOL]]
+// LLVM: %[[COND:.*]] = select i1 %[[A_REAL_BOOL]], i1 true, i1 %[[A_IMAG_BOOL]]
 // LLVM: br i1 %[[COND]], label %[[COND_TRUE:.*]], label %[[COND_FALSE:.*]]
 // LLVM: [[COND_TRUE]]:
 // LLVM:  br label %[[COND_RESULT:.*]]
 // LLVM: [[COND_FALSE]]:
-// LLVM:  %[[TMP_B:.*]] = load { float, float }, ptr %[[B_ADDR]], align 4
+// LLVM:  getelementptr inbounds nuw { float, float }, ptr %[[B_ADDR]], i32 0, i32 0
+// LLVM:  %[[TMP_B_RE:.*]] = load float, ptr {{.*}}, align 4
+// LLVM:  %[[TMP_B_IM:.*]] = load float, ptr {{.*}}, align {{[0-9]+}}
+// LLVM:  %[[TMP_B:.*]] = insertvalue { float, float } {{.*}}, float %[[TMP_B_IM]], 1
 // LLVM:  br label %[[COND_RESULT]]
 // LLVM: [[COND_RESULT]]:
 // LLVM:  %[[RESULT:.*]] = phi { float, float } [ %[[TMP_B]], %[[COND_FALSE]] ], [ %[[TMP_A]], %[[COND_TRUE]] ]
-// LLVM:  br label %[[COND_END:.*]]
-// LLVM: [[COND_END]]:
-// LLVM:  store { float, float } %[[RESULT]], ptr %[[C_ADDR]], align 4
+// LLVM:  extractvalue { float, float } %[[RESULT]], 0
+// LLVM:  getelementptr inbounds nuw { float, float }, ptr %[[C_ADDR]], i32 0, i32 0
+// LLVM:  store float {{.*}}, ptr {{.*}}, align 4
+// LLVM:  store float {{.*}}, ptr {{.*}}, align {{[0-9]+}}
 
 // OGCG: %[[A_ADDR:.*]] = alloca { float, float }, align 4
 // OGCG: %[[B_ADDR:.*]] = alloca { float, float }, align 4

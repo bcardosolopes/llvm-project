@@ -1,0 +1,49 @@
+// RUN: cir-translate %s -cir-to-llvmir --target x86_64-unknown-linux-gnu \
+// RUN:   --disable-cc-lowering -cir-fix-coerced-alignment | FileCheck %s
+// RUN: cir-translate %s -cir-to-llvmir --target x86_64-unknown-linux-gnu \
+// RUN:   --disable-cc-lowering | FileCheck %s --check-prefix=OFF
+// RUN: cir-translate %s -cir-to-llvmir --target x86_64-unknown-linux-gnu \
+// RUN:   --disable-cc-lowering -cir-report-coerced-alignment -o /dev/null \
+// RUN:   2>&1 | FileCheck %s --check-prefix=REPORT
+// REPORT: CIRALIGN{{.}}known{{.}}mixed_sign{{.}}loc({{.*}}){{.}}16{{.}}8{{.}}
+// REPORT-NOT: CIRALIGN
+//
+// A vector load or store without an alignment of its own takes the
+// alignment its address is known to have: the base's, reduced by the offset
+// from it. The offsets add with their signs: three elements forward and one
+// back is 8 bytes from a 16-aligned base, so the access is aligned 8. Adding
+// their absolute values gave 16 bytes and claimed alignment 16.
+
+!s32i = !cir.int<s, 32>
+!v4i = !cir.vector<4 x !s32i>
+module {
+  // CHECK-LABEL: define {{.*}} @mixed_sign(
+  // CHECK: load <4 x i32>, ptr %{{.*}}, align 8
+  // Without -cir-fix-coerced-alignment, as before.
+  // OFF-LABEL: define {{.*}} @mixed_sign(
+  // OFF: load <4 x i32>, ptr %{{.*}}, align 16
+  cir.func @mixed_sign() -> !v4i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["buf"] {alignment = 16 : i64}
+    %1 = cir.const #cir.int<3> : !s32i
+    %2 = cir.ptr_stride %0, %1 : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+    %3 = cir.const #cir.int<-1> : !s32i
+    %4 = cir.ptr_stride %2, %3 : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+    %5 = cir.cast bitcast %4 : !cir.ptr<!s32i> -> !cir.ptr<!v4i>
+    %6 = cir.load %5 : !cir.ptr<!v4i>, !v4i
+    cir.return %6 : !v4i
+  }
+
+  // Back to the base: aligned 16.
+  // CHECK-LABEL: define {{.*}} @round_trip(
+  // CHECK: load <4 x i32>, ptr %{{.*}}, align 16
+  cir.func @round_trip() -> !v4i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["buf"] {alignment = 16 : i64}
+    %1 = cir.const #cir.int<4> : !s32i
+    %2 = cir.ptr_stride %0, %1 : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+    %3 = cir.const #cir.int<-4> : !s32i
+    %4 = cir.ptr_stride %2, %3 : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+    %5 = cir.cast bitcast %4 : !cir.ptr<!s32i> -> !cir.ptr<!v4i>
+    %6 = cir.load %5 : !cir.ptr<!v4i>, !v4i
+    cir.return %6 : !v4i
+  }
+}

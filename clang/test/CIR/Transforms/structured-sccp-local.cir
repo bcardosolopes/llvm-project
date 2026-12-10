@@ -1,0 +1,586 @@
+// The one-pass propagation of cir-structured-sccp and the dataflow solver
+// (solver-only) give the same output on shapes where their rules could part:
+// region results no terminator returns, uninitialized operands of region ops
+// and terminators, ops after a region op that cannot complete, regions
+// reached only from other regions, call cleanup regions, scopes with results
+// and cleanups, joins and folds to an operand.
+//
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp))' --verify-each -o %t.fast.cir
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp{solver-only=true}))' -o %t.solver.cir
+// RUN: diff %t.fast.cir %t.solver.cir
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp{erase-dead-tails=true}))' --verify-each -o %t.fast.dt.cir
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp{erase-dead-tails=true solver-only=true}))' -o %t.solver.dt.cir
+// RUN: diff %t.fast.dt.cir %t.solver.dt.cir
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp{max-iterations=1}))' -o %t.fast.one.cir
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp{max-iterations=1 solver-only=true}))' -o %t.solver.one.cir
+// RUN: diff %t.fast.one.cir %t.solver.one.cir
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp{evaluate-casts=true}))' --verify-each -o %t.fast.casts.cir
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp{evaluate-casts=true solver-only=true}))' -o %t.solver.casts.cir
+// RUN: diff %t.fast.casts.cir %t.solver.casts.cir
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp))' -mlir-pass-statistics -o /dev/null 2>&1 | FileCheck %s --check-prefix=STATS
+//
+// STATS: StructuredSCCP
+// STATS-NOT: (S) 0 solver-free-rounds
+
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!s64i = !cir.int<s, 64>
+!u8i = !cir.int<u, 8>
+!rec_S = !cir.record<struct "S" {!s32i}>
+#false = #cir.bool<false> : !cir.bool
+#true = #cir.bool<true> : !cir.bool
+!rec_B = !cir.record<struct "B" {!s32i}>
+!rec_D = !cir.record<struct "D" {!s32i}>
+
+module {
+  cir.global "private" constant external @_ZTIi : !cir.ptr<!u8i>
+  cir.func private @use(!s32i)
+  cir.func private @useb(!cir.bool)
+  cir.func private @g() -> !s32i
+  cir.func private @gb() -> !cir.bool
+  cir.func private @abort() attributes {noreturn}
+  cir.func private @dtor(!cir.ptr<!rec_S>)
+  cir.func private @h(!s32i) -> !s32i
+
+
+  // A scope result that no terminator returns: uninitialized. Every use of it
+  // must stay uninitialized; joins skip it; regions gated by it are dead.
+  cir.func @u_scope_return(%c: !cir.bool, %x: !s32i) -> !s32i {
+    %u = cir.scope {
+      cir.return %x : !s32i
+    } : !s32i
+    %five = cir.const #cir.int<5> : !s32i
+    %one = cir.const #cir.int<1> : !s32i
+    %d = cir.binop(add, %u, %one) : !s32i
+    %r = cir.ternary(%c, true {
+      cir.yield %d : !s32i
+    }, false {
+      cir.yield %five : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.call @use(%r) : (!s32i) -> ()
+    %cmp = cir.cmp(eq, %u, %five) : !s32i, !cir.bool
+    %r2 = cir.if %cmp -> !s32i {
+      %a = cir.const #cir.int<9> : !s32i
+      cir.call @use(%a) : (!s32i) -> ()
+      cir.yield %a : !s32i
+    } else {
+      cir.yield %five : !s32i
+    }
+    %r3 = cir.ternary(%c, true {
+      cir.yield %r2 : !s32i
+    }, false {
+      cir.yield %one : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.call @use(%r3) : (!s32i) -> ()
+    cir.while {
+      cir.condition(%cmp)
+    } do {
+      %k = cir.const #cir.int<3> : !s32i
+      cir.call @use(%k) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.switch (%u : !s32i) {
+      cir.case (equal, [#cir.int<1> : !s32i]) {
+        %q = cir.const #cir.int<4> : !s32i
+        cir.call @use(%q) : (!s32i) -> ()
+        cir.break
+      }
+      cir.yield
+    }
+    %sel = cir.select if %c then %u else %five : (!cir.bool, !s32i, !s32i) -> !s32i
+    cir.call @use(%sel) : (!s32i) -> ()
+    %cl = cir.call @g() : () -> !s32i
+    %r4 = cir.ternary(%c, true {
+      cir.yield %sel : !s32i
+    }, false {
+      cir.yield %five : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.call @use(%r4) : (!s32i) -> ()
+    cir.return %r : !s32i
+  }
+
+  // Ternary arms that cannot complete.
+  cir.func @t_unreachable(%c: !cir.bool, %y: !cir.bool) {
+    %r = cir.ternary(%c, true {
+      cir.call @abort() : () -> ()
+      cir.unreachable
+    }, false {
+      %s = cir.const #cir.int<7> : !s32i
+      cir.yield %s : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.call @use(%r) : (!s32i) -> ()
+    %b = cir.ternary(%y, true {
+      cir.call @abort() : () -> ()
+      cir.unreachable
+    }, false {
+      cir.trap
+    }) : (!cir.bool) -> !cir.bool
+    %w = cir.if %b -> !s32i {
+      %e = cir.const #cir.int<8> : !s32i
+      cir.yield %e : !s32i
+    } else {
+      %f = cir.const #cir.int<8> : !s32i
+      cir.yield %f : !s32i
+    }
+    cir.call @use(%w) : (!s32i) -> ()
+    %z = cir.ternary(%c, true {
+      cir.yield %w : !s32i
+    }, false {
+      %h = cir.const #cir.int<11> : !s32i
+      cir.yield %h : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.call @use(%z) : (!s32i) -> ()
+    cir.return
+  }
+
+  // Break and continue in a ternary arm inside a loop: no edge from them.
+  cir.func @t_break_arm(%c: !cir.bool, %y: !cir.bool) {
+    cir.while {
+      cir.condition(%y)
+    } do {
+      %r = cir.ternary(%c, true {
+        cir.break
+      }, false {
+        %s = cir.const #cir.int<7> : !s32i
+        cir.yield %s : !s32i
+      }) : (!cir.bool) -> !s32i
+      cir.call @use(%r) : (!s32i) -> ()
+      %q = cir.ternary(%c, true {
+        cir.continue
+      }, false {
+        cir.break
+      }) : (!cir.bool) -> !s32i
+      %qq = cir.binop(add, %q, %r) : !s32i
+      cir.call @use(%qq) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // A for loop whose body breaks at its end: the step is dead.
+  cir.func @for_dead_step(%y: !cir.bool) {
+    cir.for : cond {
+      cir.condition(%y)
+    } body {
+      %a = cir.const #cir.int<1> : !s32i
+      cir.call @use(%a) : (!s32i) -> ()
+      cir.break
+    } step {
+      %b = cir.const #cir.int<2> : !s32i
+      %s = cir.ternary(%y, true {
+        cir.yield %b : !s32i
+      }, false {
+        %b2 = cir.const #cir.int<2> : !s32i
+        cir.yield %b2 : !s32i
+      }) : (!cir.bool) -> !s32i
+      cir.call @use(%s) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // A do-while whose body continues: the condition is live through the
+  // continue edge.
+  cir.func @do_continue(%y: !cir.bool) {
+    cir.do {
+      %a = cir.const #cir.int<1> : !s32i
+      cir.call @use(%a) : (!s32i) -> ()
+      cir.continue
+    } while {
+      %r = cir.ternary(%y, true {
+        %t = cir.const #true
+        cir.yield %t : !cir.bool
+      }, false {
+        %t2 = cir.const #true
+        cir.yield %t2 : !cir.bool
+      }) : (!cir.bool) -> !cir.bool
+      cir.condition(%r)
+    }
+    cir.return
+  }
+
+  // Switch with fallthrough, break, default, and a case that returns.
+  cir.func @sw(%x: !s32i, %c: !cir.bool) -> !s32i {
+    %one = cir.const #cir.int<1> : !s32i
+    cir.switch (%x : !s32i) {
+      cir.case (default, []) {
+        %r = cir.ternary(%c, true {
+          cir.yield %one : !s32i
+        }, false {
+          %o = cir.const #cir.int<1> : !s32i
+          cir.yield %o : !s32i
+        }) : (!cir.bool) -> !s32i
+        cir.call @use(%r) : (!s32i) -> ()
+        cir.return %r : !s32i
+      }
+      cir.case (equal, [#cir.int<3> : !s32i]) {
+        %t = cir.const #cir.int<3> : !s32i
+        cir.call @use(%t) : (!s32i) -> ()
+        cir.yield
+      }
+      cir.case (anyof, [#cir.int<6> : !s32i, #cir.int<7> : !s32i]) {
+        cir.break
+      }
+      cir.case (equal, [#cir.int<5> : !s32i]) {
+        %five = cir.const #cir.int<5> : !s32i
+        cir.call @use(%five) : (!s32i) -> ()
+        cir.yield
+      }
+      cir.yield
+    }
+    cir.return %one : !s32i
+  }
+
+  // Try with a catch, an unwind handler that resumes, and values inside.
+  cir.func @tr(%c: !cir.bool) {
+    cir.scope {
+      cir.try {
+        %a = cir.const #cir.int<1> : !s32i
+        cir.call exception @use(%a) : (!s32i) -> ()
+        %r = cir.ternary(%c, true {
+          cir.yield %a : !s32i
+        }, false {
+          %a2 = cir.const #cir.int<1> : !s32i
+          cir.yield %a2 : !s32i
+        }) : (!cir.bool) -> !s32i
+        cir.call @use(%r) : (!s32i) -> ()
+        cir.yield
+      } catch [type #cir.global_view<@_ZTIi> : !cir.ptr<!u8i>] {
+        %b = cir.const #cir.int<2> : !s32i
+        cir.call @use(%b) : (!s32i) -> ()
+        cir.yield
+      } unwind {
+        cir.resume
+      }
+    }
+    cir.return
+  }
+
+  // A cleanup scope whose body returns: the cleanup region still runs on
+  // the edge the interface gives.
+  cir.func @cs(%p: !cir.ptr<!rec_S>, %c: !cir.bool) -> !s32i {
+    %seven = cir.const #cir.int<7> : !s32i
+    cir.cleanup.scope {
+      %a = cir.const #cir.int<1> : !s32i
+      cir.call exception @use(%a) : (!s32i) -> ()
+      cir.call @abort() : () -> ()
+      cir.unreachable
+    } cleanup {
+      %r = cir.ternary(%c, true {
+        cir.yield %seven : !s32i
+      }, false {
+        %s2 = cir.const #cir.int<7> : !s32i
+        cir.yield %s2 : !s32i
+      }) : (!cir.bool) -> !s32i
+      cir.call @use(%r) : (!s32i) -> ()
+      cir.call @dtor(%p) : (!cir.ptr<!rec_S>) -> ()
+      cir.yield
+    }
+    cir.return %seven : !s32i
+  }
+
+  // A scope with a result and a cleanup region: the cleanup's yield passes
+  // no values (falls back to the solver).
+  cir.func @scope_res_cleanup(%a: !s32i, %c: !cir.bool) -> !s32i {
+    %r = cir.scope {
+      %k = cir.const #cir.int<4> : !s32i
+      cir.yield %k : !s32i
+    } cleanup {
+      cir.yield
+    } : !s32i
+    cir.return %r : !s32i
+  }
+
+  // A call with a cleanup region (non-region-branch op with a body).
+  cir.func @call_cleanup(%p: !cir.ptr<!rec_S>, %c: !cir.bool) {
+    %a = cir.const #cir.int<1> : !s32i
+    cir.call exception @use(%a) : (!s32i) -> () cleanup {
+      %r = cir.ternary(%c, true {
+        cir.yield %a : !s32i
+      }, false {
+        %a2 = cir.const #cir.int<1> : !s32i
+        cir.yield %a2 : !s32i
+      }) : (!cir.bool) -> !s32i
+      cir.call @use(%r) : (!s32i) -> ()
+      cir.call @dtor(%p) : (!cir.ptr<!rec_S>) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // Region results joined from several terminators, some of them nested
+  // region results computed later.
+  cir.func @deep_join(%c: !cir.bool, %d: !cir.bool, %e: !cir.bool) {
+    %r = cir.ternary(%c, true {
+      %n = cir.ternary(%d, true {
+        %m = cir.ternary(%e, true {
+          %a = cir.const #cir.int<5> : !s32i
+          cir.yield %a : !s32i
+        }, false {
+          %b = cir.const #cir.int<5> : !s32i
+          cir.yield %b : !s32i
+        }) : (!cir.bool) -> !s32i
+        cir.yield %m : !s32i
+      }, false {
+        %b2 = cir.const #cir.int<5> : !s32i
+        cir.yield %b2 : !s32i
+      }) : (!cir.bool) -> !s32i
+      cir.yield %n : !s32i
+    }, false {
+      %x = cir.const #cir.int<5> : !s32i
+      cir.yield %x : !s32i
+    }) : (!cir.bool) -> !s32i
+    %five = cir.const #cir.int<5> : !s32i
+    %eq = cir.cmp(eq, %r, %five) : !s32i, !cir.bool
+    %i = cir.cast bool_to_int %eq : !cir.bool -> !s32i
+    %b3 = cir.cast int_to_bool %i : !s32i -> !cir.bool
+    cir.call @useb(%b3) : (!cir.bool) -> ()
+    cir.if %eq {
+      cir.call @use(%r) : (!s32i) -> ()
+    } else {
+      %z = cir.const #cir.int<0> : !s32i
+      cir.call @use(%z) : (!s32i) -> ()
+    }
+    cir.return
+  }
+
+  // A transient constant: the result is 10 until the false region is seen.
+  cir.func @transient(%c: !cir.bool, %d: !cir.bool) {
+    %r = cir.ternary(%c, true {
+      %a = cir.const #cir.int<10> : !s32i
+      cir.yield %a : !s32i
+    }, false {
+      %n = cir.ternary(%d, true {
+        %g1 = cir.call @g() : () -> !s32i
+        cir.yield %g1 : !s32i
+      }, false {
+        %b = cir.const #cir.int<10> : !s32i
+        cir.yield %b : !s32i
+      }) : (!cir.bool) -> !s32i
+      cir.yield %n : !s32i
+    }) : (!cir.bool) -> !s32i
+    %ten = cir.const #cir.int<10> : !s32i
+    %eq = cir.cmp(eq, %r, %ten) : !s32i, !cir.bool
+    %s = cir.select if %eq then %r else %ten : (!cir.bool, !s32i, !s32i) -> !s32i
+    cir.call @use(%s) : (!s32i) -> ()
+    %w = cir.ternary(%eq, true {
+      %p = cir.const #cir.int<1> : !s32i
+      cir.yield %p : !s32i
+    }, false {
+      %q = cir.const #cir.int<2> : !s32i
+      cir.yield %q : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.call @use(%w) : (!s32i) -> ()
+    cir.return
+  }
+
+  // A cir.if without else and with no results; an empty-else cir.if; nested
+  // scopes that return in every branch.
+  cir.func @scopes_return(%c: !cir.bool, %x: !s32i) -> !s32i {
+    %v = cir.scope {
+      cir.if %c {
+        cir.return %x : !s32i
+      } else {
+        %z = cir.const #cir.int<0> : !s32i
+        cir.return %z : !s32i
+      }
+      %k = cir.const #cir.int<3> : !s32i
+      cir.yield %k : !s32i
+    } : !s32i
+    %w = cir.binop(mul, %v, %v) : !s32i
+    cir.return %w : !s32i
+  }
+
+  // Loop in a scope result; while(true) body break.
+  cir.func @loop_in_scope(%c: !cir.bool) -> !s32i {
+    %v = cir.scope {
+      cir.while {
+        %t = cir.const #true
+        cir.condition(%t)
+      } do {
+        cir.if %c {
+          cir.break
+        }
+        cir.yield
+      }
+      %k = cir.const #cir.int<3> : !s32i
+      cir.yield %k : !s32i
+    } : !s32i
+    %two = cir.const #cir.int<2> : !s32i
+    %w = cir.binop(mul, %v, %two) : !s32i
+    cir.return %w : !s32i
+  }
+
+  // A function body with an argument whose uses fold to operands.
+  cir.func @fold_to_operand(%x: !s32i, %c: !cir.bool) {
+    %s = cir.select if %c then %x else %x : (!cir.bool, !s32i, !s32i) -> !s32i
+    cir.call @use(%s) : (!s32i) -> ()
+    %t = cir.const #true
+    %s2 = cir.select if %t then %x else %s : (!cir.bool, !s32i, !s32i) -> !s32i
+    cir.call @use(%s2) : (!s32i) -> ()
+    cir.return
+  }
+
+
+  // A call whose argument is uninitialized: its result is unknown (call
+  // rules), not uninitialized, so the join below is not 5.
+  cir.func @call_uninit_arg(%c: !cir.bool, %x: !s32i) {
+    %u = cir.scope {
+      cir.call @abort() : () -> ()
+      cir.unreachable
+    } : !s32i
+    %r = cir.call @h(%u) : (!s32i) -> !s32i
+    %five = cir.const #cir.int<5> : !s32i
+    %j = cir.ternary(%c, true {
+      cir.yield %r : !s32i
+    }, false {
+      cir.yield %five : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.call @use(%j) : (!s32i) -> ()
+    %r2 = cir.call @h(%u) : (!s32i) -> !s32i cleanup {
+      %k = cir.const #cir.int<1> : !s32i
+      cir.call @use(%k) : (!s32i) -> ()
+      cir.yield
+    }
+    %j2 = cir.ternary(%c, true {
+      cir.yield %r2 : !s32i
+    }, false {
+      cir.yield %five : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.call @use(%j2) : (!s32i) -> ()
+    cir.return
+  }
+
+  // Break out of a switch from inside a cir.if with results: no edge.
+  cir.func @break_in_if_result(%x: !s32i, %c: !cir.bool) {
+    cir.switch (%x : !s32i) {
+      cir.case (equal, [#cir.int<1> : !s32i]) {
+        %r = cir.if %c -> !s32i {
+          cir.break
+        } else {
+          %t = cir.const #cir.int<3> : !s32i
+          cir.yield %t : !s32i
+        }
+        %three = cir.const #cir.int<3> : !s32i
+        %eq = cir.cmp(eq, %r, %three) : !s32i, !cir.bool
+        cir.call @useb(%eq) : (!cir.bool) -> ()
+        cir.yield
+      }
+      cir.case (equal, [#cir.int<2> : !s32i]) {
+        cir.while {
+          cir.condition(%c)
+        } do {
+          cir.switch (%x : !s32i) {
+            cir.case (equal, [#cir.int<2> : !s32i]) {
+              %q = cir.ternary(%c, true {
+                cir.continue
+              }, false {
+                %s = cir.const #cir.int<6> : !s32i
+                cir.yield %s : !s32i
+              }) : (!cir.bool) -> !s32i
+              cir.call @use(%q) : (!s32i) -> ()
+              cir.yield
+            }
+            cir.yield
+          }
+          cir.yield
+        }
+        cir.break
+      }
+      cir.yield
+    }
+    cir.return
+  }
+
+  // Uninitialized condition of a loop inside a loop; its body is dead.
+  cir.func @loop_uninit(%c: !cir.bool) {
+    cir.while {
+      cir.condition(%c)
+    } do {
+      %u = cir.scope {
+        cir.call @abort() : () -> ()
+        cir.unreachable
+      } : !cir.bool
+      cir.do {
+        %a = cir.const #cir.int<1> : !s32i
+        cir.call @use(%a) : (!s32i) -> ()
+        cir.yield
+      } while {
+        cir.condition(%u)
+      }
+      %r = cir.ternary(%u, true {
+        %a = cir.const #cir.int<1> : !s32i
+        cir.yield %a : !s32i
+      }, false {
+        %b = cir.const #cir.int<2> : !s32i
+        cir.yield %b : !s32i
+      }) : (!cir.bool) -> !s32i
+      %w = cir.ternary(%c, true {
+        cir.yield %r : !s32i
+      }, false {
+        %b = cir.const #cir.int<9> : !s32i
+        cir.yield %b : !s32i
+      }) : (!cir.bool) -> !s32i
+      cir.call @use(%w) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // Unary and cast folds of region results; plus of a constant folds to
+  // its operand.
+  cir.func @unary_cast(%c: !cir.bool) {
+    %r = cir.ternary(%c, true {
+      %a = cir.const #cir.int<4> : !s32i
+      cir.yield %a : !s32i
+    }, false {
+      %b = cir.const #cir.int<4> : !s32i
+      cir.yield %b : !s32i
+    }) : (!cir.bool) -> !s32i
+    %n = cir.unary(minus, %r) : !s32i, !s32i
+    %p = cir.unary(plus, %n) : !s32i, !s32i
+    %b2 = cir.cast int_to_bool %p : !s32i -> !cir.bool
+    %i = cir.cast bool_to_int %b2 : !cir.bool -> !s32i
+    cir.call @use(%i) : (!s32i) -> ()
+    %r2 = cir.ternary(%c, true {
+      %a = cir.const #cir.int<4> : !s32i
+      cir.yield %a : !s32i
+    }, false {
+      %b = cir.call @g() : () -> !s32i
+      cir.yield %b : !s32i
+    }) : (!cir.bool) -> !s32i
+    %n2 = cir.unary(not, %r2) : !s32i, !s32i
+    %nn = cir.unary(not, %n2) : !s32i, !s32i
+    cir.call @use(%nn) : (!s32i) -> ()
+    cir.return
+  }
+
+  // A loop whose condition takes an uninitialized value: no edge leaves the
+  // condition, so the body is dead and the fold in it is not applied.
+  cir.func @while_uninit_cond(%x: !s32i) {
+    %u = cir.scope {
+      cir.call @abort() : () -> ()
+      cir.unreachable
+    } : !cir.bool
+    cir.while {
+      cir.condition(%u)
+    } do {
+      %a = cir.const #cir.int<2> : !s32i
+      %b = cir.const #cir.int<3> : !s32i
+      %m = cir.binop(mul, %a, %b) : !s32i
+      cir.call @use(%m) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // Unary plus of a constant folds to its operand: the result takes the
+  // operand's state.
+  cir.func @plus_of_const() {
+    %a = cir.const #cir.int<7> : !s32i
+    %p = cir.unary(plus, %a) : !s32i, !s32i
+    %q = cir.binop(add, %p, %p) : !s32i
+    cir.call @use(%q) : (!s32i) -> ()
+    cir.return
+  }
+}

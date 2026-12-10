@@ -1,0 +1,19 @@
+# The check itself: an unannotated query above the baseline fails, an
+# annotated one does not count, and a file below its baseline is noted. A
+# symbol-use walk over strings counts too, unless the function it is in names
+# DINodeAttr or its line is annotated (Inputs/sample/c.cpp). A file above its
+# baseline lists each unannotated site and the baseline line that accepts
+# them.
+
+# RUN: %python %S/Inputs/check_debug_uses.py %S/Inputs/sample \
+# RUN:   %S/Inputs/sample-baseline.txt | FileCheck %s
+# CHECK: ABOVE BASELINE: a.cpp: 2 use queries, baseline 1.
+# CHECK-NEXT: a.cpp:2: if (v.use_empty() || op->getResult(0).hasOneUse())
+# CHECK-NEXT: a.cpp:2: if (v.use_empty() || op->getResult(0).hasOneUse())
+# CHECK-NEXT: baseline line that accepts them, once each is reviewed: 'a.cpp 2'
+# CHECK: note: b.cpp: 0 < 1; lower the baseline
+# CHECK: ABOVE BASELINE: c.cpp: 5 use queries, baseline 0.
+# CHECK-NEXT: c.cpp:15: AttrTypeWalker walker;
+# CHECK: c.cpp:32: attr.walk([&](mlir::Attribute a) {
+# CHECK-NEXT: baseline line that accepts them, once each is reviewed: 'c.cpp 5'
+# CHECK: 7 unannotated use queries in 2 files, 2 files above their baseline

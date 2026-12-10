@@ -19,6 +19,7 @@
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/Region.h"
 #include "llvm/ADT/Twine.h"
+#include <atomic>
 #include <optional>
 
 namespace mlir {
@@ -284,6 +285,12 @@ public:
 
   /// Destroys this operation and its subclass data.
   void destroy();
+
+  /// Called with each operation `destroy` frees, before it does, when set
+  /// (a client's DIArgList stores, in a run that moves LLVM passes: a
+  /// value's address taken by a new one is not the value). Unset, the
+  /// cost is the test.
+  static std::atomic<void (*)(Operation *)> destroyHook;
 
   /// This drops all operand uses from this operation, which is an essential
   /// step in breaking cyclic dependencies between references when they are to
@@ -844,6 +851,16 @@ public:
 
   /// Returns a range of all uses, which is useful for iterating over all uses.
   use_range getUses() { return getResults().getUses(); }
+
+  /// Returns the number of live uses for this operation.
+  unsigned getNumLiveUses() {
+    unsigned NumUses = 0;
+    for (Operation *user : getUsers())
+      if (user->getNumLiveUses())
+        ++NumUses;
+
+    return NumUses;
+  }
 
   /// Returns true if this operation has exactly one use.
   bool hasOneUse() { return llvm::hasSingleElement(getUses()); }

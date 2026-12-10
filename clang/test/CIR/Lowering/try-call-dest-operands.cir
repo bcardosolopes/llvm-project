@@ -1,0 +1,47 @@
+// RUN: cir-opt %s -cir-to-llvm="from-stage=cir-flat" | FileCheck %s
+
+// The values a cir.try_call passes to its destinations become the
+// destination operands of llvm.invoke; a landing pad's block argument is a
+// phi in front of llvm.landingpad. The hidden operands stay call operands:
+// the static chain an argument, the discriminator a ptrauth bundle.
+
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+!void = !cir.void
+module {
+  cir.func private @__gxx_personality_v0(...) -> !s32i
+  cir.func private @may_throw(!s32i)
+  cir.func private @use(!s32i)
+
+  // CHECK-LABEL: llvm.func @direct
+  // CHECK:         llvm.invoke @may_throw(%arg0) to ^[[N1:bb[0-9]+]] unwind ^[[LP:bb[0-9]+]](%arg0 : i32) : (i32) -> ()
+  // CHECK:       ^[[N1]]:
+  // CHECK-NEXT:    llvm.invoke @may_throw(%arg1) to ^{{bb[0-9]+}}(%arg1 : i32) unwind ^[[LP]](%arg1 : i32) : (i32) -> ()
+  // CHECK:       ^[[LP]](%[[X:.*]]: i32):
+  // CHECK-NEXT:    llvm.landingpad cleanup
+  cir.func @direct(%a: !s32i, %b: !s32i) personality(@__gxx_personality_v0) {
+    cir.try_call @may_throw(%a) ^bb1, ^bb3(%a : !s32i) : (!s32i) -> ()
+  ^bb1:
+    cir.try_call @may_throw(%b) ^bb2(%b : !s32i), ^bb3(%b : !s32i) : (!s32i) -> ()
+  ^bb2(%r: !s32i):
+    cir.call @use(%r) : (!s32i) -> ()
+    cir.return
+  ^bb3(%x: !s32i):
+    %exn, %sel = cir.eh.inflight_exception cleanup
+    cir.call @use(%x) : (!s32i) -> ()
+    cir.resume.flat %exn, %sel
+  }
+
+  // CHECK-LABEL: llvm.func @hidden_operands
+  // CHECK:         llvm.invoke %arg0(%arg1, %arg2) to ^{{bb[0-9]+}}(%arg1 : i32) unwind ^{{bb[0-9]+}}(%arg4 : i32) ["ptrauth"(%{{.*}}, %arg3 : i32, i64)] : !llvm.ptr, (i32, !llvm.ptr) -> ()
+  cir.func @hidden_operands(%fp: !cir.ptr<!cir.func<(!s32i)>>, %a: !s32i, %chain: !cir.ptr<!void>, %disc: !u64i, %b: !s32i) personality(@__gxx_personality_v0) {
+    cir.try_call %fp(%a, %chain, %disc) ^bb1(%a : !s32i), ^bb2(%b : !s32i) {cir.static_chain, cir.runtime_ptrauth, cir.ptrauth = [0 : i32, 0 : i64]} : (!cir.ptr<!cir.func<(!s32i)>>, !s32i, !cir.ptr<!void>, !u64i) -> ()
+  ^bb1(%x: !s32i):
+    cir.call @use(%x) : (!s32i) -> ()
+    cir.return
+  ^bb2(%y: !s32i):
+    %exn, %sel = cir.eh.inflight_exception cleanup
+    cir.call @use(%y) : (!s32i) -> ()
+    cir.resume.flat %exn, %sel
+  }
+}

@@ -1,0 +1,50 @@
+// RUN: cir-opt %s -cir-call-conv-lowering -o - | FileCheck %s --check-prefix=CC
+// RUN: cir-opt %s -cir-inline -o - | FileCheck %s --check-prefix=INL
+
+// CallConvLowering finds a function's return slot by the `return_slot` flag
+// that CIRGen sets, never by the name `__retval`. A void function's local
+// that happens to carry that name, as an inliner's copy of a callee's slot
+// does, is an ordinary local: its store stays. The CIR inliner clears the
+// flag on the slots it copies into a caller.
+
+!s32i = !cir.int<s, 32>
+
+module attributes {cir.triple = "aarch64-unknown-linux-android26"} {
+  cir.func private @sink(!cir.bool)
+
+  // CC-LABEL: cir.func @void_with_retval_local
+  // CC: %[[SLOT:.*]] = cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["__retval"]
+  // CC: %[[NE:.*]] = cir.cmp(ne, %arg0, %arg1)
+  // CC: cir.store %[[NE]], %[[SLOT]]
+  // CC: %[[V:.*]] = cir.load %[[SLOT]]
+  // CC: cir.call @sink(%[[V]])
+  cir.func @void_with_retval_local(%a: !s32i, %b: !s32i) {
+    %0 = cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["__retval"] {alignment = 1 : i64}
+    cir.scope {
+      %1 = cir.cmp(ne, %a, %b) : !s32i, !cir.bool
+      cir.store %1, %0 : !cir.bool, !cir.ptr<!cir.bool>
+    }
+    %2 = cir.load %0 : !cir.ptr<!cir.bool>, !cir.bool
+    cir.call @sink(%2) : (!cir.bool) -> ()
+    cir.return
+  }
+
+  cir.func internal private @differ(%a: !s32i, %b: !s32i) -> !cir.bool {
+    %0 = cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["__retval", return_slot] {alignment = 1 : i64}
+    %1 = cir.cmp(ne, %a, %b) : !s32i, !cir.bool
+    cir.store %1, %0 : !cir.bool, !cir.ptr<!cir.bool>
+    %2 = cir.load %0 : !cir.ptr<!cir.bool>, !cir.bool
+    cir.return %2 : !cir.bool
+  }
+
+  // INL-LABEL: cir.func @use
+  // INL-NOT: return_slot
+  // INL: cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["__retval"] {alignment = 1 : i64}
+  // INL-NOT: cir.call @differ
+  // INL: cir.return
+  cir.func @use(%a: !s32i, %b: !s32i) {
+    %0 = cir.call @differ(%a, %b) : (!s32i, !s32i) -> !cir.bool
+    cir.call @sink(%0) : (!cir.bool) -> ()
+    cir.return
+  }
+}

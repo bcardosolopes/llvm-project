@@ -1,0 +1,145 @@
+// An inline frame (#cir.inlined_function) names the function its code was
+// inlined from, and lowering binds it to the merged module's function of that
+// name. So when cir-link renames a local, the frames of its unit follow the
+// rename, and a frame whose callee its own unit no longer has gets a name that
+// binds to nothing. Before, every frame kept its callee's name: the frames of
+// b.cir's `sq` bound to a.cir's `sq`, a.cir's frames of its `foo` bound to
+// b.cir's external `foo`, and c.cir's frames of its erased `gone` bound to
+// a.cir's function of that name.
+//
+// RUN: rm -rf %t && split-file %s %t
+// RUN: cir-link %t/a.cir %t/b.cir %t/c.cir %t/e.cir -o %t/abc.cir
+// RUN: cir-opt %t/abc.cir --mlir-print-debuginfo --mlir-print-local-scope \
+// RUN:   | FileCheck %s
+
+// a.cir's local `sq` keeps its name, and its frame names it.
+// CHECK-LABEL: cir.func @call_a()
+// CHECK: cir.const #cir.int<1> {{.*}}#cir.inlined_function<@sq,
+// a.cir's local `foo` stepped aside for b.cir's external `foo`.
+// CHECK: cir.const #cir.int<2> {{.*}}#cir.inlined_function<@foo.cirlink.1,
+
+// b.cir's local `sq` was renamed on its way in, and its frame follows. The
+// frame of b.cir's external `foo` keeps the name.
+// CHECK-LABEL: cir.func @call_b()
+// CHECK: cir.const #cir.int<3> {{.*}}#cir.inlined_function<@sq.cirlink.1,
+// CHECK: cir.const #cir.int<4> {{.*}}#cir.inlined_function<@foo,
+
+// c.cir erased `gone` and `old` after inlining them, and frames of both get a
+// name no symbol has. An earlier link gave `old`'s frame such a name, and the
+// input's index is appended to it. A callee c.cir still declares is an
+// external function, and its frame keeps the name.
+// CHECK-LABEL: cir.func @call_c()
+// CHECK: cir.const #cir.int<5> {{.*}}#cir.inlined_function<@gone.cirlink.0.2,
+// CHECK: cir.const #cir.int<6> {{.*}}#cir.inlined_function<@old.cirlink.0.7.2,
+// CHECK: cir.const #cir.int<7> {{.*}}#cir.inlined_function<@ext,
+// Only frames are renamed. c.cir's class info names `gone` as its key
+// function, which no verifier requires c.cir to declare, and it keeps that
+// name.
+// RUN: cir-opt %t/abc.cir | FileCheck %s --check-prefix=KEY
+// KEY: cir.class_info {{.*}}@"class:_ZTS1K" {{.*}}key_function = @gone,
+
+// e.cir erased its own `gone`, and its frame gets a name of its own.
+// CHECK-LABEL: cir.func @call_e()
+// CHECK: cir.const #cir.int<10> {{.*}}#cir.inlined_function<@gone.cirlink.0.3,
+
+// A relink of that output with d.cir, which defines a local `sq`: the frames
+// of a.cir's and b.cir's `sq` stay on those functions, and the gone frames of
+// c.cir, e.cir and d.cir stay apart from each other. Before, the relink gave
+// c.cir's and e.cir's frames of `gone` one name, and so one subprogram.
+// RUN: cir-link %t/abc.cir %t/d.cir -o %t/abcd.cir
+// RUN: cir-opt %t/abcd.cir --mlir-print-debuginfo --mlir-print-local-scope \
+// RUN:   | FileCheck %s --check-prefix=RELINK
+// RELINK-LABEL: cir.func @call_a()
+// RELINK: cir.const #cir.int<1> {{.*}}#cir.inlined_function<@sq,
+// RELINK-LABEL: cir.func @call_b()
+// RELINK: cir.const #cir.int<3> {{.*}}#cir.inlined_function<@sq.cirlink.1,
+// RELINK-LABEL: cir.func @call_c()
+// RELINK: cir.const #cir.int<5> {{.*}}#cir.inlined_function<@gone.cirlink.0.2.0,
+// RELINK: cir.const #cir.int<6> {{.*}}#cir.inlined_function<@old.cirlink.0.7.2.0,
+// RELINK-LABEL: cir.func @call_e()
+// RELINK: cir.const #cir.int<10> {{.*}}#cir.inlined_function<@gone.cirlink.0.3.0,
+// RELINK-LABEL: cir.func @call_d()
+// RELINK: cir.const #cir.int<8> {{.*}}#cir.inlined_function<@sq.cirlink.2,
+// RELINK: cir.const #cir.int<9> {{.*}}#cir.inlined_function<@gone.cirlink.0.1,
+
+//--- a.cir
+!s32i = !cir.int<s, 32>
+module {
+  cir.func internal private @sq() -> !s32i {
+    %0 = cir.const #cir.int<10> : !s32i
+    cir.return %0 : !s32i
+  } loc("a.c":1:1)
+  cir.func internal private @foo() -> !s32i {
+    %0 = cir.const #cir.int<20> : !s32i
+    cir.return %0 : !s32i
+  } loc("a.c":2:1)
+  cir.func @gone() -> !s32i {
+    %0 = cir.const #cir.int<30> : !s32i
+    cir.return %0 : !s32i
+  } loc("a.c":3:1)
+  cir.func @call_a() -> !s32i {
+    %0 = cir.const #cir.int<1> : !s32i loc(callsite(fused<#cir.inlined_function<@sq, loc("a.c":1:1)>>["a.c":1:20] at "a.c":5:3))
+    %1 = cir.const #cir.int<2> : !s32i loc(callsite(fused<#cir.inlined_function<@foo, loc("a.c":2:1)>>["a.c":2:20] at "a.c":6:3))
+    %2 = cir.call @sq() : () -> !s32i
+    %3 = cir.call @foo() : () -> !s32i
+    cir.return %0 : !s32i
+  } loc("a.c":4:1)
+}
+
+//--- b.cir
+!s32i = !cir.int<s, 32>
+module {
+  cir.func @call_b() -> !s32i {
+    %0 = cir.const #cir.int<3> : !s32i loc(callsite(fused<#cir.inlined_function<@sq, loc("b.c":1:1)>>["b.c":1:20] at "b.c":5:3))
+    %1 = cir.const #cir.int<4> : !s32i loc(callsite(fused<#cir.inlined_function<@foo, loc("b.c":2:1)>>["b.c":2:20] at "b.c":6:3))
+    %2 = cir.call @sq() : () -> !s32i
+    cir.return %0 : !s32i
+  } loc("b.c":4:1)
+  cir.func internal private @sq() -> !s32i {
+    %0 = cir.const #cir.int<11> : !s32i
+    cir.return %0 : !s32i
+  } loc("b.c":1:1)
+  cir.func @foo() -> !s32i {
+    %0 = cir.const #cir.int<21> : !s32i
+    cir.return %0 : !s32i
+  } loc("b.c":2:1)
+}
+
+//--- c.cir
+!s32i = !cir.int<s, 32>
+!rec_K = !cir.record<struct "K" {!s32i}>
+module {
+  cir.class_info linkonce_odr @"class:_ZTS1K" {address_points = [], bases = [], key_function = @gone, record = !rec_K, type_id = "_ZTS1K"}
+  cir.func @call_c() -> !s32i {
+    %0 = cir.const #cir.int<5> : !s32i loc(callsite(fused<#cir.inlined_function<@gone, loc("c.c":1:1)>>["c.c":1:20] at "c.c":5:3))
+    %1 = cir.const #cir.int<6> : !s32i loc(callsite(fused<#cir.inlined_function<@old.cirlink.0.7, loc("c.c":2:1)>>["c.c":2:20] at "c.c":6:3))
+    %2 = cir.const #cir.int<7> : !s32i loc(callsite(fused<#cir.inlined_function<@ext, loc("c.c":3:1)>>["c.c":3:20] at "c.c":7:3))
+    %3 = cir.call @ext() : () -> !s32i
+    cir.return %0 : !s32i
+  } loc("c.c":4:1)
+  cir.func private @ext() -> !s32i loc("c.c":3:1)
+}
+
+//--- e.cir
+!s32i = !cir.int<s, 32>
+module {
+  cir.func @call_e() -> !s32i {
+    %0 = cir.const #cir.int<10> : !s32i loc(callsite(fused<#cir.inlined_function<@gone, loc("e.c":1:1)>>["e.c":1:20] at "e.c":5:3))
+    cir.return %0 : !s32i
+  } loc("e.c":4:1)
+}
+
+//--- d.cir
+!s32i = !cir.int<s, 32>
+module {
+  cir.func internal private @sq() -> !s32i {
+    %0 = cir.const #cir.int<12> : !s32i
+    cir.return %0 : !s32i
+  } loc("d.c":1:1)
+  cir.func @call_d() -> !s32i {
+    %0 = cir.const #cir.int<8> : !s32i loc(callsite(fused<#cir.inlined_function<@sq, loc("d.c":1:1)>>["d.c":1:20] at "d.c":5:3))
+    %1 = cir.const #cir.int<9> : !s32i loc(callsite(fused<#cir.inlined_function<@gone, loc("d.c":2:1)>>["d.c":2:20] at "d.c":6:3))
+    %2 = cir.call @sq() : () -> !s32i
+    cir.return %0 : !s32i
+  } loc("d.c":4:1)
+}

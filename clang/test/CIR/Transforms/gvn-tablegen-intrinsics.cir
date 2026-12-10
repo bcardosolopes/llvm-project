@@ -1,0 +1,160 @@
+// RUN: cir-opt %s --cir-gvn | FileCheck %s
+
+// Verifies `GVN.cpp` applies its upfront denylist (hardware timers, GPU
+// PC/shader/LDS queries, GPU sync/warp ops, debug/experimental/metadata
+// intrinsics) BEFORE delegating to `cir::loopopt::isPureLLVMIntrinsic` or
+// LLVM TableGen `IntrNoMem` checks, and refuses to value-number `strictfp`
+// ops (both native CIR ops like `cir.fma` and LLVM intrinsics) across calls
+// such as `fesetround`.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!u32i = !cir.int<u, 32>
+!u64i = !cir.int<u, 64>
+!f32 = !cir.float
+!bf16 = !cir.bf16
+!v2i64 = !cir.vector<2 x !u64i>
+!v16i8 = !cir.vector<16 x !u8i>
+!rec_ov = !cir.record<struct "ov" {!s32i, !cir.bool}>
+#true = #cir.bool<true> : !cir.bool
+#fn_strict = #cir<extra({strictfp})>
+
+module {
+  cir.func private @side_effect()
+
+  // 1. Positive: TableGen x86 AES-NI (`IntrNoMem`, non-speculatable).
+  // CHECK-LABEL: cir.func dso_local @gvn_x86_aesenc
+  // CHECK: cir.call_llvm_intrinsic "x86.aesni.aesenc"
+  // CHECK-NOT: cir.call_llvm_intrinsic "x86.aesni.aesenc"
+  cir.func dso_local @gvn_x86_aesenc(%a: !v2i64, %k: !v2i64) -> !v2i64 {
+    %0 = cir.call_llvm_intrinsic "x86.aesni.aesenc" %a, %k : (!v2i64, !v2i64) -> !v2i64
+    cir.call @side_effect() : () -> ()
+    %1 = cir.call_llvm_intrinsic "x86.aesni.aesenc" %a, %k : (!v2i64, !v2i64) -> !v2i64
+    %2 = cir.binop(xor, %0, %1) : !v2i64
+    cir.return %2 : !v2i64
+  }
+
+  // 2. Positive: TableGen NVPTX BF16 & AArch64 crypto.
+  // CHECK-LABEL: cir.func dso_local @gvn_nvvm_and_aarch64_tablegen
+  // CHECK: cir.call_llvm_intrinsic "nvvm.fma.rn.bf16"
+  // CHECK-NOT: cir.call_llvm_intrinsic "nvvm.fma.rn.bf16"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.fmax.nan.bf16"
+  // CHECK-NOT: cir.call_llvm_intrinsic "nvvm.fmax.nan.bf16"
+  // CHECK: cir.call_llvm_intrinsic "aarch64.crypto.aese"
+  // CHECK-NOT: cir.call_llvm_intrinsic "aarch64.crypto.aese"
+  cir.func dso_local @gvn_nvvm_and_aarch64_tablegen(%a: !bf16, %b: !bf16, %c: !bf16, %d: !v16i8, %k: !v16i8) -> !v16i8 {
+    %f0 = cir.call_llvm_intrinsic "nvvm.fma.rn.bf16" %a, %b, %c : (!bf16, !bf16, !bf16) -> !bf16
+    %f1 = cir.call_llvm_intrinsic "nvvm.fma.rn.bf16" %a, %b, %c : (!bf16, !bf16, !bf16) -> !bf16
+    %m0 = cir.call_llvm_intrinsic "nvvm.fmax.nan.bf16" %f0, %f1 : (!bf16, !bf16) -> !bf16
+    cir.call @side_effect() : () -> ()
+    %m1 = cir.call_llvm_intrinsic "nvvm.fmax.nan.bf16" %f0, %f1 : (!bf16, !bf16) -> !bf16
+    %e0 = cir.call_llvm_intrinsic "aarch64.crypto.aese" %d, %k : (!v16i8, !v16i8) -> !v16i8
+    cir.call @side_effect() : () -> ()
+    %e1 = cir.call_llvm_intrinsic "aarch64.crypto.aese" %d, %k : (!v16i8, !v16i8) -> !v16i8
+    %r = cir.binop(xor, %e0, %e1) : !v16i8
+    cir.return %r : !v16i8
+  }
+
+  // 3. Positive: dominance-safe `sadd.with.overflow` and `ctlz(x, true)`.
+  // CHECK-LABEL: cir.func dso_local @gvn_overflow_and_ctlz
+  // CHECK: cir.call_llvm_intrinsic "ctlz"
+  // CHECK-NOT: cir.call_llvm_intrinsic "ctlz"
+  // CHECK: cir.call_llvm_intrinsic "sadd.with.overflow"
+  // CHECK-NOT: cir.call_llvm_intrinsic "sadd.with.overflow"
+  cir.func dso_local @gvn_overflow_and_ctlz(%x: !s32i, %y: !s32i) -> !s32i {
+    %t = cir.const #true
+    %z0 = cir.call_llvm_intrinsic "ctlz" %x, %t : (!s32i, !cir.bool) -> !s32i
+    %z1 = cir.call_llvm_intrinsic "ctlz" %x, %t : (!s32i, !cir.bool) -> !s32i
+    %o0 = cir.call_llvm_intrinsic "sadd.with.overflow" %x, %y : (!s32i, !s32i) -> !rec_ov
+    %o1 = cir.call_llvm_intrinsic "sadd.with.overflow" %x, %y : (!s32i, !s32i) -> !rec_ov
+    %v0 = cir.extract_member %o0[0] : !rec_ov -> !s32i
+    %v1 = cir.extract_member %o1[0] : !rec_ov -> !s32i
+    %s0 = cir.binop(add, %z0, %z1) : !s32i
+    %s1 = cir.binop(add, %v0, %v1) : !s32i
+    %s2 = cir.binop(add, %s0, %s1) : !s32i
+    cir.return %s2 : !s32i
+  }
+
+  // 4. Negative: `strictfp` function must NOT GVN FP intrinsics OR native
+  //    CIR FP ops (`cir.fma`, `cir.binop`) across calls like `fesetround`.
+  // CHECK-LABEL: cir.func dso_local @neg_strictfp_ops
+  // CHECK: cir.call_llvm_intrinsic "fma"
+  // CHECK: cir.fma
+  // CHECK: cir.call @side_effect
+  // CHECK: cir.call_llvm_intrinsic "fma"
+  // CHECK: cir.fma
+  cir.func dso_local @neg_strictfp_ops(%a: !f32, %b: !f32, %c: !f32) -> !f32 extra(#fn_strict) {
+    %0 = cir.call_llvm_intrinsic "fma" %a, %b, %c : (!f32, !f32, !f32) -> !f32
+    %f0 = cir.fma %a, %b, %c : !f32 {cir.call_strictfp}
+    cir.call @side_effect() : () -> ()
+    %1 = cir.call_llvm_intrinsic "fma" %a, %b, %c : (!f32, !f32, !f32) -> !f32
+    %f1 = cir.fma %a, %b, %c : !f32 {cir.call_strictfp}
+    %s0 = cir.binop(add, %0, %1) : !f32
+    %s1 = cir.binop(add, %f0, %f1) : !f32
+    %s2 = cir.binop(add, %s0, %s1) : !f32
+    cir.return %s2 : !f32
+  }
+
+  // 5. Negative: hardware clocks (`x86.rdtsc`, `ppc.mftbu`), GPU PC/shader/LDS
+  //    queries (`amdgcn.s.getpc`, `amdgcn.ps.live`, `nvvm.read.ptx.sreg.smid`),
+  //    convergent shuffles, debug/experimental/metadata intrinsics (`ssa.copy`,
+  //    `experimental.cttz.elts`) must NOT GVN!
+  // CHECK-LABEL: cir.func dso_local @neg_impure_and_metadata
+  // CHECK: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.smid"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.smid"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.shfl.sync.idx.i32"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.shfl.sync.idx.i32"
+  // CHECK: cir.call_llvm_intrinsic "x86.rdtsc"
+  // CHECK: cir.call_llvm_intrinsic "x86.rdtsc"
+  // CHECK: cir.call_llvm_intrinsic "ppc.mftbu"
+  // CHECK: cir.call_llvm_intrinsic "ppc.mftbu"
+  // CHECK: cir.call_llvm_intrinsic "amdgcn.s.getpc"
+  // CHECK: cir.call_llvm_intrinsic "amdgcn.s.getpc"
+  // CHECK: cir.call_llvm_intrinsic "amdgcn.ps.live"
+  // CHECK: cir.call_llvm_intrinsic "amdgcn.ps.live"
+  // CHECK: cir.call_llvm_intrinsic "ssa.copy"
+  // CHECK: cir.call_llvm_intrinsic "ssa.copy"
+  // CHECK: cir.call_llvm_intrinsic "experimental.cttz.elts"
+  // CHECK: cir.call_llvm_intrinsic "experimental.cttz.elts"
+  cir.func dso_local @neg_impure_and_metadata(%m: !u32i, %v: !s32i, %l: !s32i, %c: !s32i) -> !u64i {
+    %s0 = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.smid" : () -> !s32i
+    %s1 = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.smid" : () -> !s32i
+    %h0 = cir.call_llvm_intrinsic "nvvm.shfl.sync.idx.i32" %m, %v, %l, %c : (!u32i, !s32i, !s32i, !s32i) -> !s32i
+    %h1 = cir.call_llvm_intrinsic "nvvm.shfl.sync.idx.i32" %m, %v, %l, %c : (!u32i, !s32i, !s32i, !s32i) -> !s32i
+    %t0 = cir.call_llvm_intrinsic "x86.rdtsc" : () -> !u64i
+    %t1 = cir.call_llvm_intrinsic "x86.rdtsc" : () -> !u64i
+    %p0 = cir.call_llvm_intrinsic "ppc.mftbu" : () -> !u32i
+    cir.call @side_effect() : () -> ()
+    %p1 = cir.call_llvm_intrinsic "ppc.mftbu" : () -> !u32i
+    %pc0 = cir.call_llvm_intrinsic "amdgcn.s.getpc" : () -> !u64i
+    cir.call @side_effect() : () -> ()
+    %pc1 = cir.call_llvm_intrinsic "amdgcn.s.getpc" : () -> !u64i
+    %l0 = cir.call_llvm_intrinsic "amdgcn.ps.live" : () -> !cir.bool
+    cir.call @side_effect() : () -> ()
+    %l1 = cir.call_llvm_intrinsic "amdgcn.ps.live" : () -> !cir.bool
+    %c0 = cir.call_llvm_intrinsic "ssa.copy" %v : (!s32i) -> !s32i
+    %c1 = cir.call_llvm_intrinsic "ssa.copy" %v : (!s32i) -> !s32i
+    %t = cir.const #true
+    %e0 = cir.call_llvm_intrinsic "experimental.cttz.elts" %v, %t : (!s32i, !cir.bool) -> !s32i
+    %e1 = cir.call_llvm_intrinsic "experimental.cttz.elts" %v, %t : (!s32i, !cir.bool) -> !s32i
+    %r0 = cir.binop(add, %s0, %s1) : !s32i
+    %r1 = cir.binop(add, %h0, %h1) : !s32i
+    %r2 = cir.binop(add, %c0, %c1) : !s32i
+    %r3 = cir.binop(add, %e0, %e1) : !s32i
+    %r4 = cir.binop(add, %r0, %r1) : !s32i
+    %r5 = cir.binop(add, %r2, %r3) : !s32i
+    %r6 = cir.binop(add, %r4, %r5) : !s32i
+    %r7 = cir.cast integral %r6 : !s32i -> !u64i
+    %pu0 = cir.binop(add, %p0, %p1) : !u32i
+    %pu1 = cir.cast integral %pu0 : !u32i -> !u64i
+    %lb = cir.binop(xor, %l0, %l1) : !cir.bool
+    %li = cir.cast bool_to_int %lb : !cir.bool -> !u64i
+    %u0 = cir.binop(add, %t0, %t1) : !u64i
+    %u1 = cir.binop(add, %pc0, %pc1) : !u64i
+    %u2 = cir.binop(add, %u0, %u1) : !u64i
+    %u3 = cir.binop(add, %u2, %r7) : !u64i
+    %u4 = cir.binop(add, %u3, %pu1) : !u64i
+    %u5 = cir.binop(add, %u4, %li) : !u64i
+    cir.return %u5 : !u64i
+  }
+}

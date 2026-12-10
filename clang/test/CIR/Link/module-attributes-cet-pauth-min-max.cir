@@ -1,0 +1,136 @@
+// RUN: split-file %s %t
+//
+// 1. Both inputs present with differing values: Min flags take min, Max flags
+//    take max (in both link orders).
+// RUN: cir-link %t/both_hi.cir %t/both_lo.cir -o %t/both_ab.cir
+// RUN: FileCheck %s --check-prefix=BOTH --input-file=%t/both_ab.cir
+// RUN: cir-link %t/both_lo.cir %t/both_hi.cir -o %t/both_ba.cir
+// RUN: FileCheck %s --check-prefix=BOTH --input-file=%t/both_ba.cir
+//
+// 2. Present + absent (both orders): Min flags merge to 0, Max flags (including
+//    unit attr `cir.rtlib_use_got`) keep the present value.
+// RUN: cir-link %t/both_hi.cir %t/absent.cir -o %t/pa_ab.cir
+// RUN: FileCheck %s --check-prefix=PA --input-file=%t/pa_ab.cir
+// RUN: cir-link %t/absent.cir %t/both_hi.cir -o %t/pa_ba.cir
+// RUN: FileCheck %s --check-prefix=PA --input-file=%t/pa_ba.cir
+//
+// 3. Lowered LLVM IR carries the merged `!llvm.module.flags`.
+// RUN: cir-translate --cir-to-llvmir %t/pa_ab.cir -o %t/pa_ab.ll
+// RUN: FileCheck %s --check-prefix=LLVM --input-file=%t/pa_ab.ll
+//
+// 4. Negative: malformed attribute types are rejected.
+// RUN: not cir-link %t/bad_rtlib.cir %t/absent.cir -o /dev/null 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=ERR-RTLIB
+// RUN: not cir-link %t/bad_cet.cir %t/absent.cir -o /dev/null 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=ERR-CET
+
+// BOTH: cir.bp_pauth_lr = 1 : i32
+// BOTH: cir.bte = 1 : i32
+// BOTH: cir.cf_protection_branch = 0 : i32
+// BOTH: cir.cf_protection_return = 1 : i32
+// BOTH: cir.direct_access_external_data = 1 : i32
+// BOTH: cir.gcs = 0 : i32
+// BOTH: cir.ptrauth_elf_got = 1 : i32
+// BOTH: cir.ptrauth_sign_personality = 0 : i32
+// BOTH: cir.rtlib_use_got
+// BOTH: cir.sign_return_address = 1 : i32
+// BOTH: cir.sign_return_address_all = 0 : i32
+// BOTH: cir.sign_return_address_with_bkey = 1 : i32
+// BOTH: cir.stack_probe_size = 2048 : i32
+
+// PA: cir.bp_pauth_lr = 0 : i32
+// PA: cir.bte = 0 : i32
+// PA: cir.cf_protection_branch = 0 : i32
+// PA: cir.cf_protection_return = 0 : i32
+// PA: cir.direct_access_external_data = 1 : i32
+// PA: cir.gcs = 0 : i32
+// PA: cir.ptrauth_elf_got = 0 : i32
+// PA: cir.ptrauth_sign_personality = 0 : i32
+// PA: cir.rtlib_use_got
+// PA: cir.sign_return_address = 0 : i32
+// PA: cir.sign_return_address_all = 0 : i32
+// PA: cir.sign_return_address_with_bkey = 0 : i32
+// PA: cir.stack_probe_size = 0 : i32
+
+// LLVM-DAG: !{i32 8, !"cf-protection-return", i32 0}
+// LLVM-DAG: !{i32 8, !"cf-protection-branch", i32 0}
+// LLVM-DAG: !{i32 8, !"stack-probe-size", i32 0}
+// LLVM-DAG: !{i32 7, !"direct-access-external-data", i32 1}
+// LLVM-DAG: !{i32 7, !"RtLibUseGOT", i32 1}
+// LLVM-DAG: !{i32 8, !"branch-target-enforcement", i32 0}
+// LLVM-DAG: !{i32 8, !"sign-return-address", i32 0}
+
+// ERR-RTLIB: module attribute 'cir.rtlib_use_got'
+// ERR-CET: module attribute 'cir.cf_protection_branch'
+
+//--- both_hi.cir
+module attributes {
+  cir.triple = "x86_64-unknown-linux-gnu",
+  cir.bp_pauth_lr = 1 : i32,
+  cir.bte = 1 : i32,
+  cir.cf_protection_branch = 1 : i32,
+  cir.cf_protection_return = 1 : i32,
+  cir.direct_access_external_data = 1 : i32,
+  cir.gcs = 1 : i32,
+  cir.ptrauth_elf_got = 1 : i32,
+  cir.ptrauth_sign_personality = 1 : i32,
+  cir.rtlib_use_got,
+  cir.sign_return_address = 1 : i32,
+  cir.sign_return_address_all = 1 : i32,
+  cir.sign_return_address_with_bkey = 1 : i32,
+  cir.stack_probe_size = 8192 : i32
+} {
+  cir.func dso_local @f_hi() {
+    cir.return
+  }
+}
+
+//--- both_lo.cir
+module attributes {
+  cir.triple = "x86_64-unknown-linux-gnu",
+  cir.bp_pauth_lr = 1 : i32,
+  cir.bte = 1 : i32,
+  cir.cf_protection_branch = 0 : i32,
+  cir.cf_protection_return = 1 : i32,
+  cir.direct_access_external_data = 0 : i32,
+  cir.gcs = 0 : i32,
+  cir.ptrauth_elf_got = 1 : i32,
+  cir.ptrauth_sign_personality = 0 : i32,
+  cir.sign_return_address = 1 : i32,
+  cir.sign_return_address_all = 0 : i32,
+  cir.sign_return_address_with_bkey = 1 : i32,
+  cir.stack_probe_size = 2048 : i32
+} {
+  cir.func dso_local @f_lo() {
+    cir.return
+  }
+}
+
+//--- absent.cir
+module attributes {
+  cir.triple = "x86_64-unknown-linux-gnu"
+} {
+  cir.func dso_local @f_absent() {
+    cir.return
+  }
+}
+
+//--- bad_rtlib.cir
+module attributes {
+  cir.triple = "x86_64-unknown-linux-gnu",
+  cir.rtlib_use_got = 1 : i32
+} {
+  cir.func dso_local @f_bad_rtlib() {
+    cir.return
+  }
+}
+
+//--- bad_cet.cir
+module attributes {
+  cir.triple = "x86_64-unknown-linux-gnu",
+  cir.cf_protection_branch = "invalid"
+} {
+  cir.func dso_local @f_bad_cet() {
+    cir.return
+  }
+}

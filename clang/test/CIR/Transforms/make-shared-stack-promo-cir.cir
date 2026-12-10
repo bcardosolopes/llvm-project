@@ -1,0 +1,17 @@
+// RUN: cir-opt %s -cir-make-shared-stack-promo -o /dev/null
+//
+// Test that the MakeSharedStackPromo pass runs without crashing on a simple
+// CIR module. Phase 1 is detection-only; it emits remarks about make_shared
+// calls found (if any).
+
+!s32i = !cir.int<s, 32>
+!void = !cir.void
+
+module {
+  cir.func @test_no_make_shared() {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init] {alignment = 4 : i64}
+    %1 = cir.const #cir.int<42> : !s32i
+    cir.store %1, %0 : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+}

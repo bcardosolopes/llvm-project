@@ -1,0 +1,23 @@
+// RUN: not cir-opt %s 2>&1 | FileCheck %s
+
+// A cyclic cir.alias must be reported, not walked forever. The alias walk is
+// bounded rather than tracking visited symbols, and this pins that the bound
+// terminates and still reports the reference the way any other bad one is
+// reported.
+
+!u8i = !cir.int<u, 8>
+!rec_anon_struct = !cir.record<struct  {!cir.array<!cir.ptr<!u8i> x 3>}>
+!rec_C = !cir.record<struct "C" {!cir.vptr}>
+
+module {
+  cir.alias external @_ZTV1C = @_ZTV1C_other : !rec_anon_struct
+  cir.alias external @_ZTV1C_other = @_ZTV1C : !rec_anon_struct
+
+  cir.func dso_local @_ZN1CC1Ev(%arg0: !cir.ptr<!rec_C>) {
+    // CHECK: '_ZTV1C' does not reference a valid cir.global
+    %0 = cir.vtable.address_point(@_ZTV1C, address_point = <index = 0, offset = 3>) : !cir.vptr
+    %1 = cir.vtable.get_vptr %arg0 : !cir.ptr<!rec_C> -> !cir.ptr<!cir.vptr>
+    cir.store align(8) %0, %1 : !cir.vptr, !cir.ptr<!cir.vptr>
+    cir.return
+  }
+}

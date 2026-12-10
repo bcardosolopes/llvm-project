@@ -1,0 +1,227 @@
+// RUN: cir-opt %s --cir-loop-opt="transforms=licm" | FileCheck %s
+//
+// Verifies `LoopOptPass` LICM hoists:
+// 1. Loop-invariant pure arithmetic trees (`ctaid * ntid + tid`, dropping
+//    `nsw`/`nuw` on speculative 0-trip hoisting),
+// 2. Guaranteed-to-execute (`constTripCount >= 1`, trap-free prefix)
+//    `cir.asm` with `cir.asm_readnone` (e.g. CUDA PTX `cvt.f32.bf16`),
+// while keeping dynamic-trip `cir.asm`, `cir.asm` after a potentially faulting
+// load, `side_effects` `cir.asm`, integer `div`, and `strictfp` ops inside the
+// loop.
+
+!s32i = !cir.int<s, 32>
+!u16i = !cir.int<u, 16>
+!f32 = !cir.float
+#strictfp = #cir<extra({strictfp})>
+
+module attributes {cir.triple = "nvptx64-nvidia-cuda"} {
+  // 1. CUDA `blockIdx.x * blockDim.x + threadIdx.x` hoists completely before
+  //    `cir.for` (dropping `nsw` because `%n` may be 0).
+  // CHECK-LABEL: cir.func dso_local @hoist_cuda_coord_tree(
+  // CHECK: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ctaid.x"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.x"
+  // CHECK: cir.binop(mul, {{.*}}) : !s32i
+  // CHECK: cir.binop(add, {{.*}}) : !s32i
+  // CHECK: cir.for : cond {
+  // CHECK: } body {
+  // CHECK-NOT: cir.binop(mul,
+  // CHECK: cir.store
+  cir.func dso_local @hoist_cuda_coord_tree(%out: !cir.ptr<!s32i>, %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %tid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+      %ctaid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ctaid.x" : () -> !s32i
+      %ntid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.ntid.x" : () -> !s32i
+      %mul = cir.binop(mul, %ctaid, %ntid) nsw : !s32i
+      %base = cir.binop(add, %mul, %tid) nsw : !s32i
+      %val = cir.binop(add, %base, %iv) nsw : !s32i
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      cir.store %val, %p : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nxt, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 2. Constant-trip (`i < 16`) `cir.asm {cir.asm_readnone}` in trap-free
+  //    prefix hoists before `cir.for`!
+  // CHECK-LABEL: cir.func dso_local @hoist_const_trip_bf16_asm(
+  // CHECK: cir.asm(x86_att,
+  // CHECK: cir.for : cond {
+  // CHECK: } body {
+  // CHECK-NOT: cir.asm
+  // CHECK: cir.store
+  cir.func dso_local @hoist_const_trip_bf16_asm(%out: !cir.ptr<!f32>, %bf: !u16i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %ub = cir.const #cir.int<16> : !s32i
+      %c = cir.cmp(lt, %iv, %ub) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %f = cir.asm(x86_att, out = [], in = [%bf : !u16i], in_out = [],
+        {"{ cvt.f32.bf16 $0, $1;}\0A" "=f,h"}) {cir.asm_readnone} -> !f32
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+      cir.store %f, %p : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nxt, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 3. Negative: dynamic-trip (`i < %n`, may be 0) MUST NOT hoist `cir.asm`!
+  // CHECK-LABEL: cir.func dso_local @keep_dyn_trip_asm(
+  // CHECK-NOT: cir.asm
+  // CHECK: cir.for : cond {
+  // CHECK: } body {
+  // CHECK: cir.asm
+  cir.func dso_local @keep_dyn_trip_asm(%out: !cir.ptr<!f32>, %bf: !u16i, %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %f = cir.asm(x86_att, out = [], in = [%bf : !u16i], in_out = [],
+        {"{ cvt.f32.bf16 $0, $1;}\0A" "=f,h"}) {cir.asm_readnone} -> !f32
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+      cir.store %f, %p : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nxt, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 4. Negative: `cir.asm` AFTER a non-local pointer load MUST NOT hoist!
+  // CHECK-LABEL: cir.func dso_local @keep_asm_after_ptr_load(
+  // CHECK-NOT: cir.asm
+  // CHECK: cir.for : cond {
+  // CHECK: } body {
+  // CHECK: cir.asm
+  cir.func dso_local @keep_asm_after_ptr_load(%out: !cir.ptr<!f32>, %in: !cir.ptr<!f32>, %bf: !u16i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %ub = cir.const #cir.int<16> : !s32i
+      %c = cir.cmp(lt, %iv, %ub) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %pin = cir.ptr_stride %in, %iv : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+      %x = cir.load %pin : !cir.ptr<!f32>, !f32
+      %f = cir.asm(x86_att, out = [], in = [%bf : !u16i], in_out = [],
+        {"{ cvt.f32.bf16 $0, $1;}\0A" "=f,h"}) {cir.asm_readnone} -> !f32
+      %sum = cir.binop(add, %x, %f) : !f32
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+      cir.store %sum, %p : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nxt, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 5. Negative: integer `div` MUST NOT hoist speculatively!
+  // CHECK-LABEL: cir.func dso_local @keep_int_div(
+  // CHECK-NOT: cir.binop(div,
+  // CHECK: cir.for : cond {
+  // CHECK: } body {
+  // CHECK: cir.binop(div,
+  cir.func dso_local @keep_int_div(%out: !cir.ptr<!s32i>, %a: !s32i, %b: !s32i, %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %q = cir.binop(div, %a, %b) : !s32i
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      cir.store %q, %p : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nxt, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 6. Negative: convergent `cir.asm {cir.asm_readnone, convergent}` (e.g.
+  //    CUDA `activemask.b32`) MUST NOT hoist out of a constant-trip loop
+  //    (matching LLVM `LICM.cpp:1221`: divergent warp exits inside the loop can
+  //    change the active lane mask between iterations).
+  // CHECK-LABEL: cir.func dso_local @neg_convergent_asm_stays(
+  // CHECK-NOT: cir.asm
+  // CHECK: cir.for : cond {
+  // CHECK: cir.asm(
+  // CHECK: activemask.b32
+  cir.func dso_local @neg_convergent_asm_stays(%out: !cir.ptr<!s32i>, %cond: !cir.bool) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c16 = cir.const #cir.int<16> : !s32i
+      %c = cir.cmp(lt, %iv, %c16) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %m = cir.asm(x86_att, out = [], in = [], in_out = [],
+        {"activemask.b32 $0;" "=r"}) {cir.asm_readnone, convergent = #cir.convergent} -> !s32i
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      cir.store %m, %p : !s32i, !cir.ptr<!s32i>
+      cir.if %cond {
+        cir.asm(x86_att, out = [], in = [], in_out = [], {"exit;" ""}) side_effects
+        cir.yield
+      }
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nxt, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+}

@@ -1,0 +1,11 @@
+// Second input for ../odr-events-window-overlap.cir. Not a test on its own.
+
+!s32i = !cir.int<s, 32>
+!rec_R = !cir.record<struct "R" incomplete>
+
+module {
+  cir.func @f(%arg0: !cir.ptr<!rec_R>) -> !s32i {
+    %0 = cir.const #cir.int<2> : !s32i
+    cir.return %0 : !s32i
+  }
+}

@@ -1,0 +1,68 @@
+// RUN: cir-opt %s -verify-diagnostics -split-input-file
+//
+// `cir.debug_more_locals` holds a slot's variables after its first, as CIRGen
+// records them: [variable, location, expression or unit] for each.
+
+!s32i = !cir.int<s, 32>
+cir.func @bare_names() {
+  // expected-error @below {{'cir.debug_more_locals' entries must be [variable, location, expression or unit]}}
+  %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["a"] {alignment = 4 : i64, cir.debug_more_locals = ["m"]}
+  cir.return
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+cir.func @no_location() {
+  // expected-error @below {{'cir.debug_more_locals' entries must be [variable, location, expression or unit]}}
+  %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["a"] {alignment = 4 : i64, cir.debug_more_locals = [["m", "t.cpp", unit]]}
+  cir.return
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+cir.func @not_an_array() {
+  // expected-error @below {{'cir.debug_more_locals' must be an array of [variable, location, expression or unit] entries}}
+  %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["a"] {alignment = 4 : i64, cir.debug_more_locals = "m"}
+  cir.return
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+cir.func @variable_not_debug_info() {
+  // expected-error @below {{'cir.debug_more_locals' entries must be [variable, location, expression or unit]}}
+  %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["a"] {alignment = 4 : i64, cir.debug_more_locals = [[4 : i32, loc("t.cpp":2:3), unit]]}
+  cir.return
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+cir.func @expression_not_debug_info() {
+  // expected-error @below {{'cir.debug_more_locals' entries must be [variable, location, expression or unit]}}
+  %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["a"] {alignment = 4 : i64, cir.debug_more_locals = [["m", loc("t.cpp":2:3), "e"]]}
+  cir.return
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+cir.func @well_formed() {
+  %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["a"] {alignment = 4 : i64, cir.debug_more_locals = [["m", loc("t.cpp":2:3), unit]]}
+  cir.return
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+#file = #llvm.di_file<"t.cpp" in "/">
+#cu = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_C_plus_plus_14, file = #file, isOptimized = true, emissionKind = Full>
+#sp = #llvm.di_subprogram<id = distinct[1]<>, compileUnit = #cu, scope = #file, name = "f", file = #file, line = 1, scopeLine = 1, subprogramFlags = Definition>
+#int = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "int", sizeInBits = 32, encoding = DW_ATE_signed>
+#m = #llvm.di_local_variable<scope = #sp, name = "m", file = #file, line = 2, type = #int>
+cir.func @debug_info_forms() {
+  %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["a"] {alignment = 4 : i64, cir.debug_more_locals = [[#m, loc("t.cpp":2:3), #llvm.di_expression<[DW_OP_plus_uconst(4)]>]]}
+  cir.return
+}

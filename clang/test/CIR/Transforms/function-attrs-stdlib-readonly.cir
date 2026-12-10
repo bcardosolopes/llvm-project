@@ -1,0 +1,78 @@
+// RUN: cir-opt %s --cir-function-attrs | FileCheck %s
+
+// Verifies `FunctionAttrs.cpp::inferLibFuncAttrs` infers sound read-only
+// attributes for mechanically verified leaf C++ stdlib runtime declarations:
+// 1. `libstdc++` `_Hash_bytes`/`_Fnv_hash_bytes` and `libc++` `__hash_memory`:
+//    `memory = argmem: read` (`[0, 1, 0, 0]`), `cir.noescape` + `cir.readonly`.
+// 2. `libstdc++` `_Rb_tree_increment`/`decrement`: `memory = read`
+//    (`[1, 1, 0, 0]`), `cir.readonly` WITHOUT `cir.noescape` (returns node ptr).
+// 3. `libstdc++` `_Rb_tree_black_count` and all 16 leaf `libc++`
+//    `basic_string<{char,wchar_t}>` search helpers: `memory = read`
+//    (`[1, 1, 0, 0]`), `cir.noescape` + `cir.readonly`.
+// 4. `_Prime_rehash_policy::_M_next_bkt` (writes mutable `_M_next_resize`)
+//    gets `memory(argmem: readwrite)` (`[0, 3, 0, 0]`) + `cir.noescape`
+//    (NOT `cir.readonly`), and `libc++` `basic_string::compare` /
+//    `std::__next_prime` receive no inferred attributes.
+
+// CHECK: #[[ARGMEM_DECL:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 1, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+// CHECK: #[[READ_DECL:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 1, 1, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+// CHECK: #[[ARGMEM_RW_DECL:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 3, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+// CHECK: #[[ARGMEM_WRAP:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 1, 0, 0>, nofree, norecurse, nosync, willreturn})>
+// CHECK: #[[READ_WRAP:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 1, 1, 0, 0>, nofree, norecurse, nosync, willreturn})>
+// CHECK: #[[ARGMEM_RW_WRAP:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 0, 3, 0, 0>, nofree, norecurse, nosync, willreturn})>
+
+!u8i = !cir.int<u, 8>
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  // CHECK: cir.func private @_ZSt11_Hash_bytesPKvmm(!cir.ptr<!void> {cir.noescape, cir.readonly}, !u64i, !u64i) -> !u64i extra(#[[ARGMEM_DECL]])
+  cir.func private @_ZSt11_Hash_bytesPKvmm(!cir.ptr<!cir.void>, !u64i, !u64i) -> !u64i
+
+  // CHECK: cir.func private @_ZNSt3__113__hash_memoryEPKvm(!cir.ptr<!void> {cir.noescape, cir.readonly}, !u64i) -> !u64i extra(#[[ARGMEM_DECL]])
+  cir.func private @_ZNSt3__113__hash_memoryEPKvm(!cir.ptr<!cir.void>, !u64i) -> !u64i
+
+  // CHECK: cir.func private @_ZSt18_Rb_tree_incrementPSt18_Rb_tree_node_base(!cir.ptr<!u8i> {cir.readonly}) -> !cir.ptr<!u8i> extra(#[[READ_DECL]])
+  cir.func private @_ZSt18_Rb_tree_incrementPSt18_Rb_tree_node_base(!cir.ptr<!u8i>) -> !cir.ptr<!u8i>
+
+  // CHECK: cir.func private @_ZSt20_Rb_tree_black_countPKSt18_Rb_tree_node_baseS1_(!cir.ptr<!u8i> {cir.noescape, cir.readonly}, !cir.ptr<!u8i> {cir.noescape, cir.readonly}) -> !u64i extra(#[[READ_DECL]])
+  cir.func private @_ZSt20_Rb_tree_black_countPKSt18_Rb_tree_node_baseS1_(!cir.ptr<!u8i>, !cir.ptr<!u8i>) -> !u64i
+
+  // CHECK: cir.func private @_ZNKSt6__ndk112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE13find_first_ofEPKwmm(!cir.ptr<!u8i> {cir.noescape, cir.readonly}, !cir.ptr<!s32i> {cir.noescape, cir.readonly}, !u64i, !u64i) -> !u64i extra(#[[READ_DECL]])
+  cir.func private @_ZNKSt6__ndk112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE13find_first_ofEPKwmm(!cir.ptr<!u8i>, !cir.ptr<!s32i>, !u64i, !u64i) -> !u64i
+
+  // Negatives: compare, __next_prime, _M_next_bkt stay unannotated!
+  // CHECK: cir.func private @_ZNKSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEPKc(!cir.ptr<!u8i>, !cir.ptr<!u8i>) -> !s32i{{$}}
+  cir.func private @_ZNKSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEPKc(!cir.ptr<!u8i>, !cir.ptr<!u8i>) -> !s32i
+
+  // CHECK: cir.func private @_ZNSt3__112__next_primeEm(!u64i) -> !u64i{{$}}
+  cir.func private @_ZNSt3__112__next_primeEm(!u64i) -> !u64i
+
+  // CHECK: cir.func private @_ZNKSt8__detail20_Prime_rehash_policy11_M_next_bktEm(!cir.ptr<!u8i> {cir.noescape}, !u64i) -> !u64i extra(#[[ARGMEM_RW_DECL]])
+  cir.func private @_ZNKSt8__detail20_Prime_rehash_policy11_M_next_bktEm(!cir.ptr<!u8i>, !u64i) -> !u64i
+
+  // Caller propagation: hashing wrapper gets `argmem: read` (`[0, 1, 0, 0]`)!
+  // CHECK: cir.func dso_local @wrap_hash(%arg0: !cir.ptr<!void> {cir.noescape, cir.readonly}, %arg1: !u64i) -> !u64i extra(#[[ARGMEM_WRAP]])
+  cir.func dso_local @wrap_hash(%p: !cir.ptr<!cir.void>, %n: !u64i) -> !u64i {
+    %h1 = cir.call @_ZSt11_Hash_bytesPKvmm(%p, %n, %n) : (!cir.ptr<!cir.void>, !u64i, !u64i) -> !u64i
+    %h2 = cir.call @_ZNSt3__113__hash_memoryEPKvm(%p, %n) : (!cir.ptr<!cir.void>, !u64i) -> !u64i
+    %s = cir.binop(add, %h1, %h2) : !u64i
+    cir.return %s : !u64i
+  }
+
+  // Caller propagation: RB-tree step wrapper gets `read` (`[1, 1, 0, 0]`), and
+  // does NOT falsely claim `cir.noescape` on `%node`!
+  // CHECK: cir.func dso_local @wrap_rbtree_step(%arg0: !cir.ptr<!u8i>) -> !cir.ptr<!u8i> extra(#[[READ_WRAP]])
+  cir.func dso_local @wrap_rbtree_step(%node: !cir.ptr<!u8i>) -> !cir.ptr<!u8i> {
+    %nx = cir.call @_ZSt18_Rb_tree_incrementPSt18_Rb_tree_node_base(%node) : (!cir.ptr<!u8i>) -> !cir.ptr<!u8i>
+    cir.return %nx : !cir.ptr<!u8i>
+  }
+
+  // Caller propagation: wrapper calling `_M_next_bkt` gets `argmem: readwrite`
+  // (`[0, 3, 0, 0]`) + `cir.noescape` WITHOUT `cir.readonly`!
+  // CHECK: cir.func dso_local @wrap_rehash_neg(%arg0: !cir.ptr<!u8i> {cir.noescape}, %arg1: !u64i) -> !u64i extra(#[[ARGMEM_RW_WRAP]]) {
+  cir.func dso_local @wrap_rehash_neg(%rp: !cir.ptr<!u8i>, %n: !u64i) -> !u64i {
+    %r = cir.call @_ZNKSt8__detail20_Prime_rehash_policy11_M_next_bktEm(%rp, %n) : (!cir.ptr<!u8i>, !u64i) -> !u64i
+    cir.return %r : !u64i
+  }
+}

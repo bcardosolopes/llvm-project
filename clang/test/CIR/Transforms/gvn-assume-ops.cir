@@ -1,0 +1,92 @@
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir.func(cir-gvn))' \
+// RUN:   | FileCheck %s
+//
+// Verifies GVN models `cir.assume_aligned`, `cir.assume_separate_storage`, and
+// `cir.assume_dereferenceable`:
+// - Positive 1: redundant load crosses `cir.assume_aligned` and
+//   `cir.assume_separate_storage` without clobbering escaped memory.
+// - Positive 2: store through `cir.assume_aligned` on a local struct field
+//   resolves to that exact field via `locate` and does not clobber a sibling
+//   field of the same local, while staying non-escaping.
+// - Negative 1: store through `cir.assume_aligned(%p)` DOES clobber a prior
+//   load from `%p` (same underlying location!).
+// - Negative 2: escaping the result of `cir.assume_aligned(&local)` into an
+//   external call marks `local` escaped so the call clobbers it!
+
+!s32i = !cir.int<s, 32>
+!pair = !cir.record<struct "Pair" {!s32i, !s32i}>
+
+module {
+  cir.func private @ext_use(!cir.ptr<!s32i>)
+
+  // 1. Positive: load reuse across `cir.assume_aligned` &
+  //    `cir.assume_separate_storage`.
+  // CHECK-LABEL: cir.func dso_local @pos_load_across_assumes
+  // CHECK: cir.load
+  // CHECK: cir.assume_aligned
+  // CHECK: cir.assume_separate_storage
+  // CHECK-NOT: cir.load
+  // CHECK: cir.return
+  cir.func dso_local @pos_load_across_assumes(%p: !cir.ptr<!s32i>, %q: !cir.ptr<!s32i>) -> !s32i {
+    %v1 = cir.load %p : !cir.ptr<!s32i>, !s32i
+    %qa = cir.assume_aligned %q alignment 32 : !cir.ptr<!s32i>
+    %pv = cir.cast bitcast %p : !cir.ptr<!s32i> -> !cir.ptr<!cir.void>
+    %qv = cir.cast bitcast %qa : !cir.ptr<!s32i> -> !cir.ptr<!cir.void>
+    cir.assume_separate_storage %pv, %qv : !cir.ptr<!cir.void>
+    %v2 = cir.load %p : !cir.ptr<!s32i>, !s32i
+    %sum = cir.binop(add, %v1, %v2) : !s32i
+    cir.return %sum : !s32i
+  }
+
+  // 2. Positive: store to `assume_aligned(&local.b)` does NOT clobber `local.a`
+  //    and does NOT escape `local`.
+  // CHECK-LABEL: cir.func dso_local @pos_local_field_via_assume_aligned
+  // CHECK: cir.store %arg0
+  // CHECK: cir.assume_aligned
+  // CHECK: cir.store %arg1
+  // CHECK-NOT: cir.load
+  // CHECK: cir.return %arg0
+  cir.func dso_local @pos_local_field_via_assume_aligned(%a: !s32i, %b: !s32i) -> !s32i {
+    %loc = cir.alloca !pair, !cir.ptr<!pair>, ["loc"] {alignment = 8 : i64}
+    %fa = cir.get_member %loc[0] {name = "a"} : !cir.ptr<!pair> -> !cir.ptr<!s32i>
+    %fb = cir.get_member %loc[1] {name = "b"} : !cir.ptr<!pair> -> !cir.ptr<!s32i>
+    cir.store %a, %fa : !s32i, !cir.ptr<!s32i>
+    %fb_a = cir.assume_aligned %fb alignment 4 : !cir.ptr<!s32i>
+    cir.store %b, %fb_a : !s32i, !cir.ptr<!s32i>
+    %r = cir.load %fa : !cir.ptr<!s32i>, !s32i
+    cir.return %r : !s32i
+  }
+
+  // 3. Negative: store through `cir.assume_aligned(%p)` MUST clobber `%p`!
+  // CHECK-LABEL: cir.func dso_local @neg_store_through_assume_aligned_clobbers
+  // CHECK: cir.load
+  // CHECK: cir.assume_aligned
+  // CHECK: cir.store
+  // CHECK: cir.load
+  // CHECK: cir.return
+  cir.func dso_local @neg_store_through_assume_aligned_clobbers(%p: !cir.ptr<!s32i>, %v: !s32i) -> !s32i {
+    %v1 = cir.load %p : !cir.ptr<!s32i>, !s32i
+    %pa = cir.assume_aligned %p alignment 16 : !cir.ptr<!s32i>
+    cir.store %v, %pa : !s32i, !cir.ptr<!s32i>
+    %v2 = cir.load %p : !cir.ptr<!s32i>, !s32i
+    %sum = cir.binop(add, %v1, %v2) : !s32i
+    cir.return %sum : !s32i
+  }
+
+  // 4. Negative: passing `cir.assume_aligned(&local)` to an external call MUST
+  //    escape `local` so the call clobbers it!
+  // CHECK-LABEL: cir.func dso_local @neg_escape_through_assume_aligned
+  // CHECK: cir.store
+  // CHECK: cir.assume_aligned
+  // CHECK: cir.call @ext_use
+  // CHECK: cir.load
+  // CHECK: cir.return
+  cir.func dso_local @neg_escape_through_assume_aligned(%v: !s32i) -> !s32i {
+    %loc = cir.alloca !s32i, !cir.ptr<!s32i>, ["loc"] {alignment = 4 : i64}
+    cir.store %v, %loc : !s32i, !cir.ptr<!s32i>
+    %pa = cir.assume_aligned %loc alignment 4 : !cir.ptr<!s32i>
+    cir.call @ext_use(%pa) : (!cir.ptr<!s32i>) -> ()
+    %r = cir.load %loc : !cir.ptr<!s32i>, !s32i
+    cir.return %r : !s32i
+  }
+}

@@ -31,20 +31,31 @@
 #include "mlir/Target/LLVMIR/LLVMTranslationInterface.h"
 #include "mlir/Target/LLVMIR/TypeToLLVM.h"
 
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallBitVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Analysis/TargetFolder.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/Frontend/OpenMP/OMPIRBuilder.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
+#include "llvm/IR/ConstantFolder.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/NoFolder.h"
+#include "llvm/IR/ProfDataUtils.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -61,6 +72,12 @@ using namespace mlir;
 using namespace mlir::LLVM;
 using namespace mlir::LLVM::detail;
 
+[[clang::no_destroy]] static llvm::cl::opt<bool> exportEmptyAliasScopes(
+    "mlir-llvm-export-empty-alias-scopes", llvm::cl::init(false),
+    llvm::cl::Hidden,
+    llvm::cl::desc("Write an empty list of alias scopes as an empty node "
+                   "(`!noalias !{}`, as LLVM's MDNode::intersect leaves it), "
+                   "not as no metadata"));
 #include "mlir/Dialect/LLVMIR/LLVMConversionEnumsToLLVM.inc"
 
 namespace {
@@ -138,8 +155,159 @@ private:
   bool enabled = false;
 };
 
+/// A folder that wraps TargetFolder but preserves the original GEP no-wrap
+/// flags instead of allowing SymbolicallyEvaluateGEP to infer additional
+/// flags (such as inferring inbounds for GEPs into globals with known sizes,
+/// or promoting nusw+nneg to nuw). This matches the behavior of direct
+/// ConstantExpr creation in traditional codegen (e.g. Clang CodeGen), which
+/// does not go through constant folding.
+class StrictGEPTargetFolder : public llvm::TargetFolder {
+public:
+  explicit StrictGEPTargetFolder(const llvm::DataLayout &DL)
+      : llvm::TargetFolder(DL) {}
+
+  llvm::Value *FoldGEP(llvm::Type *Ty, llvm::Value *Ptr,
+                       llvm::ArrayRef<llvm::Value *> IdxList,
+                       llvm::GEPNoWrapFlags NW) const override {
+    llvm::Value *Result = TargetFolder::FoldGEP(Ty, Ptr, IdxList, NW);
+    if (!Result)
+      return nullptr;
+
+    // TargetFolder's constant folding (via SymbolicallyEvaluateGEP) may infer
+    // additional no-wrap flags beyond what was requested. For example, it
+    // infers inbounds for GEPs into globals with known dereferenceable sizes,
+    // and promotes nusw+nneg to nuw. Strip any flags that were added beyond
+    // what the caller specified to match traditional codegen behavior.
+    if (auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(Result)) {
+      if (CE->getOpcode() == llvm::Instruction::GetElementPtr) {
+        auto *GEP = llvm::cast<llvm::GEPOperator>(CE);
+        if (GEP->getNoWrapFlags() != NW) {
+          llvm::SmallVector<llvm::Value *> Ops(GEP->idx_begin(),
+                                               GEP->idx_end());
+          return llvm::ConstantExpr::getGetElementPtr(
+              GEP->getSourceElementType(),
+              llvm::cast<llvm::Constant>(GEP->getPointerOperand()), Ops, NW,
+              GEP->getInRange());
+        }
+      }
+    }
+    return Result;
+  }
+};
+
+/// The folder of a function body's IRBuilder: the DataLayout-aware
+/// TargetFolder, or with `movedPassTranslation` or `bodiesAsWritten` the
+/// ConstantFolder, which keeps a constant as the module holds it, as LLVM
+/// passes build it with IRBuilder's default folder (the TargetFolder would
+/// infer `inbounds nuw` on a constant GEP of a global through
+/// SymbolicallyEvaluateGEP). LLVM 20's translation built every function body
+/// with the ConstantFolder.
+class MovedPassFolder final : public llvm::IRBuilderFolder {
+public:
+  MovedPassFolder(const llvm::DataLayout &dl, bool asWritten)
+      : target(dl), asWritten(asWritten) {}
+
+  llvm::Value *FoldBinOp(llvm::Instruction::BinaryOps opc, llvm::Value *lhs,
+                         llvm::Value *rhs) const override {
+    return asWritten ? plain.FoldBinOp(opc, lhs, rhs)
+                     : target.FoldBinOp(opc, lhs, rhs);
+  }
+  llvm::Value *FoldExactBinOp(llvm::Instruction::BinaryOps opc,
+                              llvm::Value *lhs, llvm::Value *rhs,
+                              bool isExact) const override {
+    return asWritten ? plain.FoldExactBinOp(opc, lhs, rhs, isExact)
+                     : target.FoldExactBinOp(opc, lhs, rhs, isExact);
+  }
+  llvm::Value *FoldNoWrapBinOp(llvm::Instruction::BinaryOps opc,
+                               llvm::Value *lhs, llvm::Value *rhs, bool hasNUW,
+                               bool hasNSW) const override {
+    return asWritten ? plain.FoldNoWrapBinOp(opc, lhs, rhs, hasNUW, hasNSW)
+                     : target.FoldNoWrapBinOp(opc, lhs, rhs, hasNUW, hasNSW);
+  }
+  llvm::Value *FoldBinOpFMF(llvm::Instruction::BinaryOps opc, llvm::Value *lhs,
+                            llvm::Value *rhs,
+                            llvm::FastMathFlags fmf) const override {
+    return asWritten ? plain.FoldBinOpFMF(opc, lhs, rhs, fmf)
+                     : target.FoldBinOpFMF(opc, lhs, rhs, fmf);
+  }
+  llvm::Value *FoldUnOpFMF(llvm::Instruction::UnaryOps opc, llvm::Value *v,
+                           llvm::FastMathFlags fmf) const override {
+    return asWritten ? plain.FoldUnOpFMF(opc, v, fmf)
+                     : target.FoldUnOpFMF(opc, v, fmf);
+  }
+  llvm::Value *FoldCmp(llvm::CmpInst::Predicate p, llvm::Value *lhs,
+                       llvm::Value *rhs) const override {
+    return asWritten ? plain.FoldCmp(p, lhs, rhs) : target.FoldCmp(p, lhs, rhs);
+  }
+  llvm::Value *FoldGEP(llvm::Type *ty, llvm::Value *ptr,
+                       llvm::ArrayRef<llvm::Value *> idxList,
+                       llvm::GEPNoWrapFlags nw) const override {
+    return asWritten ? plain.FoldGEP(ty, ptr, idxList, nw)
+                     : target.FoldGEP(ty, ptr, idxList, nw);
+  }
+  llvm::Value *FoldSelect(llvm::Value *c, llvm::Value *t,
+                          llvm::Value *f) const override {
+    return asWritten ? plain.FoldSelect(c, t, f) : target.FoldSelect(c, t, f);
+  }
+  llvm::Value *
+  FoldExtractValue(llvm::Value *agg,
+                   llvm::ArrayRef<unsigned> idxList) const override {
+    return asWritten ? plain.FoldExtractValue(agg, idxList)
+                     : target.FoldExtractValue(agg, idxList);
+  }
+  llvm::Value *
+  FoldInsertValue(llvm::Value *agg, llvm::Value *val,
+                  llvm::ArrayRef<unsigned> idxList) const override {
+    return asWritten ? plain.FoldInsertValue(agg, val, idxList)
+                     : target.FoldInsertValue(agg, val, idxList);
+  }
+  llvm::Value *FoldExtractElement(llvm::Value *vec,
+                                  llvm::Value *idx) const override {
+    return asWritten ? plain.FoldExtractElement(vec, idx)
+                     : target.FoldExtractElement(vec, idx);
+  }
+  llvm::Value *FoldInsertElement(llvm::Value *vec, llvm::Value *newElt,
+                                 llvm::Value *idx) const override {
+    return asWritten ? plain.FoldInsertElement(vec, newElt, idx)
+                     : target.FoldInsertElement(vec, newElt, idx);
+  }
+  llvm::Value *FoldShuffleVector(llvm::Value *v1, llvm::Value *v2,
+                                 llvm::ArrayRef<int> mask) const override {
+    return asWritten ? plain.FoldShuffleVector(v1, v2, mask)
+                     : target.FoldShuffleVector(v1, v2, mask);
+  }
+  llvm::Value *FoldCast(llvm::Instruction::CastOps op, llvm::Value *v,
+                        llvm::Type *destTy) const override {
+    return asWritten ? plain.FoldCast(op, v, destTy)
+                     : target.FoldCast(op, v, destTy);
+  }
+  llvm::Value *
+  FoldBinaryIntrinsic(llvm::Intrinsic::ID id, llvm::Value *lhs,
+                      llvm::Value *rhs, llvm::Type *ty,
+                      llvm::Instruction *fmfSource = nullptr) const override {
+    return asWritten ? plain.FoldBinaryIntrinsic(id, lhs, rhs, ty, fmfSource)
+                     : target.FoldBinaryIntrinsic(id, lhs, rhs, ty, fmfSource);
+  }
+  llvm::Value *CreatePointerCast(llvm::Constant *c,
+                                 llvm::Type *destTy) const override {
+    return asWritten ? plain.CreatePointerCast(c, destTy)
+                     : target.CreatePointerCast(c, destTy);
+  }
+  llvm::Value *
+  CreatePointerBitCastOrAddrSpaceCast(llvm::Constant *c,
+                                      llvm::Type *destTy) const override {
+    return asWritten ? plain.CreatePointerBitCastOrAddrSpaceCast(c, destTy)
+                     : target.CreatePointerBitCastOrAddrSpaceCast(c, destTy);
+  }
+
+private:
+  llvm::TargetFolder target;
+  llvm::ConstantFolder plain;
+  bool asWritten;
+};
+
 using CapturingIRBuilder =
-    llvm::IRBuilder<llvm::TargetFolder, InstructionCapturingInserter>;
+    llvm::IRBuilder<MovedPassFolder, InstructionCapturingInserter>;
 } // namespace
 
 InstructionCapturingInserter::CollectionScope::CollectionScope(
@@ -813,48 +981,38 @@ void ModuleTranslation::forgetMapping(Region &region) {
 static Value getPHISourceValue(Block *current, Block *pred,
                                unsigned numArguments, unsigned index) {
   Operation &terminator = *pred->getTerminator();
-  if (isa<LLVM::BrOp>(terminator))
-    return terminator.getOperand(index);
-
+  if (auto branch = dyn_cast<BranchOpInterface>(terminator)) {
 #ifndef NDEBUG
-  llvm::SmallPtrSet<Block *, 4> seenSuccessors;
-  for (unsigned i = 0, e = terminator.getNumSuccessors(); i < e; ++i) {
-    Block *successor = terminator.getSuccessor(i);
-    auto branch = cast<BranchOpInterface>(terminator);
-    SuccessorOperands successorOperands = branch.getSuccessorOperands(i);
-    assert(
-        (!seenSuccessors.contains(successor) || successorOperands.empty()) &&
-        "successors with arguments in LLVM branches must be different blocks");
-    seenSuccessors.insert(successor);
-  }
+    llvm::SmallPtrSet<Block *, 4> seenSuccessors;
+    for (unsigned i = 0, e = terminator.getNumSuccessors(); i < e; ++i) {
+      Block *successor = terminator.getSuccessor(i);
+      SuccessorOperands successorOperands = branch.getSuccessorOperands(i);
+      assert(
+          (!seenSuccessors.contains(successor) || successorOperands.empty()) &&
+          "successors with arguments in LLVM branches must be different "
+          "blocks");
+      seenSuccessors.insert(successor);
+    }
 #endif
 
-  // For instructions that branch based on a condition value, we need to take
-  // the operands for the branch that was taken.
-  if (auto condBranchOp = dyn_cast<LLVM::CondBrOp>(terminator)) {
-    // For conditional branches, we take the operands from either the "true" or
-    // the "false" branch.
-    return condBranchOp.getSuccessor(0) == current
-               ? condBranchOp.getTrueDestOperands()[index]
-               : condBranchOp.getFalseDestOperands()[index];
-  }
-
-  if (auto switchOp = dyn_cast<LLVM::SwitchOp>(terminator)) {
-    // For switches, we take the operands from either the default case, or from
-    // the case branch that was taken.
-    if (switchOp.getDefaultDestination() == current)
-      return switchOp.getDefaultOperands()[index];
-    for (const auto &i : llvm::enumerate(switchOp.getCaseDestinations()))
-      if (i.value() == current)
-        return switchOp.getCaseOperands(i.index())[index];
-  }
-
-  if (auto indBrOp = dyn_cast<LLVM::IndirectBrOp>(terminator)) {
-    // For indirect branches we take operands for each successor.
-    for (const auto &i : llvm::enumerate(indBrOp->getSuccessors())) {
-      if (indBrOp->getSuccessor(i.index()) == current)
-        return indBrOp.getSuccessorOperands(i.index())[index];
+    for (unsigned i = 0, e = terminator.getNumSuccessors(); i < e; ++i) {
+      if (terminator.getSuccessor(i) != current)
+        continue;
+      SuccessorOperands successorOperands = branch.getSuccessorOperands(i);
+      if (successorOperands.size() <= index ||
+          successorOperands.isOperandProduced(index)) {
+        assert(index < terminator.getNumResults() &&
+               "produced successor operand must map to an op result");
+        return terminator.getResult(index);
+      }
+      return successorOperands[index];
     }
+  }
+
+  if (auto callBrOp = dyn_cast<LLVM::CallBrOp>(terminator)) {
+    for (unsigned i = 0, e = callBrOp->getNumSuccessors(); i < e; ++i)
+      if (callBrOp->getSuccessor(i) == current)
+        return callBrOp.getSuccessorOperands(i)[index];
   }
 
   if (auto invokeOp = dyn_cast<LLVM::InvokeOp>(terminator)) {
@@ -864,8 +1022,21 @@ static Value getPHISourceValue(Block *current, Block *pred,
   }
 
   llvm_unreachable(
-      "only branch, switch or invoke operations can be terminators "
+      "only branch, switch, invoke or callbr operations can be terminators "
       "of a block that has successors");
+}
+
+/// LLVM's fast-math flags of `flags`.
+static llvm::FastMathFlags convertFastmathFlagsToLLVM(FastmathFlags flags) {
+  llvm::FastMathFlags result;
+  result.setNoNaNs(bitEnumContainsAll(flags, FastmathFlags::nnan));
+  result.setNoInfs(bitEnumContainsAll(flags, FastmathFlags::ninf));
+  result.setNoSignedZeros(bitEnumContainsAll(flags, FastmathFlags::nsz));
+  result.setAllowReciprocal(bitEnumContainsAll(flags, FastmathFlags::arcp));
+  result.setAllowContract(bitEnumContainsAll(flags, FastmathFlags::contract));
+  result.setApproxFunc(bitEnumContainsAll(flags, FastmathFlags::afn));
+  result.setAllowReassoc(bitEnumContainsAll(flags, FastmathFlags::reassoc));
+  return result;
 }
 
 /// Connect the PHI nodes to the results of preceding blocks.
@@ -873,13 +1044,91 @@ void mlir::LLVM::detail::connectPHINodes(Region &region,
                                          const ModuleTranslation &state) {
   // Skip the first block, it cannot be branched to and its arguments correspond
   // to the arguments of the LLVM function.
+  DenseMap<Block *, unsigned> blockIndex;
   for (Block &bb : llvm::drop_begin(region)) {
     llvm::BasicBlock *llvmBB = state.lookupBlock(&bb);
     auto phis = llvmBB->phis();
     auto numArguments = bb.getNumArguments();
     assert(numArguments == std::distance(phis.begin(), phis.end()));
+    if (numArguments == 0)
+      continue;
+    // The incoming edges in the order `llvm.phi_positions` records, and
+    // otherwise in reverse block order, each terminator's successors last to
+    // first. See `LLVMDialect::getPhiPositionsAttrName`.
+    struct Edge {
+      Block *pred;
+      unsigned blockIndex;
+      unsigned successor;
+      int64_t position;
+      DenseI32ArrayAttr argPositions;
+    };
+    SmallVector<Edge> edges;
+    for (BlockOperand &use : bb.getUses()) {
+      Operation *owner = use.getOwner();
+      int64_t position = std::numeric_limits<int64_t>::max();
+      if (auto attr = owner->getAttrOfType<DenseI32ArrayAttr>(
+              LLVMDialect::getPhiPositionsAttrName());
+          attr && use.getOperandNumber() < attr.size() &&
+          attr[use.getOperandNumber()] >= 0)
+        position = attr[use.getOperandNumber()];
+      DenseI32ArrayAttr argPositions;
+      if (auto attr = owner->getAttrOfType<ArrayAttr>(
+              LLVMDialect::getPhiArgPositionsAttrName());
+          attr && use.getOperandNumber() < attr.size())
+        argPositions =
+            dyn_cast<DenseI32ArrayAttr>(attr[use.getOperandNumber()]);
+      edges.push_back({owner->getBlock(), 0, use.getOperandNumber(), position,
+                       argPositions});
+    }
+    if (edges.size() > 1) {
+      if (blockIndex.empty())
+        for (auto [i, block] : llvm::enumerate(region))
+          blockIndex[&block] = i;
+      for (Edge &edge : edges)
+        edge.blockIndex = blockIndex.lookup(edge.pred);
+      llvm::stable_sort(edges, [](const Edge &a, const Edge &b) {
+        if (a.position != b.position)
+          return a.position < b.position;
+        return std::make_pair(a.blockIndex, a.successor) >
+               std::make_pair(b.blockIndex, b.successor);
+      });
+    }
+    // The phis' fast-math flags, which every edge into the block records.
+    ArrayAttr fastmath;
+    for (const Edge &edge : edges)
+      if (auto perSuccessor =
+              edge.pred->getTerminator()->getAttrOfType<ArrayAttr>(
+                  LLVMDialect::getPhiFastmathAttrName());
+          perSuccessor && edge.successor < perSuccessor.size())
+        if ((fastmath = dyn_cast<ArrayAttr>(perSuccessor[edge.successor])))
+          break;
     for (auto [index, phiNode] : llvm::enumerate(phis)) {
-      for (auto *pred : bb.getPredecessors()) {
+      if (fastmath && index < fastmath.size() &&
+          isa<llvm::FPMathOperator>(&phiNode))
+        if (auto flags = dyn_cast<FastmathFlagsAttr>(fastmath[index]))
+          phiNode.setFastMathFlags(
+              convertFastmathFlagsToLLVM(flags.getValue()));
+      // A phi whose position every edge gives (`llvm.phi_arg_positions`)
+      // has an incoming order of its own.
+      SmallVector<std::pair<int32_t, const Edge *>> own;
+      for (const Edge &edge : edges) {
+        if (!edge.argPositions || index >= edge.argPositions.size() ||
+            edge.argPositions[index] < 0)
+          break;
+        own.emplace_back(edge.argPositions[index], &edge);
+      }
+      SmallVector<const Edge *> order;
+      if (own.size() == edges.size() && !own.empty()) {
+        llvm::stable_sort(own, llvm::less_first());
+        for (auto &entry : own)
+          order.push_back(entry.second);
+      } else {
+        for (const Edge &edge : edges)
+          order.push_back(&edge);
+      }
+      for (const Edge *edgePtr : order) {
+        const Edge &edge = *edgePtr;
+        Block *pred = edge.pred;
         // Find the LLVM IR block that contains the converted terminator
         // instruction and use it in the PHI node. Note that this block is not
         // necessarily the same as state.lookupBlock(pred), some operations
@@ -888,9 +1137,28 @@ void mlir::LLVM::detail::connectPHINodes(Region &region,
         llvm::Instruction *terminator =
             state.lookupBranch(pred->getTerminator());
         assert(terminator && "missing the mapping for a terminator");
-        phiNode.addIncoming(state.lookupValue(getPHISourceValue(
-                                &bb, pred, numArguments, index)),
-                            terminator->getParent());
+        llvm::Value *incoming = state.lookupValue(
+            getPHISourceValue(&bb, pred, numArguments, index));
+        // When CIR-to-LLVM lowering produces block arguments whose LLVM IR
+        // types diverge from the incoming values (e.g., a coerced i64 vs
+        // ptr, or integer width mismatches from ABI coercion), insert a
+        // cast so the PHI node is well-formed.
+        if (incoming->getType() != phiNode.getType()) {
+          llvm::IRBuilder<> builder(terminator);
+          llvm::Type *phiTy = phiNode.getType();
+          llvm::Type *incTy = incoming->getType();
+          if (incTy->isPointerTy() && phiTy->isIntegerTy())
+            incoming = builder.CreatePtrToInt(incoming, phiTy);
+          else if (incTy->isIntegerTy() && phiTy->isPointerTy())
+            incoming = builder.CreateIntToPtr(incoming, phiTy);
+          else if (incTy->isIntegerTy() && phiTy->isIntegerTy())
+            incoming = builder.CreateZExtOrTrunc(incoming, phiTy);
+          else if (incTy->isFloatingPointTy() && phiTy->isFloatingPointTy())
+            incoming = builder.CreateFPCast(incoming, phiTy);
+          else
+            incoming = builder.CreateBitCast(incoming, phiTy);
+        }
+        phiNode.addIncoming(incoming, terminator->getParent());
       }
     }
   }
@@ -1002,9 +1270,39 @@ LogicalResult ModuleTranslation::convertOperation(Operation &op,
 
   InstructionCapturingInserter::CollectionScope scope(builder,
                                                       recordInsertions);
+  // An operation whose constant operands came from a pass replacing an
+  // instruction's operand is an instruction in LLVM IR: build it without
+  // folding, at the same place and location.
+  if (op.hasAttr(LLVMDialect::getNoFoldAttrName())) {
+    llvm::BasicBlock *block = builder.GetInsertBlock();
+    llvm::BasicBlock::iterator insertPoint = builder.GetInsertPoint();
+    // The instruction before the insertion point, so that the instructions
+    // the conversion makes can be found and given the op's dialect
+    // attributes (its profile, for one) as on the folding path.
+    llvm::Instruction *before =
+        insertPoint == block->begin() ? nullptr : &*std::prev(insertPoint);
+    llvm::IRBuilder<llvm::NoFolder> noFolder(builder.getContext());
+    noFolder.SetInsertPoint(block, insertPoint);
+    noFolder.SetCurrentDebugLocation(builder.getCurrentDebugLocation());
+    if (failed(opIface->convertOperation(&op, noFolder, *this)))
+      return op.emitError("LLVM Translation failed for operation: ")
+             << op.getName();
+    SmallVector<llvm::Instruction *> created;
+    for (auto it = before ? std::next(before->getIterator()) : block->begin();
+         it != insertPoint; ++it)
+      created.push_back(&*it);
+    if (auto iface = dyn_cast<AnnotationOpInterface>(&op))
+      setAnnotationMetadata(iface, created);
+    return convertDialectAttributes(&op, created);
+  }
   if (failed(opIface->convertOperation(&op, builder, *this)))
     return op.emitError("LLVM Translation failed for operation: ")
            << op.getName();
+
+  // Keyed on the interface, and given the instructions the op produced, because
+  // a carrier such as llvm.store has no result to look the instruction up by.
+  if (auto iface = dyn_cast<AnnotationOpInterface>(&op))
+    setAnnotationMetadata(iface, scope.getCapturedInstructions());
 
   return convertDialectAttributes(&op, scope.getCapturedInstructions());
 }
@@ -1067,6 +1365,73 @@ LogicalResult ModuleTranslation::convertBlockImpl(Block &bb,
 /// module requirements.
 static Block &getModuleBody(Operation *module) {
   return module->getRegion(0).front();
+}
+
+/// The constant `base` with each of `inserts` (a position and a value)
+/// inserted in order, which is the constant a chain of `insertvalue`
+/// instructions folds to. Each aggregate is rebuilt once, however many inserts
+/// write into it. Returns null if a position is empty or out of range, or if an
+/// aggregate on the way has no elements to read.
+static llvm::Constant *foldInsertValues(
+    llvm::Constant *base,
+    ArrayRef<std::pair<ArrayRef<int64_t>, llvm::Constant *>> inserts) {
+  // An aggregate as its elements, each a constant or an aggregate whose
+  // elements are being replaced in turn.
+  struct Node {
+    llvm::Type *type = nullptr;
+    SmallVector<llvm::Constant *> constants;
+    SmallVector<std::unique_ptr<Node>> nodes;
+  };
+  auto expand = [](llvm::Constant *constant) -> std::unique_ptr<Node> {
+    auto node = std::make_unique<Node>();
+    node->type = constant->getType();
+    unsigned numElements;
+    if (auto *structType = dyn_cast<llvm::StructType>(node->type))
+      numElements = structType->getNumElements();
+    else if (auto *arrayType = dyn_cast<llvm::ArrayType>(node->type))
+      numElements = arrayType->getNumElements();
+    else
+      return nullptr;
+    for (unsigned i = 0; i < numElements; ++i) {
+      llvm::Constant *element = constant->getAggregateElement(i);
+      if (!element)
+        return nullptr;
+      node->constants.push_back(element);
+    }
+    node->nodes.resize(numElements);
+    return node;
+  };
+  std::unique_ptr<Node> root = expand(base);
+  if (!root)
+    return nullptr;
+  for (auto [position, value] : inserts) {
+    if (position.empty())
+      return nullptr;
+    Node *node = root.get();
+    for (int64_t index : position.drop_back()) {
+      if (index < 0 || static_cast<size_t>(index) >= node->constants.size())
+        return nullptr;
+      std::unique_ptr<Node> &child = node->nodes[index];
+      if (!child && !(child = expand(node->constants[index])))
+        return nullptr;
+      node = child.get();
+    }
+    int64_t index = position.back();
+    if (index < 0 || static_cast<size_t>(index) >= node->constants.size())
+      return nullptr;
+    node->constants[index] = value;
+    node->nodes[index] = nullptr;
+  }
+  std::function<llvm::Constant *(Node &)> build = [&](Node &node) {
+    for (auto [constant, child] : llvm::zip_equal(node.constants, node.nodes))
+      if (child)
+        constant = build(*child);
+    if (auto *structType = dyn_cast<llvm::StructType>(node.type))
+      return llvm::ConstantStruct::get(structType, node.constants);
+    return llvm::ConstantArray::get(cast<llvm::ArrayType>(node.type),
+                                    node.constants);
+  };
+  return build(*root);
 }
 
 /// A helper method to decide if a constant must not be set as a global variable
@@ -1165,6 +1530,46 @@ convertMLIRAttributesToLLVM(Location loc, llvm::LLVMContext &ctx,
   return attrBuilder;
 }
 
+/// Writes the GlobalObject-level metadata kinds back onto `go`. Shared by the
+/// global-variable and the function export paths so the two cannot drift.
+template <typename OpTy>
+static void setGlobalObjectMetadata(OpTy op, llvm::GlobalObject *go) {
+  llvm::LLVMContext &ctx = go->getContext();
+  llvm::Type *i64 = llvm::Type::getInt64Ty(ctx);
+
+  if (op.getExclude())
+    go->setMetadata(llvm::LLVMContext::MD_exclude, llvm::MDNode::get(ctx, {}));
+
+  if (std::optional<uint64_t> visibility = op.getVcallVisibility())
+    go->setMetadata(
+        llvm::LLVMContext::MD_vcall_visibility,
+        llvm::MDNode::get(ctx, {llvm::ConstantAsMetadata::get(
+                                   llvm::ConstantInt::get(i64, *visibility))}));
+
+  // The verifier requires exactly 32 bits here.
+  if (std::optional<uint32_t> kcfiType = op.getKcfiType())
+    go->setMetadata(
+        llvm::LLVMContext::MD_kcfi_type,
+        llvm::MDNode::get(ctx,
+                          {llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+                              llvm::Type::getInt32Ty(ctx), *kcfiType))}));
+
+  if (LLVM::ConstantRangeAttr range = op.getAbsoluteSymbolAttr()) {
+    llvm::Metadata *bounds[] = {
+        llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(ctx, range.getLower())),
+        llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(ctx, range.getUpper()))};
+    go->setMetadata(llvm::LLVMContext::MD_absolute_symbol,
+                    llvm::MDNode::get(ctx, bounds));
+  }
+
+  if (std::optional<StringRef> prefix = op.getSectionPrefix())
+    go->setMetadata(
+        llvm::LLVMContext::MD_section_prefix,
+        llvm::MDBuilder(ctx).createGlobalObjectSectionPrefix(*prefix));
+}
+
 LogicalResult ModuleTranslation::convertGlobalsAndAliases() {
   // Mapping from compile unit to its respective set of global variables.
   DenseMap<llvm::DICompileUnit *, SmallVector<llvm::Metadata *>> allGVars;
@@ -1210,7 +1615,7 @@ LogicalResult ModuleTranslation::convertGlobalsAndAliases() {
 
     if (std::optional<mlir::SymbolRefAttr> comdat = op.getComdat()) {
       auto selectorOp = cast<ComdatSelectorOp>(
-          SymbolTable::lookupNearestSymbolFrom(op, *comdat));
+          symbolTable().lookupNearestSymbolFrom(op, *comdat));
       var->setComdat(comdatMapping.lookup(selectorOp));
     }
 
@@ -1227,6 +1632,8 @@ LogicalResult ModuleTranslation::convertGlobalsAndAliases() {
       var->setAlignment(llvm::MaybeAlign(alignment.value()));
 
     var->setVisibility(convertVisibilityToLLVM(op.getVisibility_()));
+
+    setGlobalObjectMetadata(op, var);
 
     globalsMapping.try_emplace(op, var);
 
@@ -1266,9 +1673,12 @@ LogicalResult ModuleTranslation::convertGlobalsAndAliases() {
         } else if (auto *sp = dyn_cast_if_present<llvm::DISubprogram>(scope))
           scope = sp->getUnit();
 
-        // Get the compile unit (scope) of the the global variable.
+        // Get the compile unit (scope) of the the global variable. A variable
+        // marked unlisted is in no unit's list.
         if (llvm::DICompileUnit *compileUnit =
-                dyn_cast_if_present<llvm::DICompileUnit>(scope)) {
+                dyn_cast_if_present<llvm::DICompileUnit>(scope);
+            compileUnit &&
+            !op->hasAttr(LLVMDialect::getDbgUnlistedAttrName())) {
           // Update the compile unit with this incoming global variable
           // expression during the finalizing step later.
           allGVars[compileUnit].push_back(diGlobalExpr);
@@ -1311,89 +1721,179 @@ LogicalResult ModuleTranslation::convertGlobalsAndAliases() {
 
     var->setVisibility(convertVisibilityToLLVM(op.getVisibility_()));
 
+    addRuntimePreemptionSpecifier(op.getDsoLocal(), var);
+
     aliasesMapping.try_emplace(op, var);
   }
 
-  // Convert global variable bodies.
+  // Create the ifuncs before any body is converted: a global or alias body may
+  // take an ifunc's address, and an ifunc's resolver may be an alias.
+  if (failed(convertIFuncs()))
+    return failure();
+
+  // Convert global variable bodies. The IRBuilder folder type is selected
+  // by `useStrictGEPFolderForGlobals` so that CIR (which sets the flag via
+  // the `translateModuleToLLVMIR` parameter) keeps strict no-wrap-flag
+  // preservation, while every other in-tree consumer gets upstream
+  // `llvm::TargetFolder` behaviour.
+  auto convertOneInitializer =
+      [&](LLVM::GlobalOp op, Block *initializer,
+          llvm::IRBuilderBase &builder) -> LogicalResult {
+    [[maybe_unused]] int numConstantsHit = 0;
+    [[maybe_unused]] int numConstantsErased = 0;
+    DenseMap<llvm::ConstantAggregate *, int> constantAggregateUseMap;
+
+    // When emitting an LLVM constant, a new constant is created and the old
+    // constant may become dangling and take space. We should remove the
+    // dangling constants to avoid memory explosion especially for constant
+    // arrays whose number of elements is large.
+    // Because multiple operations may refer to the same constant, we need
+    // to count the number of uses of each constant array and remove it only
+    // when the count becomes zero. `track` records `result`'s constant and
+    // releases the constants of the operands its conversion consumed.
+    auto track = [&](Value result, ValueRange consumed) {
+      auto *cst = cast<llvm::Constant>(lookupValue(result));
+      if (auto *agg = dyn_cast<llvm::ConstantAggregate>(cst)) {
+        numConstantsHit++;
+        int numUsers = std::distance(result.use_begin(), result.use_end());
+        auto [iterator, inserted] =
+            constantAggregateUseMap.try_emplace(agg, numUsers);
+        if (!inserted) {
+          // Key already exists, update the value
+          iterator->second += numUsers;
+        }
+      }
+      // Scan the operands of the operation to decrement the use count of
+      // constants. Erase the constant if the use count becomes zero.
+      for (Value v : consumed) {
+        auto cst = dyn_cast<llvm::ConstantAggregate>(lookupValue(v));
+        if (!cst)
+          continue;
+        auto iter = constantAggregateUseMap.find(cst);
+        assert(iter != constantAggregateUseMap.end() && "constant not found");
+        iter->second--;
+        if (iter->second == 0) {
+          // NOTE: cannot call removeDeadConstantUsers() here because it
+          // may remove the constant which has uses not be converted yet.
+          if (cst->user_empty()) {
+            cst->destroyConstant();
+            numConstantsErased++;
+          }
+          constantAggregateUseMap.erase(iter);
+        }
+      }
+    };
+    auto convert = [&](Operation &op) -> LogicalResult {
+      if (failed(convertOperation(op, builder)))
+        return emitError(op.getLoc(), "fail to convert global initializer");
+      if (!isa<llvm::Constant>(lookupValue(op.getResult(0))))
+        return emitError(op.getLoc(), "unemittable constant value");
+      track(op.getResult(0), op.getOperands());
+      return success();
+    };
+
+    // An insertvalue whose aggregate only the next insertvalue of a chain
+    // uses is not converted on its own: the chain's last one folds them all.
+    auto continuesChain = [](Operation &op) {
+      auto insert = dyn_cast<InsertValueOp>(op);
+      if (!insert || !insert.getResult().hasOneUse())
+        return false;
+      auto next = dyn_cast<InsertValueOp>(*insert.getResult().user_begin());
+      return next && next.getContainer() == insert.getResult();
+    };
+
+    for (auto &op : initializer->without_terminator()) {
+      if (continuesChain(op))
+        continue;
+      auto insert = dyn_cast<InsertValueOp>(op);
+      Operation *previous =
+          insert ? insert.getContainer().getDefiningOp() : nullptr;
+      if (!previous || !continuesChain(*previous)) {
+        if (failed(convert(op)))
+          return failure();
+        continue;
+      }
+      SmallVector<InsertValueOp> chain = {insert};
+      Value base = insert.getContainer();
+      while (Operation *def = base.getDefiningOp()) {
+        if (!continuesChain(*def))
+          break;
+        chain.push_back(cast<InsertValueOp>(def));
+        base = chain.back().getContainer();
+      }
+      std::reverse(chain.begin(), chain.end());
+      SmallVector<std::pair<ArrayRef<int64_t>, llvm::Constant *>> inserts;
+      SmallVector<Value> consumed = {base};
+      auto *folded = dyn_cast<llvm::Constant>(lookupValue(base));
+      for (InsertValueOp link : chain) {
+        auto *value = dyn_cast<llvm::Constant>(lookupValue(link.getValue()));
+        if (!value)
+          folded = nullptr;
+        inserts.push_back({link.getPosition(), value});
+        consumed.push_back(link.getValue());
+      }
+      if (folded)
+        folded = foldInsertValues(folded, inserts);
+      if (!folded) {
+        // Convert the chain one insertvalue at a time after all.
+        for (InsertValueOp link : chain)
+          if (failed(convert(*link)))
+            return failure();
+        continue;
+      }
+      mapValue(insert.getResult(), folded);
+      track(insert.getResult(), consumed);
+    }
+
+    ReturnOp ret = cast<ReturnOp>(initializer->getTerminator());
+    llvm::Constant *cst = cast<llvm::Constant>(lookupValue(ret.getOperand(0)));
+    auto *global = cast<llvm::GlobalVariable>(lookupGlobal(op));
+    if (!shouldDropGlobalInitializer(global->getLinkage(), cst))
+      global->setInitializer(cst);
+
+    // Try to remove the dangling constants again after all operations are
+    // converted.
+    for (auto it : constantAggregateUseMap) {
+      auto cst = it.first;
+      cst->removeDeadConstantUsers();
+      if (cst->user_empty()) {
+        cst->destroyConstant();
+        numConstantsErased++;
+      }
+    }
+
+    LLVM_DEBUG(
+        llvm::dbgs() << "Convert initializer for " << op.getName() << "\n";
+        llvm::dbgs() << numConstantsHit << " new constants hit\n";
+        llvm::dbgs() << numConstantsErased << " dangling constants erased\n";);
+    return success();
+  };
+
   for (auto op : getModuleBody(mlirModule).getOps<LLVM::GlobalOp>()) {
     if (Block *initializer = op.getInitializerBlock()) {
-      llvm::IRBuilder<llvm::TargetFolder> builder(
-          llvmModule->getContext(),
-          llvm::TargetFolder(llvmModule->getDataLayout()));
-
-      [[maybe_unused]] int numConstantsHit = 0;
-      [[maybe_unused]] int numConstantsErased = 0;
-      DenseMap<llvm::ConstantAggregate *, int> constantAggregateUseMap;
-
-      for (auto &op : initializer->without_terminator()) {
-        if (failed(convertOperation(op, builder)))
-          return emitError(op.getLoc(), "fail to convert global initializer");
-        auto *cst = dyn_cast<llvm::Constant>(lookupValue(op.getResult(0)));
-        if (!cst)
-          return emitError(op.getLoc(), "unemittable constant value");
-
-        // When emitting an LLVM constant, a new constant is created and the old
-        // constant may become dangling and take space. We should remove the
-        // dangling constants to avoid memory explosion especially for constant
-        // arrays whose number of elements is large.
-        // Because multiple operations may refer to the same constant, we need
-        // to count the number of uses of each constant array and remove it only
-        // when the count becomes zero.
-        if (auto *agg = dyn_cast<llvm::ConstantAggregate>(cst)) {
-          numConstantsHit++;
-          Value result = op.getResult(0);
-          int numUsers = std::distance(result.use_begin(), result.use_end());
-          auto [iterator, inserted] =
-              constantAggregateUseMap.try_emplace(agg, numUsers);
-          if (!inserted) {
-            // Key already exists, update the value
-            iterator->second += numUsers;
-          }
-        }
-        // Scan the operands of the operation to decrement the use count of
-        // constants. Erase the constant if the use count becomes zero.
-        for (Value v : op.getOperands()) {
-          auto cst = dyn_cast<llvm::ConstantAggregate>(lookupValue(v));
-          if (!cst)
-            continue;
-          auto iter = constantAggregateUseMap.find(cst);
-          assert(iter != constantAggregateUseMap.end() && "constant not found");
-          iter->second--;
-          if (iter->second == 0) {
-            // NOTE: cannot call removeDeadConstantUsers() here because it
-            // may remove the constant which has uses not be converted yet.
-            if (cst->user_empty()) {
-              cst->destroyConstant();
-              numConstantsErased++;
-            }
-            constantAggregateUseMap.erase(iter);
-          }
-        }
+      // As written, the constants as the initializer holds them, as for a
+      // function's constants: the DataLayout-aware folder would rewrite them
+      // (infer `inbounds nuw` on a GEP of a global that the module leaves
+      // without flags, as a link's GlobalOpt writes it).
+      if (movedPassTranslation) {
+        llvm::IRBuilder<llvm::ConstantFolder> builder(llvmModule->getContext());
+        if (failed(convertOneInitializer(op, initializer, builder)))
+          return failure();
+        continue;
       }
-
-      ReturnOp ret = cast<ReturnOp>(initializer->getTerminator());
-      llvm::Constant *cst =
-          cast<llvm::Constant>(lookupValue(ret.getOperand(0)));
-      auto *global = cast<llvm::GlobalVariable>(lookupGlobal(op));
-      if (!shouldDropGlobalInitializer(global->getLinkage(), cst))
-        global->setInitializer(cst);
-
-      // Try to remove the dangling constants again after all operations are
-      // converted.
-      for (auto it : constantAggregateUseMap) {
-        auto cst = it.first;
-        cst->removeDeadConstantUsers();
-        if (cst->user_empty()) {
-          cst->destroyConstant();
-          numConstantsErased++;
-        }
+      if (useStrictGEPFolderForGlobals) {
+        llvm::IRBuilder<StrictGEPTargetFolder> builder(
+            llvmModule->getContext(),
+            StrictGEPTargetFolder(llvmModule->getDataLayout()));
+        if (failed(convertOneInitializer(op, initializer, builder)))
+          return failure();
+      } else {
+        llvm::IRBuilder<llvm::TargetFolder> builder(
+            llvmModule->getContext(),
+            llvm::TargetFolder(llvmModule->getDataLayout()));
+        if (failed(convertOneInitializer(op, initializer, builder)))
+          return failure();
       }
-
-      LLVM_DEBUG(llvm::dbgs()
-                     << "Convert initializer for " << op.getName() << "\n";
-                 llvm::dbgs() << numConstantsHit << " new constants hit\n";
-                 llvm::dbgs()
-                 << numConstantsErased << " dangling constants erased\n";);
     }
   }
 
@@ -1421,19 +1921,74 @@ LogicalResult ModuleTranslation::convertGlobalsAndAliases() {
           llvm::GlobalValue::AppendingLinkage, zeroInit,
           ctorOp ? "llvm.global_ctors" : "llvm.global_dtors");
     } else {
-      auto range = ctorOp
-                       ? llvm::zip(ctorOp.getCtors(), ctorOp.getPriorities())
-                       : llvm::zip(dtorOp.getDtors(), dtorOp.getPriorities());
+      auto range = ctorOp ? llvm::zip(ctorOp.getCtors(), ctorOp.getPriorities(),
+                                      ctorOp.getData())
+                          : llvm::zip(dtorOp.getDtors(), dtorOp.getPriorities(),
+                                      dtorOp.getData());
       auto appendGlobalFn =
           ctorOp ? llvm::appendToGlobalCtors : llvm::appendToGlobalDtors;
-      for (const auto &[sym, prio] : range) {
+      for (const auto &[sym, prio, data] : range) {
         llvm::Function *f =
             lookupFunction(cast<FlatSymbolRefAttr>(sym).getValue());
-        appendGlobalFn(*llvmModule, f, cast<IntegerAttr>(prio).getInt(),
-                       /*Data=*/nullptr);
+        // An entry keyed to a global runs only if that global is kept: code
+        // generation puts the entry in the global's comdat group.
+        llvm::Constant *key = nullptr;
+        if (auto keySymbol = dyn_cast<FlatSymbolRefAttr>(data))
+          key = llvmModule->getNamedValue(keySymbol.getValue());
+        appendGlobalFn(*llvmModule, f, cast<IntegerAttr>(prio).getInt(), key);
+      }
+    }
+    // With movedPassTranslation, the array keeps its place among the globals
+    // (the importer put the op where the variable was): LLVM's call graph and
+    // the passes that walk the module's globals see them in this order.
+    // Without it the array stays after every other global.
+    if (llvm::GlobalVariable *structors =
+            movedPassTranslation
+                ? llvmModule->getNamedGlobal(ctorOp ? "llvm.global_ctors"
+                                                    : "llvm.global_dtors")
+                : nullptr) {
+      for (Operation *next = op.getNextNode(); next;
+           next = next->getNextNode()) {
+        auto nextGlobal = dyn_cast<GlobalOp>(next);
+        if (!nextGlobal)
+          continue;
+        auto *nextVar =
+            dyn_cast_or_null<llvm::GlobalVariable>(lookupGlobal(nextGlobal));
+        if (!nextVar || nextVar == structors)
+          break;
+        structors->removeFromParent();
+        llvmModule->insertGlobalVariable(nextVar->getIterator(), structors);
+        break;
       }
     }
   }
+
+  // `!associated` names another symbol, so it is written only once every
+  // global and function exists -- function signatures are converted before
+  // this, and the globals above are all created by now.
+  auto setAssociated = [&](auto op, llvm::GlobalObject *go) {
+    FlatSymbolRefAttr associated = op.getAssociatedAttr();
+    if (!associated)
+      return;
+    llvm::GlobalValue *target =
+        llvmModule->getNamedValue(associated.getValue());
+    if (!target) {
+      // A symbol that no longer resolves is reported rather than written as a
+      // dangling reference, which would not verify.
+      op.emitWarning() << "dropped !associated: no symbol named "
+                       << associated.getValue();
+      return;
+    }
+    go->setMetadata(llvm::LLVMContext::MD_associated,
+                    llvm::MDNode::get(getLLVMContext(),
+                                      {llvm::ValueAsMetadata::get(target)}));
+  };
+  for (auto op : getModuleBody(mlirModule).getOps<LLVM::GlobalOp>())
+    if (auto *go = dyn_cast_if_present<llvm::GlobalObject>(lookupGlobal(op)))
+      setAssociated(op, go);
+  for (auto op : getModuleBody(mlirModule).getOps<LLVM::LLVMFuncOp>())
+    if (llvm::Function *fn = lookupFunction(op.getName()))
+      setAssociated(op, fn);
 
   for (auto op : getModuleBody(mlirModule).getOps<LLVM::GlobalOp>())
     if (failed(convertDialectAttributes(op, {})))
@@ -1449,9 +2004,16 @@ LogicalResult ModuleTranslation::convertGlobalsAndAliases() {
   // Convert global alias bodies.
   for (auto op : getModuleBody(mlirModule).getOps<LLVM::AliasOp>()) {
     Block &initializer = op.getInitializerBlock();
-    llvm::IRBuilder<llvm::TargetFolder> builder(
+    llvm::IRBuilder<llvm::TargetFolder> targetBuilder(
         llvmModule->getContext(),
         llvm::TargetFolder(llvmModule->getDataLayout()));
+    // As a global's initializer.
+    llvm::IRBuilder<llvm::ConstantFolder> asWrittenBuilder(
+        llvmModule->getContext());
+    llvm::IRBuilderBase &builder =
+        movedPassTranslation
+            ? static_cast<llvm::IRBuilderBase &>(asWrittenBuilder)
+            : targetBuilder;
 
     for (mlir::Operation &op : initializer.without_terminator()) {
       if (failed(convertOperation(op, builder)))
@@ -1509,6 +2071,66 @@ static llvm::MDNode *convertIntegerArrayToMDNode(llvm::LLVMContext &context,
   return llvm::MDNode::get(context, mdValues);
 }
 
+/// Rebuilds a `!pcsections` node: each section name followed by its auxiliary
+/// constants, flattened back into the single list LLVM expects. Shared because
+/// the metadata is legal on a function as well as an instruction, and the two
+/// export paths are separate.
+llvm::MDNode *ModuleTranslation::getPCSectionsNode(ArrayAttr sections) {
+  llvm::LLVMContext &ctx = llvmModule->getContext();
+  SmallVector<llvm::Metadata *> operands;
+  llvm::Type *i32 = llvm::Type::getInt32Ty(ctx);
+  for (Attribute sectionAttr : sections) {
+    auto section = dyn_cast<ArrayAttr>(sectionAttr);
+    if (!section || section.size() != 2)
+      return nullptr;
+    auto name = dyn_cast<StringAttr>(section[0]);
+    auto aux = dyn_cast<DenseI32ArrayAttr>(section[1]);
+    if (!name || !aux)
+      return nullptr;
+    operands.push_back(llvm::MDString::get(ctx, name.getValue()));
+    // An empty aux list is written as no node at all, which is how a section
+    // with no auxiliary data came in.
+    if (aux.empty())
+      continue;
+    SmallVector<llvm::Metadata *> auxOperands;
+    for (int32_t value : aux.asArrayRef())
+      auxOperands.push_back(llvm::ConstantAsMetadata::get(
+          llvm::ConstantInt::get(i32, static_cast<uint32_t>(value))));
+    operands.push_back(llvm::MDNode::get(ctx, auxOperands));
+  }
+  return llvm::MDNode::get(ctx, operands);
+}
+
+/// Rebuilds a `!callback` node: the argument indices then the varargs flag,
+/// which is an `i1` where the indices are `i64`.
+llvm::MDNode *ModuleTranslation::getCallbackNode(ArrayAttr encodings) {
+  llvm::LLVMContext &ctx = llvmModule->getContext();
+  SmallVector<llvm::Metadata *> nodes;
+  llvm::Type *i64 = llvm::Type::getInt64Ty(ctx);
+  llvm::Type *i1 = llvm::Type::getInt1Ty(ctx);
+  for (Attribute encodingAttr : encodings) {
+    auto encoding = dyn_cast<ArrayAttr>(encodingAttr);
+    if (!encoding || encoding.size() != 2)
+      return nullptr;
+    auto indices = dyn_cast<DenseI64ArrayAttr>(encoding[0]);
+    auto varargs = dyn_cast<BoolAttr>(encoding[1]);
+    if (!indices || !varargs)
+      return nullptr;
+    SmallVector<llvm::Metadata *> operands;
+    for (int64_t index : indices.asArrayRef())
+      operands.push_back(llvm::ConstantAsMetadata::get(
+          llvm::ConstantInt::get(i64, static_cast<uint64_t>(index))));
+    operands.push_back(llvm::ConstantAsMetadata::get(
+        llvm::ConstantInt::get(i1, varargs.getValue())));
+    nodes.push_back(llvm::MDNode::get(ctx, operands));
+  }
+  return llvm::MDNode::get(ctx, nodes);
+}
+
+llvm::MDNode *ModuleTranslation::getPreserveAccessIndexNode(DITypeAttr type) {
+  return cast<llvm::MDNode>(translateDebugInfo(type));
+}
+
 LogicalResult ModuleTranslation::convertOneFunction(LLVMFuncOp func) {
   // Clear the block, branch value mappings, they are only relevant within one
   // function.
@@ -1524,10 +2146,34 @@ LogicalResult ModuleTranslation::convertOneFunction(LLVMFuncOp func) {
 
   // Check the personality and set it.
   if (func.getPersonality()) {
-    llvm::Type *ty = llvm::PointerType::getUnqual(llvmFunc->getContext());
-    if (llvm::Constant *pfunc = getLLVMConstant(ty, func.getPersonalityAttr(),
-                                                func.getLoc(), *this))
+    StringRef personalityName =
+        cast<FlatSymbolRefAttr>(func.getPersonalityAttr()).getValue();
+    // Try looking up as a function first, then fall back to any named value
+    // (e.g. aliases like .cfi_jt entries from CFI jump tables).
+    if (llvm::Constant *pfunc = lookupFunction(personalityName))
       llvmFunc->setPersonalityFn(pfunc);
+    else if (auto *gv = llvmModule->getNamedValue(personalityName))
+      llvmFunc->setPersonalityFn(gv);
+  }
+
+  // Prefix and prologue data. The attribute carries its own type, so the
+  // constant can be rebuilt without the function signature having to describe
+  // it.
+  for (auto [attr, set] :
+       {std::pair{func.getPrefixDataAttr(), &llvm::Function::setPrefixData},
+        std::pair{func.getPrologueDataAttr(),
+                  &llvm::Function::setPrologueData}}) {
+    if (!attr)
+      continue;
+    auto typedAttr = dyn_cast<TypedAttr>(attr);
+    if (!typedAttr)
+      return func.emitError("expected a typed attribute for prefix or "
+                            "prologue data");
+    llvm::Constant *constant = LLVM::detail::getLLVMConstant(
+        convertType(typedAttr.getType()), typedAttr, func.getLoc(), *this);
+    if (!constant)
+      return failure();
+    (llvmFunc->*set)(constant);
   }
 
   if (std::optional<StringRef> section = func.getSection())
@@ -1604,25 +2250,299 @@ LogicalResult ModuleTranslation::convertOneFunction(LLVMFuncOp func) {
   // Then, convert blocks one by one in topological order to ensure defs are
   // converted before uses.
   auto blocks = getBlocksSortedByDominance(func.getBody());
+  // In unreachable code an operand may be defined later than its use (in a
+  // block translated later, later in its block, or by the operation itself:
+  // LLVM's verifier allows it there, and passes such as JumpThreading leave
+  // such code): its first lookup, which finds nothing, makes a placeholder
+  // (forwardPlaceholder), replaced once the function is translated. Code
+  // without such operands does no extra work.
+  forwardBody = &func.getBody();
+  auto forwardDone = llvm::make_scope_exit([&] {
+    forwardBody = nullptr;
+    placeholders.clear();
+    forwardPlaceholders.clear();
+  });
   for (Block *bb : blocks) {
-    CapturingIRBuilder builder(llvmContext,
-                               llvm::TargetFolder(llvmModule->getDataLayout()));
+    CapturingIRBuilder builder(
+        llvmContext, MovedPassFolder(llvmModule->getDataLayout(),
+                                     movedPassTranslation || bodiesAsWritten));
     if (failed(convertBlockImpl(*bb, bb->isEntryBlock(), builder,
                                 /*recordInsertions=*/true)))
       return failure();
   }
+  forwardBody = nullptr;
+  for (auto &[value, placeholder] : placeholders) {
+    // A value whose definition made none (its translation failed and
+    // reported it) was a null lookup before: poison stands for it.
+    llvm::Value *defined = lookupValue(value);
+    if (defined == placeholder) {
+      defined = llvm::PoisonValue::get(placeholder->getType());
+      valueMapping.erase(value);
+    }
+    placeholder->replaceAllUsesWith(defined);
+    delete placeholder;
+  }
+  placeholders.clear();
+  forwardPlaceholders.clear();
 
   // After all blocks have been traversed and values mapped, connect the PHI
   // nodes to the results of preceding blocks.
   detail::connectPHINodes(func.getBody(), *this);
 
+  if (failed(resolveDebugLocationRefs(func)))
+    return failure();
+  auto recorded = recordedUseListOrders.find(func);
+  // The orders of the function's uses of globals; their times, by name: what
+  // orders them across functions (`llvm::applyFunctionUseListOrders`). The
+  // same for constant expressions, by value: the function's value count, then
+  // a value, its uses' count and their ranks, for each. Only the moved passes
+  // write them (as `llvm.use_list_orders`, read with the module).
+  ArrayAttr globalOrders, globalTimes;
+  DenseI32ArrayAttr constTimes;
+  if (movedPassTranslation) {
+    globalOrders = func->getAttrOfType<ArrayAttr>(
+        LLVMDialect::getGlobalUseListOrdersAttrName());
+    globalTimes = func->getAttrOfType<ArrayAttr>("llvm.global_use_times");
+    constTimes =
+        func->getAttrOfType<DenseI32ArrayAttr>("llvm.const_use_times_by_value");
+  }
+  if (recorded != recordedUseListOrders.end() || globalOrders || globalTimes ||
+      constTimes) {
+    // A constant's order is the function's uses' among themselves; the final
+    // link's IR mover drops what the bitcode says of it, so it goes into
+    // metadata LTO applies (`llvm::applyFunctionUseListOrders`). A constant
+    // two values translate to has no order of its own.
+    llvm::MapVector<llvm::Constant *, SmallVector<unsigned>> constantOrders;
+    llvm::SmallPtrSet<llvm::Constant *, 4> repeated;
+    // Constants whose whole order the producer gave with their times.
+    llvm::SmallPtrSet<llvm::Constant *, 4> constOrdersByValue;
+    // The global a name stands for in the function.
+    auto globalNamed = [&](StringRef name) -> llvm::GlobalValue * {
+      llvm::GlobalValue *global = llvmFunc->getParent()->getNamedValue(name);
+      // An intrinsic named without its overload suffix: the one overload
+      // the function calls.
+      if (!global && name.starts_with("llvm.")) {
+        llvm::SmallPtrSet<llvm::Function *, 2> overloads;
+        for (llvm::Instruction &inst : llvm::instructions(llvmFunc))
+          if (auto *call = dyn_cast<llvm::CallBase>(&inst))
+            if (llvm::Function *callee = call->getCalledFunction();
+                callee && callee->isIntrinsic() &&
+                llvm::Intrinsic::getBaseName(callee->getIntrinsicID()) == name)
+              overloads.insert(callee);
+        if (overloads.size() == 1)
+          global = *overloads.begin();
+      }
+      return global;
+    };
+    llvm::SmallVector<llvm::Metadata *> timeOperands;
+    for (size_t i = 0; globalTimes && i + 1 < globalTimes.size(); i += 2) {
+      auto name = dyn_cast<FlatSymbolRefAttr>(globalTimes[i]);
+      if (!name)
+        continue;
+      // 32-bit ranks (a producer may rank its 64-bit times); 64-bit
+      // times only if they fit.
+      SmallVector<uint32_t> values;
+      if (auto times = dyn_cast<DenseI32ArrayAttr>(globalTimes[i + 1])) {
+        values.assign(times.asArrayRef().begin(), times.asArrayRef().end());
+      } else if (auto times = dyn_cast<DenseI64ArrayAttr>(globalTimes[i + 1])) {
+        if (llvm::any_of(times.asArrayRef(), [](int64_t t) {
+              return t < 0 || t > int64_t(UINT32_MAX);
+            }))
+          continue;
+        values.assign(times.asArrayRef().begin(), times.asArrayRef().end());
+      } else {
+        continue;
+      }
+      llvm::GlobalValue *global = globalNamed(name.getValue());
+      if (!global)
+        continue;
+      timeOperands.push_back(llvm::ValueAsMetadata::get(global));
+      timeOperands.push_back(llvm::ConstantAsMetadata::get(
+          llvm::ConstantDataArray::get(llvmFunc->getContext(), values)));
+    }
+    if (constTimes && !constTimes.empty()) {
+      // The function's values, numbered as `llvm.use_list_orders` numbers
+      // them.
+      auto numberedIt = constTimesNumbering.find(func);
+      ArrayRef<Value> numbered;
+      if (numberedIt != constTimesNumbering.end())
+        numbered = numberedIt->second;
+      ArrayRef<int32_t> data = constTimes.asArrayRef();
+      llvm::SmallPtrSet<llvm::Constant *, 8> timed;
+      if ((size_t)data.front() == numbered.size())
+        for (size_t i = 1; i + 2 <= data.size();) {
+          int32_t index = data[i];
+          size_t count = data[i + 1];
+          if (index < 0 || (size_t)index >= numbered.size() ||
+              i + 3 + count > data.size())
+            break;
+          ArrayRef<int32_t> ranks = data.slice(i + 2, count);
+          size_t placeCount = data[i + 2 + count];
+          if (i + 3 + count + placeCount > data.size())
+            break;
+          ArrayRef<int32_t> places = data.slice(i + 3 + count, placeCount);
+          i += 3 + count + placeCount;
+          Value value = numbered[index];
+          auto *constant =
+              value ? dyn_cast_or_null<llvm::Constant>(lookupValue(value))
+                    : nullptr;
+          if (!constant ||
+              isa<llvm::ConstantData, llvm::GlobalValue>(constant) ||
+              !timed.insert(constant).second ||
+              llvm::any_of(ranks, [](int32_t r) { return r < 0; }))
+            continue;
+          // The whole list's order, which the values' orders cannot give a
+          // constant two values are: it stands for theirs.
+          if (!places.empty()) {
+            constantOrders[constant] =
+                SmallVector<unsigned>(places.begin(), places.end());
+            repeated.erase(constant);
+            constOrdersByValue.insert(constant);
+          }
+          if (ranks.empty())
+            continue;
+          SmallVector<uint32_t> values(ranks.begin(), ranks.end());
+          timeOperands.push_back(llvm::ValueAsMetadata::get(constant));
+          timeOperands.push_back(llvm::ConstantAsMetadata::get(
+              llvm::ConstantDataArray::get(llvmFunc->getContext(), values)));
+        }
+    }
+    if (!timeOperands.empty())
+      llvmFunc->setMetadata(
+          "mlir.use_list_times",
+          llvm::MDTuple::get(llvmFunc->getContext(), timeOperands));
+    // The globals' orders, by name, with their calls.
+    for (size_t i = 0; globalOrders && i + 1 < globalOrders.size(); i += 2) {
+      auto name = dyn_cast<FlatSymbolRefAttr>(globalOrders[i]);
+      auto places = dyn_cast<DenseI32ArrayAttr>(globalOrders[i + 1]);
+      if (!name || !places)
+        continue;
+      llvm::GlobalValue *global =
+          llvmFunc->getParent()->getNamedValue(name.getValue());
+      // An intrinsic named without its overload suffix: the one overload
+      // the function calls.
+      if (!global && name.getValue().starts_with("llvm.")) {
+        llvm::SmallPtrSet<llvm::Function *, 2> overloads;
+        for (llvm::Instruction &inst : llvm::instructions(llvmFunc))
+          if (auto *call = dyn_cast<llvm::CallBase>(&inst))
+            if (llvm::Function *callee = call->getCalledFunction();
+                callee && callee->isIntrinsic() &&
+                llvm::Intrinsic::getBaseName(callee->getIntrinsicID()) ==
+                    name.getValue())
+              overloads.insert(callee);
+        if (overloads.size() == 1)
+          global = *overloads.begin();
+      }
+      if (!global)
+        continue;
+      if (!constantOrders
+               .insert({global, SmallVector<unsigned>(places.asArrayRef())})
+               .second)
+        repeated.insert(global);
+    }
+    for (RecordedUseListOrder &order :
+         recorded != recordedUseListOrders.end()
+             ? llvm::MutableArrayRef<RecordedUseListOrder>(recorded->second)
+             : llvm::MutableArrayRef<RecordedUseListOrder>()) {
+      llvm::Value *value =
+          order.block ? lookupBlock(order.block) : lookupValue(order.value);
+      if (!value)
+        continue;
+      if (isa<llvm::Argument, llvm::Instruction, llvm::BasicBlock>(value)) {
+        useListOrders.push_back({value, std::move(order.order)});
+        continue;
+      }
+      auto *constant = dyn_cast<llvm::Constant>(value);
+      if (!constant || isa<llvm::ConstantData>(constant) ||
+          constOrdersByValue.contains(constant))
+        continue;
+      if (!constantOrders.insert({constant, SmallVector<unsigned>(order.order)})
+               .second)
+        repeated.insert(constant);
+    }
+    llvm::SmallVector<llvm::Metadata *> operands;
+    for (auto &[constant, order] : constantOrders) {
+      if (repeated.contains(constant))
+        continue;
+      SmallVector<uint32_t> places(order.begin(), order.end());
+      operands.push_back(llvm::ValueAsMetadata::get(constant));
+      operands.push_back(llvm::ConstantAsMetadata::get(
+          llvm::ConstantDataArray::get(llvmFunc->getContext(), places)));
+    }
+    if (!operands.empty())
+      llvmFunc->setMetadata(
+          "mlir.use_list_orders",
+          llvm::MDTuple::get(llvmFunc->getContext(), operands));
+    if (recorded != recordedUseListOrders.end())
+      recordedUseListOrders.erase(recorded);
+  }
+
   // Finally, convert dialect attributes attached to the function.
   return convertDialectAttributes(func, {});
 }
 
+LogicalResult ModuleTranslation::resolveDebugLocationRefs(LLVMFuncOp func) {
+  if (debugLocationRefs.empty())
+    return success();
+  auto refs = std::move(debugLocationRefs);
+  debugLocationRefs.clear();
+  DenseMap<int64_t, Value> defs;
+  func.walk([&](Operation *op) {
+    if (auto id = op->getAttrOfType<IntegerAttr>(
+            LLVMDialect::getDbgLocationDefAttrName());
+        id && op->getNumResults() == 1)
+      defs[id.getInt()] = op->getResult(0);
+    if (auto pairs = op->getAttrOfType<DenseI64ArrayAttr>(
+            LLVMDialect::getDbgLocationArgDefsAttrName()))
+      for (unsigned i = 0; i + 1 < pairs.size(); i += 2)
+        if (pairs[i + 1] >= 0 && static_cast<unsigned>(pairs[i + 1]) <
+                                     op->getBlock()->getNumArguments())
+          defs[pairs[i]] = op->getBlock()->getArgument(pairs[i + 1]);
+  });
+  for (auto [op, record] : refs) {
+    auto ids = op->getAttrOfType<DenseI64ArrayAttr>(
+        LLVMDialect::getDbgLocationRefsAttrName());
+    llvm::LLVMContext &ctx = getLLVMContext();
+    SmallVector<llvm::ValueAsMetadata *> values;
+    for (auto [i, operand] : llvm::enumerate(op->getOperands())) {
+      Value value = operand;
+      if (ids && i < ids.size() && ids[i] >= 0) {
+        auto it = defs.find(ids[i]);
+        if (it == defs.end())
+          return op->emitError()
+                 << "no value with debug location id " << ids[i];
+        value = it->second;
+      }
+      llvm::Value *llvmValue = lookupValue(value);
+      if (!llvmValue)
+        return op->emitError() << "debug location value not translated";
+      values.push_back(llvm::ValueAsMetadata::get(llvmValue));
+    }
+    if (values.empty())
+      continue;
+    bool argList = isa<DbgValueOp>(op) && cast<DbgValueOp>(op).hasArgList();
+    llvm::Metadata *location =
+        argList
+            ? static_cast<llvm::Metadata *>(llvm::DIArgList::get(ctx, values))
+            : values.front();
+    record->setRawLocation(location);
+  }
+  return success();
+}
+
 LogicalResult ModuleTranslation::convertDialectAttributes(
     Operation *op, ArrayRef<llvm::Instruction *> instructions) {
-  for (NamedAttribute attribute : op->getDialectAttrs())
+  // The attributes `op->getDialectAttrs()` visits, in its order, without the
+  // dictionary it builds for an op that keeps inherent attributes in
+  // properties, which the context would keep for good, one per distinct op.
+  NamedAttrList attrs(op->getRawDictionaryAttrs());
+  op->getName().populateInherentAttrs(op, attrs);
+  SmallVector<NamedAttribute> dialectAttrs;
+  for (NamedAttribute attr : attrs)
+    if (attr.getName().strref().contains('.'))
+      dialectAttrs.push_back(attr);
+  llvm::sort(dialectAttrs);
+  for (NamedAttribute attribute : dialectAttrs)
     if (failed(iface.amendOperation(op, instructions, attribute, *this)))
       return failure();
   return success();
@@ -1693,6 +2613,56 @@ static void convertFunctionKernelAttributes(LLVMFuncOp func,
                                             ModuleTranslation &translation) {
   llvm::LLVMContext &llvmContext = llvmFunc->getContext();
 
+  setGlobalObjectMetadata(func, llvmFunc);
+
+  // `!annotation` on a function is written to the GlobalObject rather than to
+  // an instruction: `convertDialectAttributes` hands functions an empty
+  // instruction list, so the instruction path never sees them.
+  if (llvm::MDNode *annotations =
+          translation.getAnnotationNode(func.getAnnotationsAttr()))
+    llvmFunc->setMetadata(llvm::LLVMContext::MD_annotation, annotations);
+
+  // `!pcsections` and `!callback`, for the same reason. `!pcsections` is legal
+  // on an instruction too, so the instruction path writes it as well; this is
+  // the function half.
+  if (auto sections = func->getAttrOfType<ArrayAttr>(
+          LLVM::LLVMDialect::getPCSectionsAttrName())) {
+    // This runs from a void helper, so a malformed attribute is reported and
+    // skipped rather than failing the translation.
+    if (llvm::MDNode *node = translation.getPCSectionsNode(sections))
+      llvmFunc->setMetadata(llvm::LLVMContext::MD_pcsections, node);
+    else
+      func.emitError("expected (section, aux) pairs in ")
+          << LLVM::LLVMDialect::getPCSectionsAttrName();
+  }
+  if (auto encodings = func->getAttrOfType<ArrayAttr>(
+          LLVM::LLVMDialect::getCallbackAttrName())) {
+    if (llvm::MDNode *node = translation.getCallbackNode(encodings))
+      llvmFunc->setMetadata(llvm::LLVMContext::MD_callback, node);
+    else
+      func.emitError("expected (indices, varargs) pairs in ")
+          << LLVM::LLVMDialect::getCallbackAttrName();
+  }
+
+  // `!func_sanitize`, for the same reason: it lives on the function, so the
+  // instruction path never sees it.
+  //
+  // The op verifier pins the array at two elements, but this iterates rather
+  // than indexing both words, so an unverified path cannot read
+  // out of bounds. `convertIntegerArrayToMDNode`, which the work-group
+  // attributes below use, is not usable here: it builds an `APInt(32, value)`
+  // from an `int32_t`, and the sign-extension asserts for any word with the
+  // top bit set -- which the first sanitizer word routinely has.
+  if (std::optional<ArrayRef<int32_t>> funcSanitize = func.getFuncSanitize()) {
+    llvm::Type *i32Ty = llvm::Type::getInt32Ty(llvmContext);
+    SmallVector<llvm::Metadata *> words;
+    for (int32_t word : *funcSanitize)
+      words.push_back(llvm::ConstantAsMetadata::get(
+          llvm::ConstantInt::get(i32Ty, static_cast<uint32_t>(word))));
+    llvmFunc->setMetadata(llvm::LLVMContext::MD_func_sanitize,
+                          llvm::MDNode::get(llvmContext, words));
+  }
+
   if (VecTypeHintAttr vecTypeHint = func.getVecTypeHintAttr()) {
     Type type = vecTypeHint.getHint().getValue();
     llvm::Type *llvmType = translation.convertType(type);
@@ -1723,6 +2693,16 @@ static void convertFunctionKernelAttributes(LLVMFuncOp func,
         convertIntegerToMDNode(llvmContext,
                                llvm::APInt(32, *intelReqdSubGroupSize)));
   }
+
+  if (auto name = func->getAttrOfType<StringAttr>(
+          LLVM::LLVMDialect::getPGOFuncNameAttrName()))
+    llvmFunc->setMetadata(
+        "PGOFuncName",
+        llvm::MDNode::get(llvmContext,
+                          llvm::MDString::get(llvmContext, name.getValue())));
+  if (func->hasAttr(LLVM::LLVMDialect::getLTOInternalizedAttrName()))
+    llvmFunc->setMetadata("lto.internalized",
+                          llvm::MDNode::get(llvmContext, {}));
 }
 
 static LogicalResult convertParameterAttr(llvm::AttrBuilder &attrBuilder,
@@ -1748,6 +2728,20 @@ static LogicalResult convertParameterAttr(llvm::AttrBuilder &attrBuilder,
         attrBuilder.addConstantRangeAttr(
             llvmKind,
             llvm::ConstantRange(rangeAttr.getLower(), rangeAttr.getUpper()));
+        return success();
+      })
+      .Case<ArrayAttr>([&](auto arrayAttr) -> LogicalResult {
+        // The array form of a range attribute: `initializes` holds a list of
+        // disjoint ranges rather than a single one.
+        SmallVector<llvm::ConstantRange> ranges;
+        for (Attribute element : arrayAttr) {
+          auto rangeAttr = dyn_cast<LLVM::ConstantRangeAttr>(element);
+          if (!rangeAttr)
+            return emitError(loc, "expected a range in ")
+                   << namedAttr.getName();
+          ranges.emplace_back(rangeAttr.getLower(), rangeAttr.getUpper());
+        }
+        attrBuilder.addConstantRangeListAttr(llvmKind, ranges);
         return success();
       })
       .Default([loc](auto) {
@@ -1859,8 +2853,20 @@ LogicalResult ModuleTranslation::convertFunctionSignatures() {
     convertFunctionKernelAttributes(function, llvmFunc, *this);
 
     // Convert function_entry_count attribute to metadata.
-    if (std::optional<uint64_t> entryCount = function.getFunctionEntryCount())
+    if (std::optional<uint64_t> entryCount = function.getFunctionEntryCount()) {
       llvmFunc->setEntryCount(entryCount.value());
+    } else if (auto pass = function->getAttrOfType<StringAttr>(
+                   LLVMDialect::getUnknownProfileAttrName())) {
+      // LLVM 22's explicitly unknown entry count.
+      llvm::LLVMContext &context = getLLVMContext();
+      llvmFunc->setMetadata(
+          llvm::LLVMContext::MD_prof,
+          llvm::MDNode::get(
+              context,
+              {llvm::MDString::get(
+                   context, llvm::MDProfLabels::UnknownBranchWeightsMarker),
+               llvm::MDString::get(context, pass.getValue())}));
+    }
 
     // Convert result attributes.
     if (ArrayAttr allResultAttrs = function.getAllResultAttrs()) {
@@ -1898,7 +2904,7 @@ LogicalResult ModuleTranslation::convertFunctionSignatures() {
     // Convert the comdat attribute.
     if (std::optional<mlir::SymbolRefAttr> comdat = function.getComdat()) {
       auto selectorOp = cast<ComdatSelectorOp>(
-          SymbolTable::lookupNearestSymbolFrom(function, *comdat));
+          symbolTable().lookupNearestSymbolFrom(function, *comdat));
       llvmFunc->setComdat(comdatMapping.lookup(selectorOp));
     }
 
@@ -1936,8 +2942,18 @@ LogicalResult ModuleTranslation::convertFunctions() {
   return success();
 }
 
+llvm::GlobalValue *ModuleTranslation::lookupOrConvertIFunc(Operation *op) {
+  if (!ifuncMapping.count(op))
+    (void)convertIFuncs();
+  return ifuncMapping.lookup(op);
+}
+
 LogicalResult ModuleTranslation::convertIFuncs() {
   for (auto op : getModuleBody(mlirModule).getOps<IFuncOp>()) {
+    // Converted already, all of them in order, for a global initializer
+    // that took an ifunc's address (lookupOrConvertIFunc).
+    if (ifuncMapping.count(op))
+      continue;
     llvm::Type *type = convertType(op.getIFuncType());
     llvm::GlobalValue::LinkageTypes linkage =
         convertLinkageToLLVM(op.getLinkage());
@@ -1983,17 +2999,61 @@ LogicalResult ModuleTranslation::convertUnresolvedBlockAddress() {
   for (auto &[blockAddressOp, llvmCst] : unresolvedBlockAddressMapping) {
     BlockAddressAttr blockAddressAttr = blockAddressOp.getBlockAddr();
     llvm::BasicBlock *llvmBlock = lookupBlockAddress(blockAddressAttr);
-    assert(llvmBlock && "expected LLVM blocks to be already translated");
-
-    // Update mapping with new block address constant.
-    auto *llvmBlockAddr = llvm::BlockAddress::get(
-        lookupFunction(blockAddressAttr.getFunction().getValue()), llvmBlock);
+    llvm::Constant *llvmBlockAddr;
+    if (llvmBlock) {
+      // Update mapping with new block address constant.
+      llvmBlockAddr = llvm::BlockAddress::get(
+          lookupFunction(blockAddressAttr.getFunction().getValue()), llvmBlock);
+    } else {
+      // A deleted block (`llvm.deleted_block_tags`): LLVM replaces its
+      // address with `inttoptr (i32 1 to ptr)`.
+      if (!blockAddressOp.isDeletedBlock())
+        return blockAddressOp.emitOpError("no block for the block address");
+      llvmBlockAddr = llvm::ConstantExpr::getIntToPtr(
+          llvm::ConstantInt::get(llvm::Type::getInt32Ty(getLLVMContext()), 1),
+          llvmCst->getType());
+    }
     llvmCst->replaceAllUsesWith(llvmBlockAddr);
     assert(llvmCst->use_empty() && "expected all uses to be replaced");
     cast<llvm::GlobalVariable>(llvmCst)->eraseFromParent();
   }
   unresolvedBlockAddressMapping.clear();
   return success();
+}
+
+llvm::MDNode *ModuleTranslation::getAnnotationNode(ArrayAttr annotations) {
+  if (!annotations)
+    return nullptr;
+
+  llvm::LLVMContext &ctx = getLLVMContext();
+  SmallVector<llvm::Metadata *> entries;
+  entries.reserve(annotations.size());
+  for (Attribute entry : annotations) {
+    if (auto str = dyn_cast<StringAttr>(entry)) {
+      entries.push_back(llvm::MDString::get(ctx, str.getValue()));
+      continue;
+    }
+    // An entry may itself be a tuple of strings; the verifier guarantees the
+    // shape, so anything else here is a bug rather than bad input.
+    auto nestedAttr = cast<ArrayAttr>(entry);
+    SmallVector<llvm::Metadata *> nested;
+    nested.reserve(nestedAttr.size());
+    for (Attribute inner : nestedAttr)
+      nested.push_back(
+          llvm::MDString::get(ctx, cast<StringAttr>(inner).getValue()));
+    entries.push_back(llvm::MDTuple::get(ctx, nested));
+  }
+
+  return llvm::MDTuple::get(ctx, entries);
+}
+
+void ModuleTranslation::setAnnotationMetadata(
+    AnnotationOpInterface op, ArrayRef<llvm::Instruction *> instructions) {
+  llvm::MDNode *node = getAnnotationNode(op.getAnnotationsOrNull());
+  if (!node)
+    return;
+  for (llvm::Instruction *inst : instructions)
+    inst->setMetadata(llvm::LLVMContext::MD_annotation, node);
 }
 
 void ModuleTranslation::setAccessGroupsMetadata(AccessGroupOpInterface op,
@@ -2048,6 +3108,22 @@ ModuleTranslation::getOrCreateAliasScope(AliasScopeAttr aliasScopeAttr) {
   return scopeIt->second;
 }
 
+llvm::Metadata *ModuleTranslation::getTypeIdMetadata(Attribute typeId,
+                                                     bool isConstant) {
+  if (auto string = dyn_cast<StringAttr>(typeId))
+    return llvm::MDString::get(getLLVMContext(), string.getValue());
+  if (auto integer = dyn_cast<IntegerAttr>(typeId); integer && isConstant)
+    return llvm::ConstantAsMetadata::get(
+        llvm::ConstantInt::get(getLLVMContext(), integer.getValue()));
+  auto distinct = dyn_cast<DistinctAttr>(typeId);
+  if (!distinct)
+    return nullptr;
+  llvm::MDNode *&node = distinctTypeIdNodes[distinct];
+  if (!node)
+    node = llvm::MDNode::getDistinct(getLLVMContext(), {});
+  return node;
+}
+
 llvm::MDNode *ModuleTranslation::getOrCreateAliasScopes(
     ArrayRef<AliasScopeAttr> aliasScopeAttrs) {
   SmallVector<llvm::Metadata *> nodes;
@@ -2060,7 +3136,11 @@ llvm::MDNode *ModuleTranslation::getOrCreateAliasScopes(
 void ModuleTranslation::setAliasScopeMetadata(AliasAnalysisOpInterface op,
                                               llvm::Instruction *inst) {
   auto populateScopeMetadata = [&](ArrayAttr aliasScopeAttrs, unsigned kind) {
-    if (!aliasScopeAttrs || aliasScopeAttrs.empty())
+    // With -mlir-llvm-export-empty-alias-scopes, an empty list is an empty
+    // node (`!noalias !{}`, which the import reads as an empty list and
+    // LLVM's MDNode::intersect makes), not no metadata.
+    if (!aliasScopeAttrs ||
+        (!exportEmptyAliasScopes && aliasScopeAttrs.empty()))
       return;
     llvm::MDNode *node = getOrCreateAliasScopes(
         llvm::to_vector(aliasScopeAttrs.getAsRange<AliasScopeAttr>()));
@@ -2097,6 +3177,48 @@ void ModuleTranslation::setTBAAMetadata(AliasAnalysisOpInterface op,
   inst->setMetadata(llvm::LLVMContext::MD_tbaa, node);
 }
 
+void ModuleTranslation::setTBAAStructMetadata(ArrayAttr fields,
+                                              llvm::Instruction *inst) {
+  // An empty list is an empty node (`!{}`: the copy touches no field), as
+  // LLVM's TBAA struct shifting leaves it.
+  if (!fields)
+    return;
+
+  // The node is a flat list of (offset, size, tag) triples, not a list of
+  // per-field nodes.
+  llvm::LLVMContext &ctx = getLLVMContext();
+  llvm::Type *i64 = llvm::Type::getInt64Ty(ctx);
+  SmallVector<llvm::Metadata *> operands;
+  operands.reserve(fields.size() * 3);
+  for (Attribute field : fields) {
+    auto fieldAttr = cast<TBAAStructFieldAttr>(field);
+    operands.push_back(llvm::ConstantAsMetadata::get(
+        llvm::ConstantInt::getSigned(i64, fieldAttr.getOffset())));
+    operands.push_back(llvm::ConstantAsMetadata::get(
+        llvm::ConstantInt::getSigned(i64, fieldAttr.getSize())));
+    operands.push_back(getTBAANode(fieldAttr.getTag()));
+  }
+  inst->setMetadata(llvm::LLVMContext::MD_tbaa_struct,
+                    llvm::MDNode::get(ctx, operands));
+}
+
+void ModuleTranslation::setHeapAllocSiteMetadata(DITypeAttr attr,
+                                                 llvm::Instruction *inst) {
+  if (!attr)
+    return;
+
+  // A DINullTypeAttr stands for the empty node clang emits when the allocated
+  // type is void. Translating it the usual way would yield a null operand
+  // rather than an empty node, which is a different thing on the read side.
+  llvm::MDNode *node;
+  if (isa<DINullTypeAttr>(attr))
+    node = llvm::MDNode::get(getLLVMContext(), {});
+  else
+    node = cast<llvm::MDNode>(translateDebugInfo(attr));
+
+  inst->setMetadata("heapallocsite", node);
+}
+
 void ModuleTranslation::setDereferenceableMetadata(
     DereferenceableOpInterface op, llvm::Instruction *inst) {
   DereferenceableAttr derefAttr = op.getDereferenceableOrNull();
@@ -2122,9 +3244,9 @@ void ModuleTranslation::setBranchWeightsMetadata(WeightedBranchOpInterface op) {
 
   llvm::Instruction *inst = isa<CallOp>(op) ? lookupCall(op) : lookupBranch(op);
   assert(inst && "expected the operation to have a mapping to an instruction");
-  inst->setMetadata(
-      llvm::LLVMContext::MD_prof,
-      llvm::MDBuilder(getLLVMContext()).createBranchWeights(weights));
+  llvm::MDBuilder mdb(getLLVMContext());
+  inst->setMetadata(llvm::LLVMContext::MD_prof,
+                    mdb.createBranchWeights(weights));
 }
 
 LogicalResult ModuleTranslation::createTBAAMetadata() {
@@ -2155,11 +3277,29 @@ LogicalResult ModuleTranslation::createTBAAMetadata() {
 
   walker.addWalk([&](TBAATypeDescriptorAttr descriptor) {
     SmallVector<llvm::Metadata *> operands;
-    operands.push_back(llvm::MDString::get(ctx, descriptor.getId()));
-    for (TBAAMemberAttr member : descriptor.getMembers()) {
-      operands.push_back(tbaaMetadataMapping.lookup(member.getTypeDesc()));
+    if (descriptor.getParent()) {
+      // New struct-path TBAA format:
+      //   scalar: {parent, size, id}
+      //   struct: {parent, size, id, member_type, offset, size, ...}
+      operands.push_back(tbaaMetadataMapping.lookup(descriptor.getParent()));
       operands.push_back(llvm::ConstantAsMetadata::get(
-          llvm::ConstantInt::get(offsetTy, member.getOffset())));
+          llvm::ConstantInt::get(offsetTy, descriptor.getSize())));
+      operands.push_back(llvm::MDString::get(ctx, descriptor.getId()));
+      for (TBAAMemberAttr member : descriptor.getMembers()) {
+        operands.push_back(tbaaMetadataMapping.lookup(member.getTypeDesc()));
+        operands.push_back(llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(offsetTy, member.getOffset())));
+        operands.push_back(llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(offsetTy, member.getSize())));
+      }
+    } else {
+      // Old format: {id, member_type, offset, ...}
+      operands.push_back(llvm::MDString::get(ctx, descriptor.getId()));
+      for (TBAAMemberAttr member : descriptor.getMembers()) {
+        operands.push_back(tbaaMetadataMapping.lookup(member.getTypeDesc()));
+        operands.push_back(llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(offsetTy, member.getOffset())));
+      }
     }
 
     tbaaMetadataMapping.insert({descriptor, llvm::MDNode::get(ctx, operands)});
@@ -2173,6 +3313,9 @@ LogicalResult ModuleTranslation::createTBAAMetadata() {
 
     operands.push_back(llvm::ConstantAsMetadata::get(
         llvm::ConstantInt::get(offsetTy, tag.getOffset())));
+    if (tag.getSize())
+      operands.push_back(llvm::ConstantAsMetadata::get(
+          llvm::ConstantInt::get(offsetTy, tag.getSize())));
     if (tag.getConstant())
       operands.push_back(
           llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(offsetTy, 1)));
@@ -2185,20 +3328,110 @@ LogicalResult ModuleTranslation::createTBAAMetadata() {
       walker.walk(attr);
   });
 
+  // The tags inside a `tbaa_struct` are reachable from nowhere else, so without
+  // this walk they never get an MDNode and the exported node has null tags.
+  auto walkStructFields = [&](ArrayAttr fields) {
+    if (fields)
+      walker.walk(fields);
+  };
+  mlirModule->walk([&](Operation *op) {
+    if (auto copyOp = dyn_cast<LLVM::MemcpyOp>(op))
+      walkStructFields(copyOp.getTbaaStructAttr());
+    else if (auto copyOp = dyn_cast<LLVM::MemcpyInlineOp>(op))
+      walkStructFields(copyOp.getTbaaStructAttr());
+    else if (auto copyOp = dyn_cast<LLVM::MemmoveOp>(op))
+      walkStructFields(copyOp.getTbaaStructAttr());
+  });
+
   return success();
 }
 
 LogicalResult ModuleTranslation::createIdentMetadata() {
-  if (auto attr = mlirModule->getAttrOfType<StringAttr>(
-          LLVMDialect::getIdentAttrName())) {
-    StringRef ident = attr;
-    llvm::LLVMContext &ctx = llvmModule->getContext();
-    llvm::NamedMDNode *namedMd =
-        llvmModule->getOrInsertNamedMetadata(LLVMDialect::getIdentAttrName());
-    llvm::MDNode *md = llvm::MDNode::get(ctx, llvm::MDString::get(ctx, ident));
-    namedMd->addOperand(md);
+  Attribute attr = mlirModule->getAttr(LLVMDialect::getIdentAttrName());
+  if (!attr)
+    return success();
+
+  // The importer writes a list, because `!llvm.ident` is one. A single
+  // `StringAttr` is still accepted: that is what hand-written MLIR and every
+  // in-tree producer set, and rejecting it would break them for no gain.
+  SmallVector<StringRef> idents;
+  if (auto single = dyn_cast<StringAttr>(attr)) {
+    idents.push_back(single.getValue());
+  } else if (auto many = dyn_cast<ArrayAttr>(attr)) {
+    for (Attribute entry : many) {
+      auto ident = dyn_cast<StringAttr>(entry);
+      if (!ident)
+        return mlirModule->emitError("expected a string in ")
+               << LLVMDialect::getIdentAttrName();
+      idents.push_back(ident.getValue());
+    }
+  } else {
+    return mlirModule->emitError("expected a string or array for ")
+           << LLVMDialect::getIdentAttrName();
   }
 
+  // An empty array asks for no idents, which is not the same as an empty
+  // `!llvm.ident` list -- `getOrInsertNamedMetadata` would create the node
+  // whether or not anything went into it.
+  if (idents.empty())
+    return success();
+
+  llvm::LLVMContext &ctx = llvmModule->getContext();
+  llvm::NamedMDNode *namedMd =
+      llvmModule->getOrInsertNamedMetadata(LLVMDialect::getIdentAttrName());
+  for (StringRef ident : idents)
+    namedMd->addOperand(
+        llvm::MDNode::get(ctx, llvm::MDString::get(ctx, ident)));
+
+  return success();
+}
+
+LogicalResult ModuleTranslation::createRoAfterInitMetadata() {
+  if (!mlirModule->hasAttr(LLVM::LLVMDialect::getRoAfterInitAttrName()))
+    return success();
+  llvm::LLVMContext &ctx = llvmModule->getContext();
+  // Written exactly as `checkAndInsertMetadata` writes it: one empty node.
+  // The pass only tests for the named metadata's presence, but matching its
+  // shape keeps the module identical to one the pass produced itself.
+  llvm::NamedMDNode *named = llvmModule->getOrInsertNamedMetadata(
+      StringRef(LLVM::LLVMDialect::getRoAfterInitAttrName()).drop_front(5));
+  named->addOperand(llvm::MDNode::get(ctx, {}));
+  return success();
+}
+
+LogicalResult ModuleTranslation::createPseudoProbeDescMetadata() {
+  Attribute attr =
+      mlirModule->getAttr(LLVM::LLVMDialect::getPseudoProbeDescAttrName());
+  if (!attr)
+    return success();
+  auto descs = dyn_cast<ArrayAttr>(attr);
+  if (!descs)
+    return mlirModule->emitError("expected an array for ")
+           << LLVM::LLVMDialect::getPseudoProbeDescAttrName();
+  llvm::LLVMContext &ctx = llvmModule->getContext();
+  llvm::NamedMDNode *named = llvmModule->getOrInsertNamedMetadata(
+      LLVM::LLVMDialect::getPseudoProbeDescAttrName());
+  auto *i64Ty = llvm::Type::getInt64Ty(ctx);
+  for (Attribute entryAttr : descs) {
+    auto entry = dyn_cast<ArrayAttr>(entryAttr);
+    if (!entry || entry.size() != 3)
+      return mlirModule->emitError("expected 3-element array entry in ")
+             << LLVM::LLVMDialect::getPseudoProbeDescAttrName();
+    auto guidAttr = dyn_cast<IntegerAttr>(entry[0]);
+    auto hashAttr = dyn_cast<IntegerAttr>(entry[1]);
+    auto nameAttr = dyn_cast<StringAttr>(entry[2]);
+    if (!guidAttr || !hashAttr || !nameAttr)
+      return mlirModule->emitError("expected [i64, i64, string] entry in ")
+             << LLVM::LLVMDialect::getPseudoProbeDescAttrName();
+    llvm::Metadata *ops[3] = {
+        llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(i64Ty, guidAttr.getValue().getZExtValue())),
+        llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(i64Ty, hashAttr.getValue().getZExtValue())),
+        llvm::MDString::get(ctx, nameAttr.getValue()),
+    };
+    named->addOperand(llvm::MDNode::get(ctx, ops));
+  }
   return success();
 }
 
@@ -2233,16 +3466,51 @@ LogicalResult ModuleTranslation::createDependentLibrariesMetadata() {
   return success();
 }
 
+llvm::MDNode *ModuleTranslation::getLoopMetadataNode(LoopAnnotationAttr attr,
+                                                     Operation *op) {
+  if (!attr)
+    return nullptr;
+  return loopAnnotationTranslation->translateLoopAnnotation(attr, op);
+}
+
+LogicalResult ModuleTranslation::createCfiExportsMetadata() {
+  if (auto cfiExportsAttr = mlirModule->getDiscardableAttr(
+          LLVM::LLVMDialect::getCfiExportsAttrName())) {
+    auto *nmd = llvmModule->getOrInsertNamedMetadata("llvm.cfi_exports");
+    for (auto pairAttr : cast<ArrayAttr>(cfiExportsAttr)) {
+      auto pair = cast<ArrayAttr>(pairAttr);
+      if (pair.size() != 2)
+        continue;
+      auto funcRef = cast<FlatSymbolRefAttr>(pair[0]);
+      auto thunkRef = cast<FlatSymbolRefAttr>(pair[1]);
+      llvm::GlobalValue *funcGV = llvmModule->getNamedValue(funcRef.getValue());
+      llvm::GlobalValue *thunkGV =
+          llvmModule->getNamedValue(thunkRef.getValue());
+      if (!funcGV || !thunkGV) {
+        LLVM_DEBUG(llvm::dbgs()
+                   << "Warning: skipping cfi_exports entry for "
+                   << funcRef.getValue() << " / " << thunkRef.getValue()
+                   << ": symbol not found in LLVM module\n");
+        continue;
+      }
+      llvm::Metadata *mds[] = {llvm::ConstantAsMetadata::get(funcGV),
+                               llvm::ConstantAsMetadata::get(thunkGV)};
+      nmd->addOperand(llvm::MDNode::get(llvmModule->getContext(), mds));
+    }
+  }
+  return success();
+}
+
 void ModuleTranslation::setLoopMetadata(Operation *op,
                                         llvm::Instruction *inst) {
   LoopAnnotationAttr attr =
       TypeSwitch<Operation *, LoopAnnotationAttr>(op)
-          .Case<LLVM::BrOp, LLVM::CondBrOp>(
-              [](auto branchOp) { return branchOp.getLoopAnnotationAttr(); });
-  if (!attr)
+          .Case<LLVM::BrOp, LLVM::CondBrOp, LLVM::SwitchOp, LLVM::InvokeOp>(
+              [](auto branchOp) { return branchOp.getLoopAnnotationAttr(); })
+          .Default([](auto) { return LoopAnnotationAttr(); });
+  llvm::MDNode *loopMD = getLoopMetadataNode(attr, op);
+  if (!loopMD)
     return;
-  llvm::MDNode *loopMD =
-      loopAnnotationTranslation->translateLoopAnnotation(attr, op);
   inst->setMetadata(llvm::LLVMContext::MD_loop, loopMD);
 }
 
@@ -2255,6 +3523,16 @@ void ModuleTranslation::setDisjointFlag(Operation *op, llvm::Value *value) {
 
 llvm::Type *ModuleTranslation::convertType(Type type) {
   return typeTranslator.translateType(type);
+}
+
+llvm::Value *ModuleTranslation::forwardPlaceholder(Value value) {
+  if (!forwardBody || !value || value.getParentRegion() != forwardBody)
+    return nullptr;
+  auto *placeholder = new llvm::Argument(convertType(value.getType()));
+  placeholders[value] = placeholder;
+  valueMapping[value] = placeholder;
+  forwardPlaceholders.insert(value);
+  return placeholder;
 }
 
 /// A helper to look up remapped operands in the value remapping table.
@@ -2309,6 +3587,11 @@ ModuleTranslation::translateGlobalVariableExpression(
 }
 
 llvm::Metadata *ModuleTranslation::translateDebugInfo(LLVM::DINodeAttr attr) {
+  return debugTranslation->translate(attr);
+}
+
+llvm::MDNode *
+ModuleTranslation::translateDIAssignID(LLVM::DIAssignIDAttr attr) {
   return debugTranslation->translate(attr);
 }
 
@@ -2379,9 +3662,288 @@ prepareLLVMModule(Operation *m, llvm::LLVMContext &llvmContext,
   return llvmModule;
 }
 
+/// Appends a compile unit's recorded lists to what the translation already put
+/// in it: the globals of the module's variables, and any lists another record
+/// of the same unit added. An element already there is not added again. With
+/// `globalsFirst` (`llvm.dbg.cu_in_order`), the recorded globals come before
+/// those of the module's variables: the record gives their order.
+static void addCompileUnitLists(DebugTranslation &debugTranslation,
+                                llvm::DICompileUnit *unit,
+                                LLVM::DICompileUnitListsAttr lists,
+                                bool globalsFirst) {
+  llvm::LLVMContext &context = unit->getContext();
+  auto merge = [&](auto existing, auto translated) {
+    llvm::SetVector<llvm::Metadata *> elements;
+    for (auto *element : existing)
+      elements.insert(element);
+    for (llvm::Metadata *element : translated)
+      if (element)
+        elements.insert(element);
+    return llvm::MDTuple::get(context, elements.getArrayRef());
+  };
+  auto translate = [&](ArrayRef<LLVM::DINodeAttr> attrs) {
+    SmallVector<llvm::Metadata *> nodes;
+    for (LLVM::DINodeAttr attr : attrs)
+      nodes.push_back(debugTranslation.translate(attr));
+    return nodes;
+  };
+  if (!lists.getImportedEntities().empty())
+    unit->replaceImportedEntities(merge(
+        unit->getImportedEntities(), translate(lists.getImportedEntities())));
+  if (!lists.getEnums().empty())
+    unit->replaceEnumTypes(
+        merge(unit->getEnumTypes(), translate(lists.getEnums())));
+  if (!lists.getRetainedTypes().empty())
+    unit->replaceRetainedTypes(
+        merge(unit->getRetainedTypes(), translate(lists.getRetainedTypes())));
+  // With movedPassTranslation: LLVM keeps a unit's globals as the front end
+  // listed them, also those of variables a pass deleted, and never lists a
+  // variable's expression that a pass made (GlobalOpt's fragments of a split
+  // variable): the recorded list, in its order, is the list. The first record
+  // of the unit replaces what the translation made of the module's variables
+  // (`globalsRecorded` holds the units it did). It keeps a repeated
+  // expression: two variables' expressions a pass made equal are one uniqued
+  // node twice in it. Another record of the same unit adds what this one
+  // lacks.
+  if (debugTranslation.movedPassTranslation) {
+    bool first = debugTranslation.globalsRecorded.insert(unit).second;
+    if (!first && lists.getGlobals().empty())
+      return;
+    SmallVector<llvm::Metadata *> globals;
+    llvm::SmallPtrSet<llvm::Metadata *, 16> listed;
+    if (!first)
+      for (llvm::Metadata *node : unit->getGlobalVariables())
+        if (node && listed.insert(node).second)
+          globals.push_back(node);
+    bool added = first;
+    for (LLVM::DIGlobalVariableExpressionAttr global : lists.getGlobals())
+      if (llvm::Metadata *node =
+              debugTranslation.translateGlobalVariableExpression(global)) {
+        if (!first && listed.contains(node))
+          continue;
+        globals.push_back(node);
+        added = true;
+      }
+    if (added)
+      unit->replaceGlobalVariables(llvm::MDTuple::get(context, globals));
+    return;
+  }
+  if (!lists.getGlobals().empty()) {
+    SmallVector<llvm::Metadata *> globals;
+    for (LLVM::DIGlobalVariableExpressionAttr global : lists.getGlobals())
+      globals.push_back(
+          debugTranslation.translateGlobalVariableExpression(global));
+    if (globalsFirst) {
+      SmallVector<llvm::Metadata *> existing(unit->getGlobalVariables().begin(),
+                                             unit->getGlobalVariables().end());
+      unit->replaceGlobalVariables(merge(globals, existing));
+    } else {
+      unit->replaceGlobalVariables(merge(unit->getGlobalVariables(), globals));
+    }
+  }
+}
+
+/// Reads the use-list orders the functions of `module` record
+/// (`llvm.use_list_orders`) onto their values.
+static LogicalResult readUseListOrders(
+    Operation *module,
+    DenseMap<Operation *, SmallVector<RecordedUseListOrder, 0>> &orders) {
+  StringRef name = LLVMDialect::getUseListOrdersAttrName();
+  for (auto func : getModuleBody(module).getOps<LLVMFuncOp>()) {
+    Attribute raw = func->getDiscardableAttr(name);
+    if (!raw)
+      continue;
+    auto entries = dyn_cast<DenseI32ArrayAttr>(raw);
+    if (!entries)
+      return func.emitOpError("expected a dense i32 array for ") << name;
+    // The function's values, numbered as the attribute numbers them.
+    SmallVector<RecordedUseListOrder> numbered;
+    for (BlockArgument arg : func.getArguments())
+      numbered.push_back({arg, nullptr, {}});
+    for (Block &block : func.getBody()) {
+      numbered.push_back({Value(), &block, {}});
+      if (!block.isEntryBlock())
+        for (BlockArgument arg : block.getArguments())
+          numbered.push_back({arg, nullptr, {}});
+      for (Operation &op : block)
+        for (Value result : op.getResults())
+          numbered.push_back({result, nullptr, {}});
+    }
+    ArrayRef<int32_t> data = entries.asArrayRef();
+    if (data.empty())
+      return func.emitOpError("malformed ") << name;
+    if ((size_t)data.front() != numbered.size())
+      continue;
+    auto &list = orders[func];
+    for (size_t i = 1; i < data.size();) {
+      if (i + 2 > data.size() || data[i] < 0 ||
+          (size_t)data[i] >= numbered.size() || data[i + 1] < 0 ||
+          i + 2 + data[i + 1] > data.size())
+        return func.emitOpError("malformed ") << name;
+      RecordedUseListOrder order = numbered[data[i]];
+      unsigned count = data[i + 1];
+      llvm::SmallBitVector seen(count);
+      for (int32_t place : data.slice(i + 2, count)) {
+        if (place < 0 || (unsigned)place >= count || seen.test(place))
+          return func.emitOpError("expected a permutation in ") << name;
+        seen.set(place);
+        order.order.push_back(place);
+      }
+      list.push_back(std::move(order));
+      i += 2 + count;
+    }
+  }
+  return success();
+}
+
+size_t mlir::applyUseListOrders(llvm::Module &module,
+                                ArrayRef<LLVMUseListOrder> orders) {
+  llvm::sortUseListsAsBitcodeReaderWould(module);
+  size_t skipped = 0;
+  for (const LLVMUseListOrder &order : orders) {
+    llvm::Value *value = order.value;
+    if (!value) {
+      ++skipped;
+      continue;
+    }
+    SmallVector<const llvm::Use *, 8> uses;
+    SmallVector<const llvm::Use *, 1> byConstants;
+    for (const llvm::Use &use : value->uses()) {
+      if (isa<llvm::Instruction>(use.getUser()))
+        uses.push_back(&use);
+      else
+        byConstants.push_back(&use);
+    }
+    // A block's order of one more place than its uses by instructions places
+    // its use by a constant (its BlockAddress) too, as the reader's last.
+    if (isa<llvm::BasicBlock>(value) && byConstants.size() == 1 &&
+        order.order.size() == uses.size() + 1)
+      uses.push_back(byConstants.front());
+    if (uses.size() != order.order.size()) {
+      ++skipped;
+      continue;
+    }
+    DenseMap<const llvm::Use *, unsigned> key;
+    for (auto [i, place] : llvm::enumerate(order.order))
+      key[uses[place]] = i;
+    // Uses by constants (block addresses) go last, in their order.
+    unsigned next = uses.size();
+    for (const llvm::Use &use : value->uses())
+      key.try_emplace(&use, next++);
+    value->sortUseList([&](const llvm::Use &l, const llvm::Use &r) {
+      return key.lookup(&l) < key.lookup(&r);
+    });
+  }
+  return skipped;
+}
+
+bool mlir::useListOrdersForWriting(llvm::Module &module,
+                                   ArrayRef<LLVMUseListOrder> orders,
+                                   std::vector<llvm::UseListOrder> &records,
+                                   size_t &skipped) {
+  skipped = 0;
+  records.clear();
+  // The order each value ends with: applyUseListOrders applies them in turn.
+  DenseMap<const llvm::Value *, const LLVMUseListOrder *> last;
+  for (const LLVMUseListOrder &order : orders) {
+    llvm::Value *value = order.value;
+    if (!value) {
+      ++skipped;
+      continue;
+    }
+    unsigned byInstructions = 0, others = 0;
+    for (const llvm::Use &use : value->uses())
+      ++(isa<llvm::Instruction>(use.getUser()) ? byInstructions : others);
+    // A block's order that places its BlockAddress's use too
+    // (applyUseListOrders): apply the orders.
+    if (isa<llvm::BasicBlock>(value) && others == 1 &&
+        order.order.size() == byInstructions + 1)
+      return false;
+    if (byInstructions != order.order.size()) {
+      ++skipped;
+      continue;
+    }
+    // Where uses by constants go among the others is the writer's to work
+    // out from the sorted use list.
+    if (others)
+      return false;
+    last[value] = &order;
+  }
+  if (last.empty())
+    return true;
+  // The writer's records, in the order its prediction (predictUseListOrder)
+  // makes them: functions last to first, each value where the prediction
+  // first visits it. A value whose order is the reader's has none.
+  llvm::SmallPtrSet<const llvm::Value *, 16> visited;
+  auto visit = [&](const llvm::Value *value, const llvm::Function &func) {
+    auto it = last.find(value);
+    if (it == last.end() || !visited.insert(value).second)
+      return;
+    ArrayRef<unsigned> order = it->second->order;
+    bool identity = true;
+    for (auto [place, readerIndex] : llvm::enumerate(order))
+      identity &= place == readerIndex;
+    if (identity || order.size() < 2)
+      return;
+    llvm::UseListOrder record(value, &func, order.size());
+    for (auto [place, readerIndex] : llvm::enumerate(order))
+      record.Shuffle[readerIndex] = place;
+    records.push_back(std::move(record));
+  };
+  for (const llvm::Function &func : llvm::reverse(module)) {
+    if (func.isDeclaration())
+      continue;
+    auto visitMetadata = [&](llvm::Metadata *md) {
+      if (auto *vam = dyn_cast_or_null<llvm::ValueAsMetadata>(md))
+        visit(vam->getValue(), func);
+      else if (auto *list = dyn_cast_or_null<llvm::DIArgList>(md))
+        for (llvm::ValueAsMetadata *vam : list->getArgs())
+          visit(vam->getValue(), func);
+    };
+    for (const llvm::BasicBlock &block : func)
+      visit(&block, func);
+    for (const llvm::Argument &arg : func.args())
+      visit(&arg, func);
+    for (const llvm::BasicBlock &block : func)
+      for (const llvm::Instruction &inst : block) {
+        for (llvm::DbgVariableRecord &record :
+             llvm::filterDbgVars(inst.getDbgRecordRange())) {
+          visitMetadata(record.getRawLocation());
+          if (record.isDbgAssign())
+            visitMetadata(record.getRawAddress());
+        }
+        for (const llvm::Value *operand : inst.operands()) {
+          if (isa<llvm::Constant>(operand))
+            visit(operand, func);
+          if (auto *mav = dyn_cast<llvm::MetadataAsValue>(operand))
+            visitMetadata(mav->getMetadata());
+        }
+        visit(&inst, func);
+      }
+  }
+  // The writer takes a function's records from the back as it writes the
+  // function, the first function's first: the prediction's own order.
+  return true;
+}
+
 std::unique_ptr<llvm::Module>
 mlir::translateModuleToLLVMIR(Operation *module, llvm::LLVMContext &llvmContext,
-                              StringRef name, bool disableVerification) {
+                              StringRef name, bool disableVerification,
+                              bool useStrictGEPFolderForGlobals) {
+  std::vector<LLVMUseListOrder> useListOrders;
+  std::unique_ptr<llvm::Module> llvmModule = translateModuleToLLVMIR(
+      module, llvmContext, name, disableVerification, &useListOrders,
+      /*movedPassTranslation=*/false, useStrictGEPFolderForGlobals);
+  if (llvmModule && !useListOrders.empty())
+    applyUseListOrders(*llvmModule, useListOrders);
+  return llvmModule;
+}
+
+std::unique_ptr<llvm::Module> mlir::translateModuleToLLVMIR(
+    Operation *module, llvm::LLVMContext &llvmContext, StringRef name,
+    bool disableVerification, std::vector<LLVMUseListOrder> *useListOrders,
+    bool movedPassTranslation, bool useStrictGEPFolderForGlobals,
+    bool bodiesAsWritten) {
   if (!satisfiesLLVMModule(module)) {
     module->emitOpError("can not be translated to an LLVMIR module");
     return nullptr;
@@ -2392,10 +3954,58 @@ mlir::translateModuleToLLVMIR(Operation *module, llvm::LLVMContext &llvmContext,
   if (!llvmModule)
     return nullptr;
 
-  LLVM::ensureDistinctSuccessors(module);
-  LLVM::legalizeDIExpressionsRecursively(module);
+  DenseMap<Operation *, SmallVector<RecordedUseListOrder, 0>>
+      recordedUseListOrders;
+  if (movedPassTranslation &&
+      failed(readUseListOrders(module, recordedUseListOrders)))
+    return nullptr;
+
+  // The functions' values the constants' use times name, before the
+  // legalization adds blocks. Only the moved passes write the times.
+  DenseMap<Operation *, SmallVector<Value, 0>> constTimesNumbering;
+  if (movedPassTranslation)
+    module->walk([&](LLVM::LLVMFuncOp func) {
+      auto constTimes = func->getAttrOfType<DenseI32ArrayAttr>(
+          "llvm.const_use_times_by_value");
+      if (!constTimes || constTimes.empty())
+        return;
+      SmallVector<Value, 0> &numbered = constTimesNumbering[func];
+      for (BlockArgument arg : func.getArguments())
+        numbered.push_back(arg);
+      for (Block &block : func.getBody()) {
+        numbered.push_back(Value());
+        if (!block.isEntryBlock())
+          for (BlockArgument arg : block.getArguments())
+            numbered.push_back(arg);
+        for (Operation &op : block)
+          for (Value result : op.getResults())
+            numbered.push_back(result);
+      }
+    });
+
+  LLVM::ensureDistinctSuccessors(module, movedPassTranslation);
+  // A producer that knows the module's debug expressions are all legal (as
+  // LLVM IR's verifier accepts them: DW_OP_LLVM_fragment only last) says so
+  // (`llvm.di_expressions_legal`); the legalization, which would leave them
+  // as they are, is skipped.
+  if (!module->removeAttr("llvm.di_expressions_legal"))
+    LLVM::legalizeDIExpressionsRecursively(module);
 
   ModuleTranslation translator(module, std::move(llvmModule));
+  translator.useStrictGEPFolderForGlobals = useStrictGEPFolderForGlobals;
+  translator.recordedUseListOrders = std::move(recordedUseListOrders);
+  translator.constTimesNumbering = std::move(constTimesNumbering);
+  translator.movedPassTranslation = movedPassTranslation;
+  translator.bodiesAsWritten = bodiesAsWritten;
+  translator.debugTranslation->movedPassTranslation = movedPassTranslation;
+  // A producer that asks (`llvm.di_record_odr_members`) gets the ODR types'
+  // member declarations in the order their nodes were made
+  // (`llvm.di_odr_members`).
+  std::vector<Attribute> odrMembersMade;
+  bool recordODRMembers =
+      module->removeAttr("llvm.di_record_odr_members") != nullptr;
+  if (recordODRMembers)
+    translator.debugTranslation->odrMembersMade = &odrMembersMade;
   llvm::IRBuilder<llvm::TargetFolder> llvmBuilder(
       llvmContext,
       llvm::TargetFolder(translator.getLLVMModule()->getDataLayout()));
@@ -2407,22 +4017,50 @@ mlir::translateModuleToLLVMIR(Operation *module, llvm::LLVMContext &llvmContext,
   if (failed(translator.convertOperation(*module, llvmBuilder)))
     return nullptr;
 
+  // Debug attributes to translate first (`llvm.di_translate_first`): when the
+  // LLVM context unifies ODR types, the first definition translated stands
+  // for every form of its type, so a producer that translates one module as
+  // several has each keep the same one.
+  if (auto first = module->getAttrOfType<ArrayAttr>("llvm.di_translate_first"))
+    for (Attribute attr : first)
+      if (auto node = dyn_cast<LLVM::DINodeAttr>(attr))
+        (void)translator.debugTranslation->translate(node);
+  // Of those, the ones the module keeps though nothing else names them
+  // (`llvm.di_pin_first`), listed in `!mlir.odr_first` for the final
+  // link, which drops the list once it has read the module.
+  if (auto pin = module->getAttrOfType<ArrayAttr>("llvm.di_pin_first")) {
+    llvm::NamedMDNode *list =
+        translator.llvmModule->getOrInsertNamedMetadata("mlir.odr_first");
+    for (Attribute attr : pin)
+      if (auto node = dyn_cast<LLVM::DINodeAttr>(attr))
+        if (llvm::MDNode *md = translator.debugTranslation->translate(node))
+          list->addOperand(md);
+    module->removeAttr("llvm.di_pin_first");
+  }
+
   if (failed(translator.convertComdats()))
     return nullptr;
   if (failed(translator.convertFunctionSignatures()))
     return nullptr;
   if (failed(translator.convertGlobalsAndAliases()))
     return nullptr;
-  if (failed(translator.convertIFuncs()))
-    return nullptr;
   if (failed(translator.createTBAAMetadata()))
     return nullptr;
   if (failed(translator.createIdentMetadata()))
+    return nullptr;
+  if (failed(translator.createRoAfterInitMetadata()))
+    return nullptr;
+  if (failed(translator.createPseudoProbeDescMetadata()))
     return nullptr;
   if (failed(translator.createCommandlineMetadata()))
     return nullptr;
   if (failed(translator.createDependentLibrariesMetadata()))
     return nullptr;
+  // With movedPassTranslation, llvm.cfi_exports follows the module flags, as
+  // lowertypetests (which makes it) leaves it.
+  if (!movedPassTranslation)
+    if (failed(translator.createCfiExportsMetadata()))
+      return nullptr;
 
   // Convert other top-level operations if possible.
   for (Operation &o : getModuleBody(module).getOperations()) {
@@ -2434,6 +4072,8 @@ mlir::translateModuleToLLVMIR(Operation *module, llvm::LLVMContext &llvmContext,
       return nullptr;
     }
   }
+  if (movedPassTranslation && failed(translator.createCfiExportsMetadata()))
+    return nullptr;
 
   // Operations in function bodies with symbolic references must be converted
   // after the top-level operations they refer to are declared, so we do it
@@ -2454,9 +4094,183 @@ mlir::translateModuleToLLVMIR(Operation *module, llvm::LLVMContext &llvmContext,
   if (auto *ompBuilder = translator.getOpenMPBuilder())
     ompBuilder->finalize();
 
+  // Compile units that nothing in the module points at, and units with lists.
+  // Translating one registers it in `!llvm.dbg.cu`, and the translation is
+  // memoised, so a unit that some subprogram also reached is not listed twice.
+  // This runs after the functions so that the reachable units keep their
+  // original position in the list and these are appended.
+  //
+  // Not gated on `debugEmissionIsEnabled`: that asks whether any op carries a
+  // real location, and this attribute exists for the case where none does.
+  llvm::SetVector<llvm::MDNode *> listedUnits;
+  if (Attribute rawCompileUnits =
+          module->getAttr(LLVM::LLVMDialect::getDebugCompileUnitsAttrName())) {
+    // An error, not a warning: the export's job is to produce correct IR or
+    // say why it cannot, and `getAttrOfType` would have silently handed back
+    // null for a single `#llvm.di_compile_unit` written without brackets.
+    auto compileUnits = dyn_cast<ArrayAttr>(rawCompileUnits);
+    if (!compileUnits) {
+      module->emitError("expected an array for ")
+          << LLVM::LLVMDialect::getDebugCompileUnitsAttrName();
+      return nullptr;
+    }
+    // Both diagnostics name the element, so the bad one can be found.
+    for (auto [index, attr] : llvm::enumerate(compileUnits)) {
+      // `dyn_cast_if_present` rather than `dyn_cast`: the array comes from the
+      // module being translated, so a null element is possible and belongs on
+      // the error path below rather than in an assertion.
+      auto lists = dyn_cast_if_present<LLVM::DICompileUnitListsAttr>(attr);
+      auto compileUnit =
+          lists ? lists.getCompileUnit()
+                : dyn_cast_if_present<LLVM::DICompileUnitAttr>(attr);
+      if (!compileUnit) {
+        module->emitError("expected element ")
+            << index << " of "
+            << LLVM::LLVMDialect::getDebugCompileUnitsAttrName()
+            << " to be a di_compile_unit or a di_compile_unit_lists, got "
+            << attr;
+        return nullptr;
+      }
+      // Dropping it silently would undo the point of recording it.
+      llvm::DICompileUnit *unit =
+          translator.debugTranslation->translate(compileUnit);
+      if (!unit) {
+        module->emitError("failed to translate element ")
+            << index << " of "
+            << LLVM::LLVMDialect::getDebugCompileUnitsAttrName() << ": "
+            << compileUnit;
+        return nullptr;
+      }
+      if (lists)
+        addCompileUnitLists(
+            *translator.debugTranslation, unit, lists,
+            module->hasAttr(
+                LLVM::LLVMDialect::getDebugCompileUnitsInOrderAttrName()));
+      listedUnits.insert(unit);
+    }
+  }
+  if (module->hasAttr(LLVM::LLVMDialect::getDebugCompileUnitsInOrderAttrName()))
+    if (llvm::NamedMDNode *units = translator.llvmModule->getNamedMetadata(
+            LLVM::LLVMDialect::getDebugCompileUnitsAttrName())) {
+      llvm::SetVector<llvm::MDNode *> order = listedUnits;
+      for (llvm::MDNode *unit : units->operands())
+        order.insert(unit);
+      units->clearOperands();
+      for (llvm::MDNode *unit : order)
+        units->addOperand(unit);
+    }
+
+  // After the compile units' lists, which can hold template parameters too.
+  translator.debugTranslation->resolveTemplateValues();
+
+  // A function whose signature an interprocedural pass changed (LLVM's
+  // DeadArgumentElimination) has a subprogram whose type is called with
+  // DW_CC_nocall. LLVM mutates the subprogram in place, so every reference to
+  // it sees the change; the translation does the same once all references
+  // exist. Only a moved dead-argument-elimination pass marks a function so.
+  // The module lists the subprograms so marked too (its attribute of the same
+  // name): a function the inliner later inlined everywhere and deleted leaves
+  // inlined scopes that name its subprogram, whose type LLVM changed as well.
+  // This runs after the compile units' lists: a subprogram that only a list
+  // names (the scope of a retained type) is translated there.
+  if (movedPassTranslation) {
+    auto noCall = [](llvm::DISubprogram *sp) {
+      if (!sp || !sp->getType() ||
+          sp->getType()->getCC() == llvm::dwarf::DW_CC_nocall)
+        return;
+      auto temp = sp->getType()->cloneWithCC(llvm::dwarf::DW_CC_nocall);
+      sp->replaceType(llvm::MDNode::replaceWithPermanent(std::move(temp)));
+    };
+    for (auto func : getModuleBody(module).getOps<LLVM::LLVMFuncOp>()) {
+      if (!func->hasAttr(LLVM::LLVMDialect::getSubprogramNoCallAttrName()))
+        continue;
+      if (llvm::Function *llvmFunc = translator.lookupFunction(func.getName()))
+        noCall(llvmFunc->getSubprogram());
+    }
+    if (auto list = module->getAttrOfType<ArrayAttr>(
+            LLVM::LLVMDialect::getSubprogramNoCallAttrName()))
+      for (Attribute attr : list)
+        if (auto sp = dyn_cast<LLVM::DISubprogramAttr>(attr)) {
+          // Only a subprogram something translated names: one that nothing
+          // names any more is not made for the mark.
+          llvm::MDNode *node = translator.debugTranslation->lookupNode(sp);
+          if (!node && sp.getId())
+            node = translator.debugTranslation->lookupNode(sp.getId());
+          noCall(dyn_cast_or_null<llvm::DISubprogram>(node));
+        }
+  }
+
+  // The distinct nodes translated for the distinct IDs (of debug attributes
+  // and type identifiers) and debug attributes the module numbers
+  // (`llvm.di_distinct_ids`, with `llvm.di_distinct_numbers`), as pairs of a
+  // number and a node, written as two operands of `!llvm.di_distinct_ids`: a
+  // tuple holding the numbers as one i64 array and a tuple of the nodes, in the
+  // same order. A producer that splits one module into several, each translated
+  // with its own copies of the nodes their code shares, says so which nodes are
+  // copies of one, for the link that joins them to merge.
+  if (auto ids = module->getAttrOfType<ArrayAttr>("llvm.di_distinct_ids"))
+    if (auto numbers = module->getAttrOfType<DenseI64ArrayAttr>(
+            "llvm.di_distinct_numbers");
+        numbers && numbers.size() == ids.size()) {
+      llvm::LLVMContext &llvmContext = translator.llvmModule->getContext();
+      llvm::NamedMDNode *named =
+          translator.llvmModule->getOrInsertNamedMetadata(
+              "llvm.di_distinct_ids");
+      // With `llvm.di_number_uniqued`, the uniqued composite types too: a
+      // recursive one is a cycle of uniqued nodes, which the link's context
+      // does not unify with its copy from another module.
+      bool uniqued = module->hasAttr("llvm.di_number_uniqued");
+      llvm::SmallVector<uint64_t> pairNumbers;
+      llvm::SmallVector<llvm::Metadata *> pairNodes;
+      for (auto [id, number] : llvm::zip(ids, numbers.asArrayRef())) {
+        llvm::MDNode *node = translator.debugTranslation->lookupNode(id);
+        if (auto distinct = dyn_cast<DistinctAttr>(id); !node && distinct)
+          node = translator.distinctTypeIdNodes.lookup(distinct);
+        if (node && (node->isDistinct() ||
+                     (uniqued && isa<llvm::DICompositeType>(node)))) {
+          pairNumbers.push_back(number);
+          pairNodes.push_back(node);
+        }
+      }
+      if (!pairNodes.empty()) {
+        named->addOperand(llvm::MDTuple::get(
+            llvmContext,
+            {llvm::ConstantAsMetadata::get(
+                llvm::ConstantDataArray::get(llvmContext, pairNumbers))}));
+        named->addOperand(llvm::MDTuple::get(llvmContext, pairNodes));
+      }
+    }
+  // LLVM's nameless functions (MergeFunctions leaves one when it merges two
+  // interposable functions), which an MLIR symbol cannot be, carry the
+  // import's prefix for nameless globals: with movedPassTranslation they are
+  // written nameless.
+  // Only a local definition: one another module of a split library refers to
+  // is external there, and keeps its name to link by.
+  if (movedPassTranslation)
+    for (auto function : getModuleBody(module).getOps<LLVMFuncOp>())
+      if (function.getName().starts_with("mlir.llvm.nameless_global"))
+        if (llvm::Function *llvmFunc =
+                translator.lookupFunction(function.getName());
+            llvmFunc && llvmFunc->hasLocalLinkage())
+          llvmFunc->setName("");
+  // A variable a pass made that LLVM's pass leaves nameless (the vtable with
+  // the bytes of WholeProgramDevirt's virtual constant propagation) carries
+  // a prefix of its own: the import's nameless variables keep their names.
+  if (movedPassTranslation)
+    for (auto global : getModuleBody(module).getOps<GlobalOp>())
+      if (global.getSymName().starts_with("mlir.llvm.nameless_variable"))
+        if (llvm::GlobalValue *gv = translator.lookupGlobal(global);
+            gv && gv->hasLocalLinkage())
+          gv->setName("");
+
   if (!disableVerification &&
       llvm::verifyModule(*translator.llvmModule, &llvm::errs()))
     return nullptr;
 
+  if (useListOrders)
+    *useListOrders = std::move(translator.useListOrders);
+  if (recordODRMembers)
+    module->setAttr("llvm.di_odr_members",
+                    ArrayAttr::get(module->getContext(), odrMembersMade));
   return std::move(translator.llvmModule);
 }

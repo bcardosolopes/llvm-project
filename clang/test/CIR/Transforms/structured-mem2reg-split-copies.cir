@@ -1,0 +1,97 @@
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir.func( \
+// RUN:   cir-structured-mem2reg{split-copies=true}))' -o - | FileCheck %s
+
+// `split-copies` cases CIRGen does not make from C++ in a test: a volatile
+// copy, and a source inside the local itself.
+
+!s64i = !cir.int<s, 64>
+!rec_P = !cir.record<struct "P" {!s64i, !s64i}>
+!rec_W = !cir.record<struct "W" {!rec_P, !rec_P}>
+!s7i = !cir.int<s, 7>
+!u8i = !cir.int<u, 8>
+!s16i = !cir.int<s, 16>
+!s32i = !cir.int<s, 32>
+!rec_N = !cir.record<struct "N" {!s7i, !u8i, !s16i, !s32i}>
+!rec_B = !cir.record<struct "B" {!cir.bool, !u8i, !s16i, !s32i}>
+module attributes {cir.triple = "aarch64-unknown-linux-android26",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @use(!cir.ptr<!rec_P>)
+  cir.func private @useN(!cir.ptr<!rec_N>)
+  cir.func private @useB(!cir.ptr<!rec_B>)
+
+  // The positive control: member loads from the argument, stores into the
+  // local, and the call keeps the local.
+  // CHECK-LABEL: cir.func @control(
+  // CHECK-NOT: cir.copy
+  // CHECK: %[[A:.*]] = cir.get_member %arg0[0] {name = ""}
+  // CHECK-NEXT: %[[AV:.*]] = cir.load align(8) %[[A]] : !cir.ptr<!s64i>, !s64i
+  // CHECK: cir.call @use(%[[P:.*]])
+  cir.func @control(%arg0: !cir.ptr<!rec_P>) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 8 : i64}
+    cir.copy %arg0 to %0 {src_alignment = 8 : i64, dst_alignment = 8 : i64}
+        : !cir.ptr<!rec_P>
+    cir.call @use(%0) : (!cir.ptr<!rec_P>) -> ()
+    cir.return
+  }
+
+  // The local's address goes to no call: the copy stays (`forward-copies`
+  // is the tool for a local only loaded).
+  // CHECK-LABEL: cir.func @noCall(
+  // CHECK: cir.copy %arg0 to
+  cir.func @noCall(%arg0: !cir.ptr<!rec_P>) -> !s64i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 8 : i64}
+    cir.copy %arg0 to %0 : !cir.ptr<!rec_P>
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_P> -> !cir.ptr<!s64i>
+    %2 = cir.load align(8) %1 : !cir.ptr<!s64i>, !s64i
+    cir.return %2 : !s64i
+  }
+
+  // A member whose width does not fill its storage (7 bits in a byte): its
+  // load would drop the padding bit, so the copy stays (the members must
+  // cover every byte, and this one leaves a bit).
+  // CHECK-LABEL: cir.func @narrowInt(
+  // CHECK: cir.copy %arg0 to
+  cir.func @narrowInt(%arg0: !cir.ptr<!rec_N>) {
+    %0 = cir.alloca !rec_N, !cir.ptr<!rec_N>, ["n"] {alignment = 4 : i64}
+    cir.copy %arg0 to %0 : !cir.ptr<!rec_N>
+    cir.call @useN(%0) : (!cir.ptr<!rec_N>) -> ()
+    cir.return
+  }
+
+  // A `bool` member moves as its byte.
+  // CHECK-LABEL: cir.func @boolByte(
+  // CHECK-NOT: cir.copy
+  // CHECK: %[[P:.*]] = cir.cast bitcast %{{.*}} : !cir.ptr<!cir.bool> -> !cir.ptr<!u8i>
+  // CHECK-NEXT: %[[V:.*]] = cir.load align(4) %[[P]] : !cir.ptr<!u8i>, !u8i
+  // CHECK: %[[Q:.*]] = cir.cast bitcast %{{.*}} : !cir.ptr<!cir.bool> -> !cir.ptr<!u8i>
+  // CHECK-NEXT: cir.store align(4) %[[V]], %[[Q]] : !u8i, !cir.ptr<!u8i>
+  cir.func @boolByte(%arg0: !cir.ptr<!rec_B>) {
+    %0 = cir.alloca !rec_B, !cir.ptr<!rec_B>, ["b"] {alignment = 4 : i64}
+    cir.copy %arg0 to %0 : !cir.ptr<!rec_B>
+    cir.call @useB(%0) : (!cir.ptr<!rec_B>) -> ()
+    cir.return
+  }
+
+  // A volatile copy stays.
+  // CHECK-LABEL: cir.func @volatileCopy(
+  // CHECK: cir.copy %arg0 to %{{.*}} volatile
+  cir.func @volatileCopy(%arg0: !cir.ptr<!rec_P>) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 8 : i64}
+    cir.copy %arg0 to %0 volatile : !cir.ptr<!rec_P>
+    cir.call @use(%0) : (!cir.ptr<!rec_P>) -> ()
+    cir.return
+  }
+
+  // The source is the local's other half, not an argument: the copy stays.
+  // CHECK-LABEL: cir.func @sourceInLocal(
+  // CHECK: cir.copy %[[B:[0-9]+]] to %[[A:[0-9]+]] :
+  cir.func @sourceInLocal(%arg0: !cir.ptr<!rec_W>) {
+    %0 = cir.alloca !rec_W, !cir.ptr<!rec_W>, ["w"] {alignment = 8 : i64}
+    cir.copy %arg0 to %0 : !cir.ptr<!rec_W>
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_W> -> !cir.ptr<!rec_P>
+    %2 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_W> -> !cir.ptr<!rec_P>
+    cir.copy %2 to %1 : !cir.ptr<!rec_P>
+    cir.call @use(%1) : (!cir.ptr<!rec_P>) -> ()
+    cir.return
+  }
+}

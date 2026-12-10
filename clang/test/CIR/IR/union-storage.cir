@@ -1,0 +1,24 @@
+// RUN: cir-opt %s -o - | FileCheck %s
+// RUN: cir-opt %s -o - | cir-opt -o - | FileCheck %s
+// RUN: cir-opt -emit-bytecode %s | cir-opt | FileCheck %s
+
+// A padded union whose storage member cannot be derived from the member sizes
+// carries the index of that member. Here the storage is the 24-byte member
+// (index 1), padded to 32 bytes because the first member is 16-byte aligned,
+// an alignment the CIR record type of that member does not carry.
+
+!s8i = !cir.int<s, 8>
+!void = !cir.void
+!u8i = !cir.int<u, 8>
+!rec_V3 = !cir.record<struct "V3" padded {!cir.float, !cir.float, !cir.float, !cir.array<!u8i x 4>}>
+!rec_Str = !cir.record<struct "Str" {!cir.ptr<!void>, !cir.ptr<!void>, !cir.ptr<!void>}>
+!rec_U = !cir.record<union "U" padded storage 1 {!rec_V3, !rec_Str, !s8i, !cir.array<!u8i x 8>}>
+!rec_P = !cir.record<union "P" padded {!s8i, !cir.array<!u8i x 3>}>
+
+module {
+  cir.global external @u = #cir.zero : !rec_U
+  cir.global external @p = #cir.zero : !rec_P
+}
+
+// CHECK-DAG: !cir.record<union "U" padded storage 1 {!rec_V3, !rec_Str, !s8i, !cir.array<!u8i x 8>}>
+// CHECK-DAG: !cir.record<union "P" padded {!s8i, !cir.array<!u8i x 3>}>

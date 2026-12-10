@@ -399,6 +399,10 @@ def Mem2Reg : Pass<"mem2reg"> {
     Option<"enableRegionSimplification", "region-simplify", "bool",
        /*default=*/"true",
        "Perform control flow optimizations to the region tree">,
+    Option<"followPromotableChains", "follow-promotable-chains", "bool",
+       /*default=*/"false",
+       "No effect: a store through a chain of PromotableOpInterface users "
+       "of the slot always counts as defining it; see tryToPromoteMemorySlots">,
   ];
 
   let statistics = [

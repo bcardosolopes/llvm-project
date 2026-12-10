@@ -1,0 +1,27 @@
+// RUN: rm -rf %t && split-file %s %t
+// RUN: cir-link %t/a.cir %t/b.cir -o %t/ab.cir
+// RUN: cir-opt %t/ab.cir | FileCheck %s
+// RUN: cir-link %t/b.cir %t/a.cir -o %t/ba.cir
+// RUN: cir-opt %t/ba.cir | FileCheck %s
+//
+// `cir.inlined_frames` says a pass before lowering inlined code that keeps
+// its callee's frame (cir-structured-inline's `slot-a` policy), so lowering
+// scopes those frames. The merged module keeps it when any input has it.
+
+// CHECK: module {{.*}}cir.inlined_frames
+
+//--- a.cir
+!s32i = !cir.int<s, 32>
+module attributes {cir.inlined_frames, cir.triple = "aarch64-unknown-linux-android26"} {
+  cir.func @a(%x: !s32i) -> !s32i {
+    cir.return %x : !s32i
+  }
+}
+
+//--- b.cir
+!s32i = !cir.int<s, 32>
+module attributes {cir.triple = "aarch64-unknown-linux-android26"} {
+  cir.func @b(%x: !s32i) -> !s32i {
+    cir.return %x : !s32i
+  }
+}

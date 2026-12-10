@@ -1,0 +1,104 @@
+// RUN: split-file %s %t
+// RUN: cir-opt %t/pos.cir --cir-function-attrs -o %t/pos.out.cir
+// RUN: FileCheck %s --input-file=%t/pos.out.cir --check-prefix=CIR
+// RUN: cir-translate --cir-to-llvmir %t/pos.out.cir -o %t/pos.out.ll
+// RUN: FileCheck %s --input-file=%t/pos.out.ll --check-prefix=LLVM
+// RUN: cir-opt %t/neg.cir --cir-function-attrs -o %t/neg.out.cir
+// RUN: FileCheck %s --input-file=%t/neg.out.cir --check-prefix=NEG
+// RUN: cir-opt %t/android.cir --cir-function-attrs -o %t/android.out.cir
+// RUN: FileCheck %s --input-file=%t/android.out.cir --check-prefix=ANDROID
+//
+// Verifies `FunctionAttrsPass` stamps `memory(read)` (`[1, 1, 1, 1]`),
+// `nothrow`, `willreturn`, `nofree`, `nosync`, `norecurse`, `nocallback`,
+// `cir.readonly`, and non-returned `cir.noescape` on locale-reading case
+// compare/search (`strcasestr`, `strcasecmp_l`, `strncasecmp_l`, plus GNU/glibc
+// wide-char `wcscasecmp*` and `isw*`/`tow*`) and `<ctype.h>` helpers (including
+// `_l` variants), while leaving Android Bionic wide-char ICU-initializing
+// helpers, `-fno-builtin-*`, NVPTX, and `strcasestr` arg 0 `noescape`
+// conservative.
+
+//--- pos.cir
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!u64i = !cir.int<u, 64>
+!void = !cir.void
+
+// CIR: #[[RD:.*]] = #cir<extra({memory = array<i32: 1, 1, 1, 1>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  // CIR: cir.func private @strcasestr(!cir.ptr<!s8i> {cir.readonly}, !cir.ptr<!s8i> {cir.noescape, cir.readonly}) -> !cir.ptr<!s8i> extra(#[[RD]])
+  cir.func private @strcasestr(!cir.ptr<!s8i>, !cir.ptr<!s8i>) -> !cir.ptr<!s8i>
+
+  // CIR: cir.func private @strcasecmp_l(!cir.ptr<!s8i> {cir.noescape, cir.readonly}, !cir.ptr<!s8i> {cir.noescape, cir.readonly}, !cir.ptr<!void> {cir.noescape, cir.readonly}) -> !s32i extra(#[[RD]])
+  cir.func private @strcasecmp_l(!cir.ptr<!s8i>, !cir.ptr<!s8i>, !cir.ptr<!void>) -> !s32i
+
+  // CIR: cir.func private @strncasecmp_l(!cir.ptr<!s8i> {cir.noescape, cir.readonly}, !cir.ptr<!s8i> {cir.noescape, cir.readonly}, !u64i, !cir.ptr<!void> {cir.noescape, cir.readonly}) -> !s32i extra(#[[RD]])
+  cir.func private @strncasecmp_l(!cir.ptr<!s8i>, !cir.ptr<!s8i>, !u64i, !cir.ptr<!void>) -> !s32i
+
+  // CIR: cir.func private @wcscasecmp(!cir.ptr<!s32i> {cir.noescape, cir.readonly}, !cir.ptr<!s32i> {cir.noescape, cir.readonly}) -> !s32i extra(#[[RD]])
+  cir.func private @wcscasecmp(!cir.ptr<!s32i>, !cir.ptr<!s32i>) -> !s32i
+
+  // CIR: cir.func private @wcsncasecmp(!cir.ptr<!s32i> {cir.noescape, cir.readonly}, !cir.ptr<!s32i> {cir.noescape, cir.readonly}, !u64i) -> !s32i extra(#[[RD]])
+  cir.func private @wcsncasecmp(!cir.ptr<!s32i>, !cir.ptr<!s32i>, !u64i) -> !s32i
+
+  // CIR: cir.func private @isalpha(!s32i) -> !s32i extra(#[[RD]])
+  cir.func private @isalpha(!s32i) -> !s32i
+
+  // CIR: cir.func private @tolower_l(!s32i, !cir.ptr<!void> {cir.noescape, cir.readonly}) -> !s32i extra(#[[RD]])
+  cir.func private @tolower_l(!s32i, !cir.ptr<!void>) -> !s32i
+
+  // CIR: cir.func private @iswspace(!u32i) -> !s32i extra(#[[RD]])
+  cir.func private @iswspace(!u32i) -> !s32i
+
+  // CIR: cir.func private @towupper_l(!u32i, !cir.ptr<!void> {cir.noescape, cir.readonly}) -> !u32i extra(#[[RD]])
+  cir.func private @towupper_l(!u32i, !cir.ptr<!void>) -> !u32i
+}
+
+// LLVM: declare {{.*}}ptr @strcasestr(ptr readonly, ptr readonly captures(none)) #[[ATTR:[0-9]+]]
+// LLVM: declare {{.*}}i32 @strcasecmp_l(ptr readonly captures(none), ptr readonly captures(none), ptr readonly captures(none)) #[[ATTR]]
+// LLVM: declare {{.*}}i32 @tolower_l(i32, ptr readonly captures(none)) #[[ATTR]]
+// LLVM: attributes #[[ATTR]] = { {{.*}}nofree {{.*}}norecurse {{.*}}nosync {{.*}}nounwind {{.*}}willreturn memory(read{{.*}}) }
+
+//--- neg.cir
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+#no_scs = #cir<extra({"no-builtin-strcasestr"})>
+
+module {
+  // `-fno-builtin-strcasestr` -> untouched.
+  // NEG: cir.func private @strcasestr(!cir.ptr<!s8i>, !cir.ptr<!s8i>) -> !cir.ptr<!s8i>{{$}}
+  cir.func private @strcasestr(!cir.ptr<!s8i>, !cir.ptr<!s8i>) -> !cir.ptr<!s8i>
+
+  // `wcscoll` is excluded (may allocate / set errno) -> untouched.
+  // NEG: cir.func private @wcscoll(!cir.ptr<!s32i>, !cir.ptr<!s32i>) -> !s32i{{$}}
+  cir.func private @wcscoll(!cir.ptr<!s32i>, !cir.ptr<!s32i>) -> !s32i
+
+  cir.func dso_local @disable_scs(%a: !cir.ptr<!s8i>, %b: !cir.ptr<!s8i>) -> !cir.ptr<!s8i> extra(#no_scs) {
+    %r = cir.call @strcasestr(%a, %b) : (!cir.ptr<!s8i>, !cir.ptr<!s8i>) -> !cir.ptr<!s8i>
+    cir.return %r : !cir.ptr<!s8i>
+  }
+}
+
+//--- android.cir
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!void = !cir.void
+
+// ANDROID: #[[ARD:.*]] = #cir<extra({memory = array<i32: 1, 1, 1, 1>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+
+module attributes {cir.triple = "aarch64-unknown-linux-android"} {
+  // Android Bionic wide-char helpers lazily initialize ICU -> MUST stay untouched!
+  // ANDROID: cir.func private @wcscasecmp(!cir.ptr<!s32i>, !cir.ptr<!s32i>) -> !s32i{{$}}
+  cir.func private @wcscasecmp(!cir.ptr<!s32i>, !cir.ptr<!s32i>) -> !s32i
+  // ANDROID: cir.func private @iswspace(!u32i) -> !s32i{{$}}
+  cir.func private @iswspace(!u32i) -> !s32i
+  // ANDROID: cir.func private @towupper_l(!u32i, !cir.ptr<!void>) -> !u32i{{$}}
+  cir.func private @towupper_l(!u32i, !cir.ptr<!void>) -> !u32i
+  // Byte-char `strcasestr` and `isalpha` remain pure read-only on Android!
+  // ANDROID: cir.func private @strcasestr(!cir.ptr<!s8i> {cir.readonly}, !cir.ptr<!s8i> {cir.noescape, cir.readonly}) -> !cir.ptr<!s8i> extra(#[[ARD]])
+  cir.func private @strcasestr(!cir.ptr<!s8i>, !cir.ptr<!s8i>) -> !cir.ptr<!s8i>
+  // ANDROID: cir.func private @isalpha(!s32i) -> !s32i extra(#[[ARD]])
+  cir.func private @isalpha(!s32i) -> !s32i
+}

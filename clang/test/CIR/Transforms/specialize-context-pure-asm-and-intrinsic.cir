@@ -1,0 +1,111 @@
+// RUN: cir-opt %s -cir-test-specialize-context="function=pure_ops param=0" \
+// RUN:   -o - | FileCheck %s --check-prefix=PURE
+// RUN: cir-opt %s -cir-test-specialize-context="function=side_effect_asm param=0" \
+// RUN:   -o - | FileCheck %s --check-prefix=SIDE
+// RUN: cir-opt %s -cir-test-specialize-context="function=ptr_asm param=0" \
+// RUN:   -o - | FileCheck %s --check-prefix=PTRASM
+// RUN: cir-opt %s -cir-test-specialize-context="function=fence_intr param=0" \
+// RUN:   -o - | FileCheck %s --check-prefix=FENCE
+// RUN: cir-opt %s -cir-test-specialize-context="function=ro_libc param=0" \
+// RUN:   -o - | FileCheck %s --check-prefix=ROLIBC
+// RUN: cir-opt %s -cir-test-specialize-context="function=strchr_mutate param=0" \
+// RUN:   -o - | FileCheck %s --check-prefix=STRCHRMUT
+// RUN: cir-opt %s -cir-test-specialize-context="function=nobuiltin_memcmp param=0" \
+// RUN:   -o - | FileCheck %s --check-prefix=NOBUILTIN
+//
+// Verifies `SpecializeContext::getWriters` ignores non-volatile non-pointer
+// `cir.asm {cir.asm_readnone}`, zero-memory non-sync LLVM intrinsics
+// (`ctpop`, `nvvm.read.ptx.sreg.tid.x`), and direct read-only libc calls
+// (`memcmp`, `strlen`, `strchr`), while still recording `side_effects`
+// `cir.asm`, pointer-operand `cir.asm`, memory-fence intrinsics, stores
+// through `strchr` return pointers, and `-fno-builtin-*` calls as writers.
+
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!u16i = !cir.int<u, 16>
+!u64i = !cir.int<u, 64>
+!f32 = !cir.float
+#no_mc = #cir<extra({"no-builtin-memcmp"})>
+
+module {
+  cir.func private @memcmp(!cir.ptr<!s8i>, !cir.ptr<!s8i>, !u64i) -> !s32i
+  cir.func private @strlen(!cir.ptr<!s8i>) -> !u64i
+  cir.func private @strchr(!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+  // PURE-LABEL: cir.func dso_local @pure_ops(
+  // PURE-NOT: cir.test.writer
+  // PURE: cir.return
+  cir.func dso_local @pure_ops(%p: !cir.ptr<!s32i>, %x: !s32i, %bf: !u16i) -> !s32i {
+    %v = cir.load %p : !cir.ptr<!s32i>, !s32i
+    %pop = cir.call_llvm_intrinsic "ctpop.i32" %x : (!s32i) -> !s32i
+    %tid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+    %f = cir.asm(x86_att, out = [], in = [%bf : !u16i], in_out = [],
+      {"{ cvt.f32.bf16 $0, $1;}\0A" "=f,h"}) {cir.asm_readnone} -> !f32
+    %sum = cir.binop(add, %v, %pop) : !s32i
+    %res = cir.binop(add, %sum, %tid) : !s32i
+    cir.return %res : !s32i
+  }
+
+  // SIDE-LABEL: cir.func dso_local @side_effect_asm(
+  // SIDE: cir.test.writer
+  // SIDE: cir.return
+  cir.func dso_local @side_effect_asm(%p: !cir.ptr<!s32i>, %x: !s32i) -> !s32i {
+    %v = cir.load %p : !cir.ptr<!s32i>, !s32i
+    %a = cir.asm(x86_att, out = [], in = [%x : !s32i], in_out = [],
+      {"bswapl $0" "=r,0"}) side_effects {cir.asm_readnone} -> !s32i
+    %res = cir.binop(add, %v, %a) : !s32i
+    cir.return %res : !s32i
+  }
+
+  // PTRASM-LABEL: cir.func dso_local @ptr_asm(
+  // PTRASM: cir.test.writer
+  // PTRASM: cir.return
+  cir.func dso_local @ptr_asm(%p: !cir.ptr<!s32i>) -> !s32i {
+    cir.asm(x86_att, out = [%p : !cir.ptr<!s32i>], in = [], in_out = [],
+      {"movl $$7, $0" "=*m"}) {cir.asm_readnone}
+    %v = cir.load %p : !cir.ptr<!s32i>, !s32i
+    cir.return %v : !s32i
+  }
+
+  // FENCE-LABEL: cir.func dso_local @fence_intr(
+  // FENCE: cir.call_llvm_intrinsic "x86.sse2.mfence"{{.*}}cir.test.writer
+  // FENCE: cir.return
+  cir.func dso_local @fence_intr(%p: !cir.ptr<!s32i>) -> !s32i {
+    cir.call_llvm_intrinsic "x86.sse2.mfence" : () -> ()
+    %v = cir.load %p : !cir.ptr<!s32i>, !s32i
+    cir.return %v : !s32i
+  }
+
+  // ROLIBC-LABEL: cir.func dso_local @ro_libc(
+  // ROLIBC-NOT: cir.test.writer
+  // ROLIBC: cir.return
+  cir.func dso_local @ro_libc(%p: !cir.ptr<!s8i>, %q: !cir.ptr<!s8i>) -> !s32i {
+    %n = cir.const #cir.int<4> : !u64i
+    %c = cir.call @memcmp(%p, %q, %n) : (!cir.ptr<!s8i>, !cir.ptr<!s8i>, !u64i) -> !s32i
+    %len = cir.call @strlen(%p) : (!cir.ptr<!s8i>) -> !u64i
+    %ch = cir.const #cir.int<58> : !s32i
+    %f = cir.call @strchr(%p, %ch) : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+    cir.return %c : !s32i
+  }
+
+  // STRCHRMUT-LABEL: cir.func dso_local @strchr_mutate(
+  // STRCHRMUT-NOT: cir.call @strchr{{.*}}cir.test.writer
+  // STRCHRMUT: cir.store{{.*}}cir.test.writer
+  // STRCHRMUT: cir.return
+  cir.func dso_local @strchr_mutate(%p: !cir.ptr<!s8i>) -> !s8i {
+    %ch = cir.const #cir.int<58> : !s32i
+    %f = cir.call @strchr(%p, %ch) : (!cir.ptr<!s8i>, !s32i) -> !cir.ptr<!s8i>
+    %x = cir.const #cir.int<88> : !s8i
+    cir.store %x, %f : !s8i, !cir.ptr<!s8i>
+    %v = cir.load %p : !cir.ptr<!s8i>, !s8i
+    cir.return %v : !s8i
+  }
+
+  // NOBUILTIN-LABEL: cir.func dso_local @nobuiltin_memcmp(
+  // NOBUILTIN: cir.call @memcmp{{.*}}cir.test.writer
+  // NOBUILTIN: cir.return
+  cir.func dso_local @nobuiltin_memcmp(%p: !cir.ptr<!s8i>, %q: !cir.ptr<!s8i>) -> !s32i extra(#no_mc) {
+    %n = cir.const #cir.int<4> : !u64i
+    %c = cir.call @memcmp(%p, %q, %n) : (!cir.ptr<!s8i>, !cir.ptr<!s8i>, !u64i) -> !s32i
+    cir.return %c : !s32i
+  }
+}

@@ -1,0 +1,172 @@
+// cir-global-opt's alias rules on shapes the C and C++ tests do not reach:
+// comdats, used lists, the constructor list, debug-only addresses, and the
+// references and types the pass leaves alone. LLVM's lines are cited in
+// GlobalOptAliases.cpp.
+//
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir-global-opt{rules=none aliases=true canonicalize-aliases=true})' -o - | FileCheck %s
+// RUN: cir-opt %s --cir-global-opt -o - | FileCheck %s --check-prefix=OFF
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir-global-opt{rules=none aliases=true canonicalize-aliases=true})' \
+// RUN:   --mlir-pass-statistics -o /dev/null 2>&1 | FileCheck %s --check-prefix=STATS
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!rec_Pair = !cir.record<struct "Pair" {!s32i, !s32i}>
+module attributes {
+  cir.llvm_used = [@zz_fn, @aa_fn],
+  cir.llvm_compiler_used = [@aa_fn, @u_alias, @mm_fn],
+  cir.global_ctors = [#cir.global_ctor<"ct_alias", 65535>]
+} {
+  // The constructor list names the object of a local alias (see ct_alias
+  // below). An entry of @llvm.used leaves @llvm.compiler.used, and each used
+  // list is sorted by name (syncVariablesAndSets).
+  // CHECK: module attributes {cir.global_ctors = [#cir.global_ctor<"ct_target", 65535>], cir.llvm_compiler_used = [@mm_fn, @u_alias], cir.llvm_used = [@aa_fn, @zz_fn]}
+  // OFF: module attributes {cir.global_ctors = [#cir.global_ctor<"ct_alias", 65535>], cir.llvm_compiler_used = [@aa_fn, @u_alias, @mm_fn], cir.llvm_used = [@zz_fn, @aa_fn]}
+  cir.func @zz_fn() {
+    cir.return
+  }
+  cir.func @aa_fn() {
+    cir.return
+  }
+  cir.func @mm_fn() {
+    cir.return
+  }
+
+  // A local alias that only a used list names: its local object takes its
+  // name and linkage (the rename case).
+  // CHECK: cir.func internal private @u_alias() {
+  // CHECK-NOT: @u_target
+  cir.func internal private @u_target() {
+    cir.return
+  }
+  cir.func internal private @u_alias() alias(@u_target)
+
+  // The constructor list names the object; the local alias goes.
+  // CHECK-NOT: @ct_alias
+  cir.func internal private @ct_target() {
+    cir.return
+  }
+  cir.func internal private @ct_alias() alias(@ct_target)
+
+  // A linkonce_odr alias in its object's comdat stays: the alias is a use of
+  // the object, which keeps the comdat (deleteIfDead). Without a comdat it
+  // goes, and a local alias goes whatever its comdat.
+  // CHECK: cir.func comdat linkonce_odr @lo_target()
+  // CHECK: cir.func linkonce_odr @lo_alias() alias(@lo_target)
+  // CHECK-NOT: @lc_alias
+  // CHECK-NOT: @lo2_alias
+  cir.func comdat linkonce_odr @lo_target() {
+    cir.return
+  }
+  cir.func linkonce_odr @lo_alias() alias(@lo_target)
+  cir.func internal private @lc_alias() alias(@lo_target)
+  cir.func linkonce_odr @lo2_target() {
+    cir.return
+  }
+  cir.func linkonce_odr @lo2_alias() alias(@lo2_target)
+
+  // A module-local alias of a local object in a comdat that other units may
+  // reference: the object takes the alias's name, linkage, visibility and
+  // dso_local, and keeps its comdat under its old name.
+  // CHECK: cir.func comdat hidden dso_local @rc_alias()
+  // CHECK-SAME: comdat_name = "rc_target"
+  cir.func comdat internal private @rc_target() {
+    cir.return
+  }
+  cir.func hidden dso_local @rc_alias() alias(@rc_target)
+
+  // An address that only a debug op uses is not a use: the dead alias goes
+  // and the debug value loses it.
+  // CHECK-NOT: @dg_alias
+  // CHECK-LABEL: cir.func @dg_user()
+  // CHECK-NOT: cir.get_global
+  // CHECK: cir.debug.value %{{.*}} {varInfo = "f"}
+  cir.func internal private @dg_target() {
+    cir.return
+  }
+  cir.func internal private @dg_alias() alias(@dg_target)
+  cir.func @dg_user() {
+    %0 = cir.get_global @dg_alias : !cir.ptr<!cir.func<()>>
+    cir.debug.value %0 {varInfo = "f"} : !cir.ptr<!cir.func<()>>
+    cir.return
+  }
+
+  // A reference the pass does not rewrite keeps the alias, and its call.
+  // CHECK-LABEL: cir.func @uk_user()
+  // CHECK: cir.call @uk_alias()
+  cir.func hidden dso_local @uk_target() {
+    cir.return
+  }
+  cir.func hidden dso_local @uk_alias() alias(@uk_target)
+  cir.func @uk_user() attributes {test.ref = #cir.structor_dedup<@uk_alias>} {
+    cir.call @uk_alias() : () -> ()
+    cir.return
+  }
+
+  // A call whose arguments would need more than a pointer bitcast, and a
+  // view that indexes into the alias's type, keep their aliases.
+  // CHECK-LABEL: cir.func @tm_user(
+  // CHECK: cir.call @tm_alias(
+  cir.func hidden dso_local @tm_target(%arg0: !s32i) {
+    cir.return
+  }
+  cir.func hidden dso_local @tm_alias(!s64i) alias(@tm_target)
+  cir.func @tm_user(%arg0: !s64i) {
+    cir.call @tm_alias(%arg0) : (!s64i) -> ()
+    cir.return
+  }
+  // CHECK: cir.global external @iv_user = #cir.global_view<@iv_alias, [1 : i32]>
+  cir.global hidden external dso_local @iv_target = #cir.zero : !cir.array<!s32i x 4>
+  cir.alias external dso_local @iv_alias = @iv_target : !rec_Pair {global_visibility = #cir<visibility hidden>}
+  cir.global external @iv_user = #cir.global_view<@iv_alias, [1 : i32]> : !cir.ptr<!s32i>
+
+  // A call keeps its calling convention: the alias of a function with
+  // another one keeps its call.
+  // CHECK-LABEL: cir.func @cc_user()
+  // CHECK: cir.call @cc_alias()
+  cir.func hidden dso_local @cc_target() cc(preserve_most) {
+    cir.return
+  }
+  cir.func hidden dso_local @cc_alias() alias(@cc_target)
+  cir.func @cc_user() {
+    cir.call @cc_alias() : () -> ()
+    cir.return
+  }
+
+  // A linkonce_odr or weak_odr alias may give way to another unit's equal
+  // definition at link time: its uses keep naming it (hasUsesToReplace).
+  // CHECK-LABEL: cir.func @wo_user()
+  // CHECK: cir.call @wo_alias()
+  cir.func hidden dso_local @wo_target() {
+    cir.return
+  }
+  cir.func linkonce_odr hidden dso_local @wo_alias() alias(@wo_target)
+  cir.func @wo_user() {
+    cir.call @wo_alias() : () -> ()
+    cir.return
+  }
+
+  // A hidden alias is implicitly dso_local, and so is the object that takes
+  // its name (setVisibility).
+  // CHECK: cir.func hidden dso_local @rn_alias() {
+  cir.func internal private @rn_target() {
+    cir.return
+  }
+  cir.func hidden @rn_alias() alias(@rn_target)
+
+  // A chain through an alias other units may replace: only the canonical
+  // form changes (CanonicalizeAliasesPass).
+  // CHECK: cir.func @k_mid() alias(@k_base)
+  // CHECK: cir.func hidden dso_local @k_top() alias(@k_base)
+  // OFF: cir.func hidden dso_local @k_top() alias(@k_mid)
+  cir.func @k_base() {
+    cir.return
+  }
+  cir.func @k_mid() alias(@k_base)
+  cir.func hidden dso_local @k_top() alias(@k_mid)
+}
+
+// STATS-DAG: 1 aliases-canonicalized
+// STATS-DAG: 3 aliases-kept-type
+// STATS-DAG: 1 aliases-kept-unknown-use
+// STATS-DAG: 7 aliases-removed
+// STATS-DAG: 4 aliases-resolved

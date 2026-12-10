@@ -26,6 +26,7 @@
 #include "clang/AST/StmtCXX.h"
 #include "clang/Basic/CodeGenOptions.h"
 #include "clang/CodeGen/CGFunctionInfo.h"
+#include "clang/CodeGen/LocalDtorVPtrResets.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/Support/SaveAndRestore.h"
@@ -1637,7 +1638,16 @@ void CodeGenFunction::EmitDestructorBody(FunctionArgList &Args) {
       if (CGM.getCodeGenOpts().StrictVTablePointers &&
           CGM.getCodeGenOpts().OptimizationLevel > 0)
         CXXThisValue = Builder.CreateLaunderInvariantGroup(LoadCXXThis());
-      InitializeVTablePointers(Dtor->getParent());
+      const CXXRecordDecl *ClassDecl = Dtor->getParent();
+      llvm::SaveAndRestore ResetClass(
+          LocalDtorVPtrResetClass,
+          skipLocalDtorVPtrResets() && CurFn->hasLocalLinkage() &&
+                  !CGM.getCodeGenOpts().PointerAuth.CXXVTablePointers &&
+                  LocalDtorVPtrResetTracker::isCandidate(getContext(),
+                                                         ClassDecl)
+              ? ClassDecl
+              : nullptr);
+      InitializeVTablePointers(ClassDecl);
     }
 
     if (isTryBody)
@@ -2770,6 +2780,8 @@ void CodeGenFunction::InitializeVTablePointer(const VPtr &Vptr) {
   if (CGM.getCodeGenOpts().OptimizationLevel > 0 &&
       CGM.getCodeGenOpts().StrictVTablePointers)
     CGM.DecorateInstructionWithInvariantGroup(Store, Vptr.VTableClass);
+  if (LocalDtorVPtrResetClass && Vptr.VTableClass == LocalDtorVPtrResetClass)
+    CGM.addLocalDtorVPtrReset(Store, LocalDtorVPtrResetClass);
 }
 
 CodeGenFunction::VPtrsVector
@@ -2938,7 +2950,10 @@ void CodeGenFunction::EmitTypeMetadataCodeForVCall(const CXXRecordDecl *RD,
   // ShouldEmitDevirtualizationMD) to encapsulate the details of the different
   // types of devirtualization.
   else if ((CGM.getCodeGenOpts().WholeProgramVTables &&
-            !CGM.AlwaysHasLTOVisibilityPublic(RD)) ||
+            // Don't insert type tests if we are forcing public visibility,
+            // unless every call must keep its test.
+            (!CGM.AlwaysHasLTOVisibilityPublic(RD) ||
+             CGM.shouldTestAllVirtualCalls())) ||
            CGM.getCodeGenOpts().DevirtualizeSpeculatively) {
     CanQualType Ty = CGM.getContext().getCanonicalTagType(RD);
     llvm::Metadata *MD = CGM.CreateMetadataIdentifierForType(Ty);

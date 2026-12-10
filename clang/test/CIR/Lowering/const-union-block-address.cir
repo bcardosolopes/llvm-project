@@ -1,0 +1,32 @@
+// RUN: cir-translate -cir-to-llvmir --target aarch64-unknown-linux-android29 --disable-cc-lowering -o - %s | FileCheck %s
+
+// A label whose address only a union constant holds is still a target of
+// the function's indirect branch. The source is
+//   int f() { static union T { void *p; long l; } t = {.p = &&L1};
+//             goto *t.p; L1: return 1; }
+// with the initializer CIRGen gives `t` once it emits #cir.const_union.
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!void = !cir.void
+!rec_T = !cir.record<union "T" {!cir.ptr<!void>, !s64i}>
+
+module attributes {cir.lang = #cir.lang<cxx>} {
+  // CHECK: @t = internal global { ptr } { ptr blockaddress(@f, %[[#L1:]]) }, align 8
+  cir.global "private" internal dso_local @t = #cir.const_union<0 = #cir.block_addr<<@f, "L1">> : !cir.ptr<!void>> : !rec_T {alignment = 8 : i64}
+
+  // CHECK: define {{.*}} @f()
+  // CHECK: indirectbr ptr %{{.*}}, [label %[[#L1]]]
+  cir.func @f() -> !s32i {
+    %0 = cir.get_global @t : !cir.ptr<!rec_T>
+    %1 = cir.get_member %0[0] {name = "p"} : !cir.ptr<!rec_T> -> !cir.ptr<!cir.ptr<!void>>
+    %2 = cir.load %1 : !cir.ptr<!cir.ptr<!void>>, !cir.ptr<!void>
+    cir.indirect_goto %2 : !cir.ptr<!void>
+  ^bb1(%3: !cir.ptr<!void>):
+    cir.indirect_br %3 : !cir.ptr<!void>, []
+  ^bb2:
+    cir.label "L1"
+    %4 = cir.const #cir.int<1> : !s32i
+    cir.return %4 : !s32i
+  }
+}

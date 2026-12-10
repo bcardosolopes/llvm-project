@@ -1,0 +1,92 @@
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir.func( \
+// RUN:   cir-structured-mem2reg{forward-members=true forward-copies=true}))' \
+// RUN:   -o - | FileCheck %s
+
+// `forward-copies` cases CIRGen does not make from C++ in a test: a
+// volatile copy, a copy inside a `cir.if`, a copy inside a `cir.scope`, and
+// a local that a copy reads.
+
+!s64i = !cir.int<s, 64>
+!rec_D = !cir.record<struct "D" {!s64i}>
+module attributes {cir.triple = "aarch64-unknown-linux-android26",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @sink(!s64i) -> !s64i
+
+  // A volatile copy is not forwarded, and the local stays.
+  // CHECK-LABEL: cir.func @volatileCopy(
+  // CHECK: cir.copy %arg0 to %0 volatile
+  // CHECK: %[[V:.*]] = cir.load align(8)
+  // CHECK: cir.call @sink(%[[V]])
+  cir.func @volatileCopy(%arg0: !cir.ptr<!rec_D>) -> !s64i {
+    %0 = cir.alloca !rec_D, !cir.ptr<!rec_D>, ["d"] {alignment = 8 : i64}
+    cir.copy %arg0 to %0 volatile : !cir.ptr<!rec_D>
+    %1 = cir.get_member %0[0] {name = "rep"}
+        : !cir.ptr<!rec_D> -> !cir.ptr<!s64i>
+    %2 = cir.load align(8) %1 : !cir.ptr<!s64i>, !s64i
+    %3 = cir.call @sink(%2) : (!s64i) -> !s64i
+    cir.return %3 : !s64i
+  }
+
+  // A copy under a condition does not reach the load on every path: no
+  // forwarding, and no load of the source is left behind.
+  // CHECK-LABEL: cir.func @copyInIf(
+  // CHECK: cir.if %arg1 {
+  // CHECK-NEXT: cir.copy %arg0 to %0
+  // CHECK-NEXT: }
+  // CHECK-NOT: cir.get_member %arg0
+  // CHECK: %[[V:.*]] = cir.load align(8)
+  // CHECK: cir.call @sink(%[[V]])
+  cir.func @copyInIf(%arg0: !cir.ptr<!rec_D>, %arg1: !cir.bool) -> !s64i {
+    %0 = cir.alloca !rec_D, !cir.ptr<!rec_D>, ["d"] {alignment = 8 : i64}
+    cir.if %arg1 {
+      cir.copy %arg0 to %0 : !cir.ptr<!rec_D>
+    }
+    %1 = cir.get_member %0[0] {name = "rep"}
+        : !cir.ptr<!rec_D> -> !cir.ptr<!s64i>
+    %2 = cir.load align(8) %1 : !cir.ptr<!s64i>, !s64i
+    %3 = cir.call @sink(%2) : (!s64i) -> !s64i
+    cir.return %3 : !s64i
+  }
+
+  // A copy inside a `cir.scope`: the value is loaded there and leaves the
+  // scope as a new result; the local goes.
+  // CHECK-LABEL: cir.func @copyInScope(
+  // CHECK: %[[R:.*]] = cir.scope {
+  // CHECK: %[[M:.*]] = cir.get_member %arg0[0] {name = "rep"}
+  // CHECK-NEXT: %[[V:.*]] = cir.load align(8) %[[M]]
+  // CHECK: cir.yield %[[V]] : !s64i
+  // CHECK-NEXT: } : !s64i
+  // CHECK-NOT: cir.alloca
+  // CHECK: cir.call @sink(%[[R]])
+  cir.func @copyInScope(%arg0: !cir.ptr<!rec_D>) -> !s64i {
+    %0 = cir.alloca !rec_D, !cir.ptr<!rec_D>, ["d"] {alignment = 8 : i64}
+    cir.scope {
+      cir.copy %arg0 to %0 {src_alignment = 8 : i64} : !cir.ptr<!rec_D>
+    }
+    %1 = cir.get_member %0[0] {name = "rep"}
+        : !cir.ptr<!rec_D> -> !cir.ptr<!s64i>
+    %2 = cir.load align(8) %1 : !cir.ptr<!s64i>, !s64i
+    %3 = cir.call @sink(%2) : (!s64i) -> !s64i
+    cir.return %3 : !s64i
+  }
+
+  // A copy out of the local reads it: the load is forwarded, the local
+  // stays. The source's alignment, 4, is the forwarded load's.
+  // CHECK-LABEL: cir.func @copiedOut(
+  // CHECK: cir.copy %arg0 to %0
+  // CHECK-NEXT: %[[M:.*]] = cir.get_member %arg0[0] {name = "rep"}
+  // CHECK-NEXT: %[[V:.*]] = cir.load align(4) %[[M]]
+  // CHECK: cir.copy %0 to %arg1
+  // CHECK: cir.call @sink(%[[V]])
+  cir.func @copiedOut(%arg0: !cir.ptr<!rec_D>, %arg1: !cir.ptr<!rec_D>)
+      -> !s64i {
+    %0 = cir.alloca !rec_D, !cir.ptr<!rec_D>, ["d"] {alignment = 8 : i64}
+    cir.copy %arg0 to %0 {src_alignment = 4 : i64} : !cir.ptr<!rec_D>
+    %1 = cir.get_member %0[0] {name = "rep"}
+        : !cir.ptr<!rec_D> -> !cir.ptr<!s64i>
+    %2 = cir.load align(8) %1 : !cir.ptr<!s64i>, !s64i
+    cir.copy %0 to %arg1 : !cir.ptr<!rec_D>
+    %3 = cir.call @sink(%2) : (!s64i) -> !s64i
+    cir.return %3 : !s64i
+  }
+}

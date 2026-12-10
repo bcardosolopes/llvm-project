@@ -1,0 +1,28 @@
+// RUN: cir-opt %s -cir-call-conv-lowering -o - | FileCheck %s
+
+// A coerced argument with no address to copy from (here a member taken out
+// of a loaded record) is stored to a temporary of its own type and copied
+// into a temporary of the coerced type. CallConvLowering zeroes the coerced
+// temporary first, as it does when it copies from an address.
+
+!u16i = !cir.int<u, 16>
+!rec_Half = !cir.record<struct "Half" {!u16i}>
+!rec_P = !cir.record<struct "P" {!rec_Half, !rec_Half}>
+module attributes {cir.triple = "armv7-none-linux-androideabi29",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @f(!rec_Half)
+
+  // CHECK-LABEL: cir.func @fromMember(
+  // CHECK: %[[T:.*]] = cir.alloca !cir.array<!u32i x 1>, {{.*}} ["tmp"]
+  // CHECK: cir.store {{.*}} : !rec_Half, !cir.ptr<!rec_Half>
+  // CHECK: %[[Z:.*]] = cir.const #cir.zero : !cir.array<!u32i x 1>
+  // CHECK-NEXT: cir.store {{.*}}%[[Z]], %[[T]]
+  // CHECK: cir.libc.memcpy
+  // CHECK: cir.call @f(
+  cir.func @fromMember(%arg0: !cir.ptr<!rec_P>) {
+    %0 = cir.load align(2) %arg0 : !cir.ptr<!rec_P>, !rec_P
+    %1 = cir.extract_member %0[1] : !rec_P -> !rec_Half
+    cir.call @f(%1) : (!rec_Half) -> ()
+    cir.return
+  }
+}

@@ -7,6 +7,7 @@ set(LLVM_OPTIONAL_SOURCES
   DataLayoutImporter.cpp
   DebugTranslation.cpp
   DebugImporter.cpp
+  DebugInfoImport.cpp
   LoopAnnotationImporter.cpp
   LoopAnnotationTranslation.cpp
   LLVMImportInterface.cpp
@@ -32,6 +33,7 @@ add_mlir_translation_library(MLIRTargetLLVMIRExport
 
   LINK_COMPONENTS
   Analysis
+  BitWriter
   Core
   FrontendOpenMP
   TransformUtils
@@ -68,6 +70,7 @@ add_mlir_translation_library(MLIRToLLVMIRTranslationRegistration
 add_mlir_translation_library(MLIRTargetLLVMIRImport
   DataLayoutImporter.cpp
   DebugImporter.cpp
+  DebugInfoImport.cpp
   LoopAnnotationImporter.cpp
   ModuleImport.cpp
   LLVMImportInterface.cpp

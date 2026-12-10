@@ -1,0 +1,33 @@
+// RUN: cir-opt %s -cir-to-mlir -o - | FileCheck %s
+//
+// Lowering through MLIR keeps the results of `cir.if` and `cir.scope`.
+
+!s32i = !cir.int<s, 32>
+module {
+  // CHECK-LABEL: func.func @if_results(
+  // CHECK:         %[[R:.*]] = scf.if %arg0 -> (i32) {
+  // CHECK-NEXT:      scf.yield %arg1 : i32
+  // CHECK-NEXT:    } else {
+  // CHECK-NEXT:      scf.yield %arg2 : i32
+  // CHECK-NEXT:    }
+  // CHECK-NEXT:    return %[[R]] : i32
+  cir.func @if_results(%c: !cir.bool, %a: !s32i, %b: !s32i) -> !s32i {
+    %r = cir.if %c -> !s32i {
+      cir.yield %a : !s32i
+    } else {
+      cir.yield %b : !s32i
+    }
+    cir.return %r : !s32i
+  }
+
+  // CHECK-LABEL: func.func @empty_scope(
+  // CHECK-NEXT:    %[[S:.*]] = arith.subi %arg0, %arg1 : i32
+  // CHECK-NEXT:    return %[[S]] : i32
+  cir.func @empty_scope(%a: !s32i, %b: !s32i) -> !s32i {
+    %r:2 = cir.scope {
+      cir.yield %a, %b : !s32i, !s32i
+    } : !s32i, !s32i
+    %s = cir.binop(sub, %r#0, %r#1) : !s32i
+    cir.return %s : !s32i
+  }
+}

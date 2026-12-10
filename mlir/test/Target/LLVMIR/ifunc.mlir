@@ -68,3 +68,25 @@ llvm.func @resolver() -> !llvm.ptr {
   %1 = llvm.inttoptr %0 : i64 to !llvm.ptr
   llvm.return %1 : !llvm.ptr
 }
+
+// -----
+
+// A global or alias body may take an ifunc's address: the ifunc exists before
+// either body is translated.
+// CHECK-DAG: @fp = global ptr @ifunc
+// CHECK-DAG: @alias_of_ifunc = alias float (i64), ptr @ifunc
+// CHECK-DAG: @ifunc = ifunc float (i64), ptr @resolver
+llvm.mlir.global external @fp() : !llvm.ptr {
+  %0 = llvm.mlir.addressof @ifunc : !llvm.ptr
+  llvm.return %0 : !llvm.ptr
+}
+llvm.mlir.alias external @alias_of_ifunc : !llvm.func<f32 (i64)> {
+  %0 = llvm.mlir.addressof @ifunc : !llvm.ptr
+  llvm.return %0 : !llvm.ptr
+}
+llvm.mlir.ifunc external @ifunc : !llvm.func<f32 (i64)>, !llvm.ptr @resolver
+llvm.func @resolver() -> !llvm.ptr {
+  %0 = llvm.mlir.constant(333 : i64) : i64
+  %1 = llvm.inttoptr %0 : i64 to !llvm.ptr
+  llvm.return %1 : !llvm.ptr
+}

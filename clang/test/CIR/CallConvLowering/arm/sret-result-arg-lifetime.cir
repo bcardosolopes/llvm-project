@@ -1,0 +1,24 @@
+// RUN: cir-translate --cir-to-llvmir %s -o - | FileCheck %s
+//
+// On armv7 a record over 64 bytes is returned through memory and passed
+// `byval`: the argument temporary's lifetime starts before the first call
+// writes into it.
+
+!s32i = !cir.int<s, 32>
+!rec_Huge = !cir.record<struct "Huge" {!cir.array<!s32i x 18>}>
+module attributes {cir.triple = "armv7-none-linux-androideabi29", cir.opt_info = #cir.opt_info<level = 2, size = 0>, cir.lang = #cir.lang<c>, cir.stage = "cir-prepare"} {
+  cir.func private @cons(!rec_Huge)
+  cir.func private @prod() -> !rec_Huge
+
+  // CHECK-LABEL: define void @f()
+  // CHECK:         %[[T:.*]] = alloca %struct.Huge
+  // CHECK-NEXT:    call void @llvm.lifetime.start.p0(ptr %[[T]])
+  // CHECK-NEXT:    call void @prod(ptr {{.*}}sret(%struct.Huge) {{.*}}%[[T]])
+  // CHECK-NEXT:    call void @cons(ptr {{.*}}byval(%struct.Huge) {{.*}}%[[T]])
+  // CHECK-NEXT:    call void @llvm.lifetime.end.p0(ptr %[[T]])
+  cir.func @f() {
+    %0 = cir.call @prod() : () -> !rec_Huge
+    cir.call @cons(%0) : (!rec_Huge) -> ()
+    cir.return
+  }
+}

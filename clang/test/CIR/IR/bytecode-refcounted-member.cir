@@ -1,0 +1,46 @@
+// RUN: cir-opt %s -o %t.text
+// RUN: cir-opt %s --emit-bytecode -o %t.bc
+// RUN: cir-opt %t.bc -o %t.roundtrip
+// RUN: diff %t.text %t.roundtrip
+// RUN: FileCheck --input-file=%t.roundtrip %s
+// RUN: FileCheck --input-file=%t.bc %s --check-prefix=NATIVE
+
+// cir.refcounted_member reaches cir-link inside fat objects, which carry CIR as
+// bytecode, so it needs an encoding of its own. The round trip alone proves
+// nothing: the fallback embeds the attribute's printed form and round-trips
+// too. Encoded, the blob holds the attribute name (the dictionary key) but
+// never the printed value.
+//
+// NATIVE-NOT: refcounted_member<
+
+!s32i = !cir.int<s, 32>
+!rec_P = !cir.record<struct "P" {!s32i}>
+
+module {
+  // CHECK: @copy({{.*}}) special_member<#cir.cxx_ctor<!rec_P, copy, complete>> attributes {cir.refcounted_member = #cir.refcounted_member<shared_ptr, copy, census = std>}
+  cir.func private @copy(!cir.ptr<!rec_P>, !cir.ptr<!rec_P>) special_member<#cir.cxx_ctor<!rec_P, copy, complete>> attributes {cir.refcounted_member = #cir.refcounted_member<shared_ptr, copy, census = std>}
+  // CHECK: @move({{.*}}) attributes {cir.refcounted_member = #cir.refcounted_member<intrusive_ref_cnt_ptr, move>}
+  cir.func private @move(!cir.ptr<!rec_P>, !cir.ptr<!rec_P>) attributes {cir.refcounted_member = #cir.refcounted_member<intrusive_ref_cnt_ptr, move>}
+  // CHECK: @destroy({{.*}}) attributes {cir.refcounted_member = #cir.refcounted_member<scoped_refptr, destroy>}
+  cir.func private @destroy(!cir.ptr<!rec_P>) attributes {cir.refcounted_member = #cir.refcounted_member<scoped_refptr, destroy>}
+  // CHECK: @observe({{.*}}) -> !s32i attributes {cir.refcounted_member = #cir.refcounted_member<ref_ptr, observer>}
+  cir.func private @observe(!cir.ptr<!rec_P>) -> !s32i attributes {cir.refcounted_member = #cir.refcounted_member<ref_ptr, observer>}
+  // CHECK: @sink({{.*}}) attributes {cir.refcounted_member = #cir.refcounted_member<none, consume_sink, census = std|owning_container|sink_method|container_entry, label = "vector::push_back">}
+  cir.func private @sink(!cir.ptr<!rec_P>, !cir.ptr<!rec_P>) attributes {cir.refcounted_member = #cir.refcounted_member<none, consume_sink, census = std|owning_container|sink_method|container_entry, label = "vector::push_back">}
+  // CHECK: @handle_copy({{.*}}) attributes {cir.refcounted_member = #cir.refcounted_member<none, none, census = unregistered_pointer_like, label = "Handle">}
+  cir.func private @handle_copy(!cir.ptr<!rec_P>, !cir.ptr<!rec_P>) attributes {cir.refcounted_member = #cir.refcounted_member<none, none, census = unregistered_pointer_like, label = "Handle">}
+  // CHECK: @copy_assign({{.*}}) attributes {cir.refcounted_member = #cir.refcounted_member<shared_ptr, copy_assign>}
+  cir.func private @copy_assign(!cir.ptr<!rec_P>, !cir.ptr<!rec_P>) attributes {cir.refcounted_member = #cir.refcounted_member<shared_ptr, copy_assign>}
+  // CHECK: @move_assign({{.*}}) attributes {cir.refcounted_member = #cir.refcounted_member<shared_ptr, move_assign>}
+  cir.func private @move_assign(!cir.ptr<!rec_P>, !cir.ptr<!rec_P>) attributes {cir.refcounted_member = #cir.refcounted_member<shared_ptr, move_assign>}
+  // CHECK: @string_dtor({{.*}}) attributes {cir.refcounted_member = #cir.refcounted_member<none, pure_destroy, census = std>}
+  cir.func private @string_dtor(!cir.ptr<!rec_P>) attributes {cir.refcounted_member = #cir.refcounted_member<none, pure_destroy, census = std>}
+  // CHECK: @delete({{.*}}) attributes {cir.refcounted_member = #cir.refcounted_member<none, deallocate>}
+  cir.func private @delete(!cir.ptr<!rec_P>) attributes {cir.refcounted_member = #cir.refcounted_member<none, deallocate>}
+  // CHECK: @intrusive({{.*}}) attributes {cir.refcounted_member = #cir.refcounted_member<intrusive_ptr, copy>}
+  cir.func private @intrusive(!cir.ptr<!rec_P>, !cir.ptr<!rec_P>) attributes {cir.refcounted_member = #cir.refcounted_member<intrusive_ptr, copy>}
+  // CHECK: @retain({{.*}}) -> !cir.ptr<!rec_P> attributes {cir.refcounted_member = #cir.refcounted_member<retain_release, retain>}
+  cir.func private @retain(!cir.ptr<!rec_P>) -> !cir.ptr<!rec_P> attributes {cir.refcounted_member = #cir.refcounted_member<retain_release, retain>}
+  // CHECK: @release({{.*}}) attributes {cir.refcounted_member = #cir.refcounted_member<retain_release, release>}
+  cir.func private @release(!cir.ptr<!rec_P>) attributes {cir.refcounted_member = #cir.refcounted_member<retain_release, release>}
+}

@@ -1,0 +1,227 @@
+// C++ lets one class be declared with `class` in one place and `struct` in
+// another, and CIRGen takes a record's kind from the declaration it sees.
+// MLIR uniques a named record by its name and its kind, so cir-link gives
+// every class or struct record the kind the first input gave its name.
+// Without that, `Holder` unified across the inputs while each input's
+// inlined accessor named its own `Obj`, and the merged module failed to verify
+// with "member type mismatch".
+//
+// RUN: rm -rf %t && split-file %s %t
+// RUN: cir-link %t/a.cir %t/b.cir -o %t/ab.cir
+// RUN: FileCheck %s --input-file=%t/ab.cir --check-prefixes=CHECK,AB
+// RUN: cir-link %t/b.cir %t/a.cir -o %t/ba.cir
+// RUN: FileCheck %s --input-file=%t/ba.cir --check-prefixes=CHECK,BA
+// RUN: cir-link %t/b.cir %t/c.cir -o %t/bc.cir
+// RUN: FileCheck %s --input-file=%t/bc.cir --check-prefix=DEF
+// RUN: cir-link %t/c.cir %t/b.cir -o %t/cb.cir
+// RUN: FileCheck %s --input-file=%t/cb.cir --check-prefix=DEF3
+// RUN: cir-link %t/both.cir %t/user.cir -o %t/both-user.cir
+// RUN: FileCheck %s --input-file=%t/both-user.cir --check-prefix=BOTH-C
+// RUN: cir-link %t/user.cir %t/both.cir -o %t/user-both.cir
+// RUN: FileCheck %s --input-file=%t/user-both.cir --check-prefix=BOTH-S
+// RUN: cir-link --warn-odr-divergence %t/k1.cir %t/k2.cir %t/k3.cir %t/k4.cir -o %t/k.cir 2>&1 | FileCheck %s --check-prefix=SPLIT
+// RUN: FileCheck %s --input-file=%t/k.cir --check-prefix=SPLIT-OUT
+// RUN: cir-link %t/anon1.cir %t/anon2.cir %t/anon3.cir -o %t/anon.cir
+// RUN: FileCheck %s --input-file=%t/anon.cir --check-prefix=ANON
+// RUN: cir-link %t/a.cir %t/b.cir %t/c.cir -o %t/abc.cir
+// RUN: FileCheck %s --input-file=%t/abc.cir --check-prefix=DEF3
+
+// One `Obj`, with the first input's kind, completed by the definition when an
+// input has one; `Holder` refers to it, and so do both accessors.
+// AB:      !rec_Obj = !cir.record<class "Obj" incomplete>
+// BA:      !rec_Obj = !cir.record<struct "Obj" incomplete>
+// CHECK-NOT: "Obj
+// CHECK:   !rec_Holder = !cir.record<struct "Holder" {!cir.ptr<!rec_Obj>}>
+// CHECK-NOT: "Obj
+// CHECK:   cir.func @{{getA|getB}}(%arg0: !cir.ptr<!rec_Holder>{{.*}}) -> !cir.ptr<!rec_Obj>
+// CHECK:     cir.get_member %arg0[0] {name = "value"} : !cir.ptr<!rec_Holder> -> !cir.ptr<!cir.ptr<!rec_Obj>>
+// CHECK:   cir.func @{{getA|getB}}(%arg0: !cir.ptr<!rec_Holder>{{.*}}) -> !cir.ptr<!rec_Obj>
+// CHECK:     cir.get_member %arg0[0] {name = "value"} : !cir.ptr<!rec_Holder> -> !cir.ptr<!cir.ptr<!rec_Obj>>
+
+// The definition under the other kind is the same type, not a variant.
+// DEF:      !rec_Obj = !cir.record<struct "Obj" {!s32i}>
+// DEF-NOT:  "Obj
+// DEF-NOT:  Obj.m
+// DEF3:     !rec_Obj = !cir.record<class "Obj" {!s32i}>
+// DEF3-NOT: "Obj
+// DEF3-NOT: Obj.m
+
+// An input can hold one name under both kinds (an earlier link's output
+// can): its records merge into the canonical kind.
+// BOTH-C:     !rec_X = !cir.record<class "X" {!s32i}>
+// BOTH-C-NOT: "X"
+// BOTH-S:     !rec_X = !cir.record<struct "X" {!s32i}>
+// BOTH-S-NOT: "X"
+
+// Bodies that disagree still split, and a variant is reused across kinds;
+// the diagnostics still name the member that differs.
+// SPLIT:      k2.cir:0:0: warning: record 'X' has a different body than in an earlier input; renamed to 'X.m1'
+// SPLIT:      k2.cir:0:0: note: member 1 differs here: '!cir.float'
+// SPLIT:      k3.cir:0:0: warning: record 'X' has a different body than in an earlier input; renamed to 'X.m1'
+// SPLIT:      k3.cir:0:0: note: member 1 differs here: '!cir.float'
+// SPLIT-OUT-DAG: !cir.record<class "X" {!s32i}>
+// SPLIT-OUT-DAG: !cir.record<struct "X.m1" {!cir.float}>
+
+// Anonymous records with one body under either kind share one name.
+// ANON:     !rec_anon2Em0 = !cir.record<struct "anon.m0" {!s32i}>
+// ANON-NOT: "anon.m1"
+// ANON:     !rec_H = !cir.record<struct "H" {!rec_anon2Em0, !rec_anon2Em0}>
+
+//--- a.cir
+!rec_Obj = !cir.record<class "Obj" incomplete>
+!rec_Holder = !cir.record<struct "Holder" {!cir.ptr<!rec_Obj>}>
+module {
+  cir.func @getA(%arg0: !cir.ptr<!rec_Holder>) -> !cir.ptr<!rec_Obj> {
+    %0 = cir.get_member %arg0[0] {name = "value"} : !cir.ptr<!rec_Holder> -> !cir.ptr<!cir.ptr<!rec_Obj>>
+    %1 = cir.load %0 : !cir.ptr<!cir.ptr<!rec_Obj>>, !cir.ptr<!rec_Obj>
+    cir.return %1 : !cir.ptr<!rec_Obj>
+  }
+}
+
+//--- b.cir
+!rec_Obj = !cir.record<struct "Obj" incomplete>
+!rec_Holder = !cir.record<struct "Holder" {!cir.ptr<!rec_Obj>}>
+module {
+  cir.func @getB(%arg0: !cir.ptr<!rec_Holder>) -> !cir.ptr<!rec_Obj> {
+    %0 = cir.get_member %arg0[0] {name = "value"} : !cir.ptr<!rec_Holder> -> !cir.ptr<!cir.ptr<!rec_Obj>>
+    %1 = cir.load %0 : !cir.ptr<!cir.ptr<!rec_Obj>>, !cir.ptr<!rec_Obj>
+    cir.return %1 : !cir.ptr<!rec_Obj>
+  }
+}
+
+//--- c.cir
+!s32i = !cir.int<s, 32>
+!rec_Obj = !cir.record<class "Obj" {!s32i}>
+!rec_Holder = !cir.record<struct "Holder" {!cir.ptr<!rec_Obj>}>
+module {
+  cir.func @getC(%arg0: !cir.ptr<!rec_Holder>) -> !s32i {
+    %0 = cir.get_member %arg0[0] {name = "value"} : !cir.ptr<!rec_Holder> -> !cir.ptr<!cir.ptr<!rec_Obj>>
+    %1 = cir.load %0 : !cir.ptr<!cir.ptr<!rec_Obj>>, !cir.ptr<!rec_Obj>
+    %2 = cir.get_member %1[0] {name = "x"} : !cir.ptr<!rec_Obj> -> !cir.ptr<!s32i>
+    %3 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    cir.return %3 : !s32i
+  }
+}
+
+//--- both.cir
+!s32i = !cir.int<s, 32>
+!rec_Xc = !cir.record<class "X" incomplete>
+!rec_Xs = !cir.record<struct "X" {!s32i}>
+!rec_H = !cir.record<struct "H" {!cir.ptr<!rec_Xs>}>
+module {
+  cir.func @fa(%arg0: !cir.ptr<!rec_Xc>) {
+    cir.return
+  }
+  cir.func @ga(%arg0: !cir.ptr<!rec_H>) -> !cir.ptr<!rec_Xs> {
+    %0 = cir.get_member %arg0[0] {name = "x"} : !cir.ptr<!rec_H> -> !cir.ptr<!cir.ptr<!rec_Xs>>
+    %1 = cir.load %0 : !cir.ptr<!cir.ptr<!rec_Xs>>, !cir.ptr<!rec_Xs>
+    cir.return %1 : !cir.ptr<!rec_Xs>
+  }
+}
+
+//--- user.cir
+!s32i = !cir.int<s, 32>
+!rec_Xs = !cir.record<struct "X" {!s32i}>
+!rec_H = !cir.record<struct "H" {!cir.ptr<!rec_Xs>}>
+module {
+  cir.func @gb(%arg0: !cir.ptr<!rec_H>) -> !s32i {
+    %0 = cir.get_member %arg0[0] {name = "x"} : !cir.ptr<!rec_H> -> !cir.ptr<!cir.ptr<!rec_Xs>>
+    %1 = cir.load %0 : !cir.ptr<!cir.ptr<!rec_Xs>>, !cir.ptr<!rec_Xs>
+    %2 = cir.get_member %1[0] {name = "v"} : !cir.ptr<!rec_Xs> -> !cir.ptr<!s32i>
+    %3 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    cir.return %3 : !s32i
+  }
+}
+
+//--- k1.cir
+!s32i = !cir.int<s, 32>
+!f32 = !cir.float
+!rec_X = !cir.record<class "X" {!s32i}>
+module {
+  cir.func @fa(%arg0: !cir.ptr<!rec_X>) -> !s32i {
+    %0 = cir.get_member %arg0[0] {name = "v"} : !cir.ptr<!rec_X> -> !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  }
+}
+
+//--- k2.cir
+!s32i = !cir.int<s, 32>
+!f32 = !cir.float
+!rec_X = !cir.record<struct "X" {!f32}>
+module {
+  cir.func @fb(%arg0: !cir.ptr<!rec_X>) -> !f32 {
+    %0 = cir.get_member %arg0[0] {name = "v"} : !cir.ptr<!rec_X> -> !cir.ptr<!f32>
+    %1 = cir.load %0 : !cir.ptr<!f32>, !f32
+    cir.return %1 : !f32
+  }
+}
+
+//--- k3.cir
+!s32i = !cir.int<s, 32>
+!f32 = !cir.float
+!rec_X = !cir.record<class "X" {!f32}>
+module {
+  cir.func @fc(%arg0: !cir.ptr<!rec_X>) -> !f32 {
+    %0 = cir.get_member %arg0[0] {name = "v"} : !cir.ptr<!rec_X> -> !cir.ptr<!f32>
+    %1 = cir.load %0 : !cir.ptr<!f32>, !f32
+    cir.return %1 : !f32
+  }
+}
+
+//--- k4.cir
+!s32i = !cir.int<s, 32>
+!f32 = !cir.float
+!rec_X = !cir.record<struct "X" {!s32i}>
+module {
+  cir.func @fd(%arg0: !cir.ptr<!rec_X>) -> !s32i {
+    %0 = cir.get_member %arg0[0] {name = "v"} : !cir.ptr<!rec_X> -> !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  }
+}
+
+//--- anon1.cir
+!s32i = !cir.int<s, 32>
+!rec_A = !cir.record<struct "anon.0" {!s32i}>
+!rec_A2 = !cir.record<class "anon.1" {!s32i}>
+!rec_H = !cir.record<struct "H" {!rec_A, !rec_A2}>
+module {
+  cir.func @fa(%arg0: !cir.ptr<!rec_H>) -> !s32i {
+    %0 = cir.get_member %arg0[0] {name = "a"} : !cir.ptr<!rec_H> -> !cir.ptr<!rec_A>
+    %1 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_A> -> !cir.ptr<!s32i>
+    %2 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    %3 = cir.get_member %arg0[1] {name = "b"} : !cir.ptr<!rec_H> -> !cir.ptr<!rec_A2>
+    cir.return %2 : !s32i
+  }
+}
+
+//--- anon2.cir
+!s32i = !cir.int<s, 32>
+!rec_A = !cir.record<class "anon.3" {!s32i}>
+!rec_A2 = !cir.record<struct "anon.2" {!s32i}>
+!rec_H = !cir.record<struct "H" {!rec_A, !rec_A2}>
+module {
+  cir.func @fb(%arg0: !cir.ptr<!rec_H>) -> !s32i {
+    %0 = cir.get_member %arg0[0] {name = "a"} : !cir.ptr<!rec_H> -> !cir.ptr<!rec_A>
+    %1 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_A> -> !cir.ptr<!s32i>
+    %2 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    %3 = cir.get_member %arg0[1] {name = "b"} : !cir.ptr<!rec_H> -> !cir.ptr<!rec_A2>
+    cir.return %2 : !s32i
+  }
+}
+
+//--- anon3.cir
+!s32i = !cir.int<s, 32>
+!rec_A = !cir.record<class "anon.0" {!s32i}>
+!rec_A2 = !cir.record<class "anon.1" {!s32i}>
+!rec_H = !cir.record<struct "H" {!rec_A, !rec_A2}>
+module {
+  cir.func @fc(%arg0: !cir.ptr<!rec_H>) -> !s32i {
+    %0 = cir.get_member %arg0[0] {name = "a"} : !cir.ptr<!rec_H> -> !cir.ptr<!rec_A>
+    %1 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_A> -> !cir.ptr<!s32i>
+    %2 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    %3 = cir.get_member %arg0[1] {name = "b"} : !cir.ptr<!rec_H> -> !cir.ptr<!rec_A2>
+    cir.return %2 : !s32i
+  }
+}

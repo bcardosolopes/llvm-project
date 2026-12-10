@@ -1,0 +1,18 @@
+// RUN: cir-opt %s -verify-diagnostics -split-input-file
+
+// A `kind` written in the attribute dictionary must be a catch_param kind.
+!void = !cir.void
+module {
+  cir.func @f() {
+    cir.scope {
+      cir.try {
+        cir.yield
+      } catch all {
+        // expected-error @+1 {{'kind' must be a catch_param kind}}
+        %e = cir.catch_param {kind = 9 : i32} : !cir.ptr<!void>
+        cir.yield
+      }
+    }
+    cir.return
+  }
+}

@@ -1,0 +1,29 @@
+// RUN: cir-translate -cir-to-llvmir --target aarch64-unknown-linux-android29 --disable-cc-lowering -o - %s | FileCheck %s
+
+// An array with eight or more trailing zero elements lowers to an LLVM global
+// of a packed struct of its leading elements and a zero array. A
+// #cir.global_view of a member of an element indexes the CIR array type, so
+// its address must not depend on whether the view is lowered before or after
+// the array.
+
+!s8i = !cir.int<s, 8>
+!s64i = !cir.int<s, 64>
+!rec_P = !cir.record<struct "P" {!s8i, !cir.array<!s8i x 3>, !s64i}>
+
+module attributes {cir.lang = #cir.lang<c>} {
+  // Views lowered before the array.
+  cir.global external @early_a = #cir.global_view<@h, [3 : i32, 1 : i32, 1 : i32]> : !cir.ptr<!s8i>
+  cir.global external @early_l = #cir.global_view<@h, [5 : i32, 2 : i32]> : !cir.ptr<!s64i>
+  // CHECK: @early_a = global ptr getelementptr (i8, ptr @h, i64 50)
+  // CHECK: @early_l = global ptr getelementptr (i8, ptr @h, i64 88)
+
+  // struct P { char c; char a[3]; long long l; } h[9] = {{34}};
+  cir.global external @h = #cir.const_array<[#cir.const_record<{#cir.int<34> : !s8i, #cir.zero : !cir.array<!s8i x 3>, #cir.int<0> : !s64i}> : !rec_P], trailing_zeros> : !cir.array<!rec_P x 9> {alignment = 8 : i64}
+  // CHECK: @h = global <{ %struct.P, [8 x %struct.P] }>
+
+  // Views lowered after the array.
+  cir.global external @late_a = #cir.global_view<@h, [3 : i32, 1 : i32, 1 : i32]> : !cir.ptr<!s8i>
+  cir.global external @late_l = #cir.global_view<@h, [5 : i32, 2 : i32]> : !cir.ptr<!s64i>
+  // CHECK: @late_a = global ptr getelementptr (i8, ptr @h, i64 50)
+  // CHECK: @late_l = global ptr getelementptr (i8, ptr @h, i64 88)
+}

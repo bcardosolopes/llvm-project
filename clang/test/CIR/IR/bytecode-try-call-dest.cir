@@ -1,0 +1,35 @@
+// RUN: cir-opt %s --emit-bytecode | cir-opt | FileCheck %s
+// RUN: cir-opt %S/Inputs/try-call-old.cirbc | FileCheck %s --check-prefix=OLD
+
+// The bytecode of a cir.try_call keeps the values it passes to its
+// destinations. A try_call that passes none is written as before this
+// encoding existed, so older bytecode reads with no such values.
+// Inputs/try-call-old.cirbc was written before, from the two try_calls the
+// OLD lines show.
+
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+!void = !cir.void
+#e = #cir<extra({nothrow = #cir.nothrow})>
+module {
+  cir.func private @__gxx_personality_v0(...) -> !s32i
+  cir.func private @may_throw(!s32i) -> !s32i
+
+  // CHECK-LABEL: cir.func @forwarding
+  // CHECK:         cir.try_call @may_throw(%arg0) ^bb1(%arg0 : !s32i), ^bb2(%arg1, %arg0 : !s32i, !s32i) side_effect(pure) : (!s32i) -> !s32i extra(#fn_attr)
+  // CHECK:         cir.try_call %arg2(%arg0, %arg3, %arg4) ^bb3, ^bb2(%arg0, %arg1 : !s32i, !s32i) nothrow {cir.ptrauth = [0 : i32, 0], cir.runtime_ptrauth, cir.static_chain} : (!cir.ptr<!cir.func<(!s32i) -> !s32i>>, !s32i, !cir.ptr<!void>, !u64i) -> !s32i
+  cir.func @forwarding(%a: !s32i, %b: !s32i, %fp: !cir.ptr<!cir.func<(!s32i) -> !s32i>>, %chain: !cir.ptr<!void>, %disc: !u64i) personality(@__gxx_personality_v0) {
+    %r = cir.try_call @may_throw(%a) ^bb1(%a : !s32i), ^bb2(%b, %a : !s32i, !s32i) side_effect(pure) : (!s32i) -> !s32i extra(#e)
+  ^bb1(%x: !s32i):
+    %s = cir.try_call %fp(%a, %chain, %disc) ^bb3, ^bb2(%a, %b : !s32i, !s32i) nothrow {cir.static_chain, cir.runtime_ptrauth, cir.ptrauth = [0 : i32, 0 : i64]} : (!cir.ptr<!cir.func<(!s32i) -> !s32i>>, !s32i, !cir.ptr<!void>, !u64i) -> !s32i
+  ^bb2(%y: !s32i, %z: !s32i):
+    %exn, %sel = cir.eh.inflight_exception cleanup
+    cir.resume.flat %exn, %sel
+  ^bb3:
+    cir.return
+  }
+}
+
+// OLD-LABEL: cir.func @old
+// OLD:         %[[R:.*]] = cir.try_call @may_throw(%arg0) ^bb1, ^bb3 side_effect(pure) : (!s32i) -> !s32i extra(#fn_attr)
+// OLD:         cir.try_call %arg1(%[[R]]) ^bb2, ^bb3 nothrow : (!cir.ptr<!cir.func<(!s32i) -> !s32i>>, !s32i) -> !s32i

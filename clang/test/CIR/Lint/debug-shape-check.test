@@ -1,0 +1,12 @@
+# The shape check itself (check_debug_uses.py --shape): an unannotated
+# region-shape, adjacency or op-count query above the baseline fails, with
+# each site listed; an annotated one does not count (Inputs/sample/d.cpp).
+
+# RUN: %python %S/Inputs/check_debug_uses.py --shape %S/Inputs/sample \
+# RUN:   %S/Inputs/sample-shape-baseline.txt | FileCheck %s
+# CHECK: ABOVE BASELINE: d.cpp: 3 shape queries, baseline 1.
+# CHECK-NEXT: d.cpp:3: if (block.empty() || op->getNextNode())
+# CHECK-NEXT: d.cpp:3: if (block.empty() || op->getNextNode())
+# CHECK-NEXT: d.cpp:7: unsigned n = region.front().getOperations().size();
+# CHECK-NEXT: baseline line that accepts them, once each is reviewed: 'd.cpp 3'
+# CHECK: 3 unannotated shape queries in 1 files, 1 files above their baseline

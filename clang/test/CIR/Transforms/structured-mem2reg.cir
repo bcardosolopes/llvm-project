@@ -1,0 +1,418 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg{remarks=true}))' -mlir-print-op-on-diagnostic=false -o %t.cir 2>&1 | FileCheck %s --check-prefix=REMARK
+// RUN: FileCheck %s --input-file=%t.cir
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg))' -mlir-print-debuginfo -o - | FileCheck %s --check-prefix=DEBUGLOC
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg),cir-hoist-allocas,cir-flatten-cfg)' --verify-each -o /dev/null
+//
+// cir-structured-mem2reg on hand-written structured ClangIR: a join inside a
+// nested region becomes a block argument, a promoted variable keeps its
+// locations as cir.debug.value, copies into and out of a slot become a load
+// and a store, a cleanup that reads a flag its body sets keeps the flag in
+// memory, and a call's cleanup reads the value at the call, or keeps the
+// slot when a later call shares the cleanup.
+
+!s32i = !cir.int<s, 32>
+#false = #cir.bool<false> : !cir.bool
+#true = #cir.bool<true> : !cir.bool
+
+module {
+  cir.func private @use(!s32i)
+  cir.func private @mayThrow(!s32i)
+
+  // The two paths through the scope meet at ^bb2: the value there is a new
+  // block argument, fed by the value from before the scope and the store.
+  // CHECK-LABEL: cir.func @multi_block_scope(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.scope {
+  // CHECK:           cir.brcond %arg1 ^bb1, ^bb2(%arg0 : !s32i)
+  // CHECK:         ^bb1:
+  // CHECK:           %[[ONE:.*]] = cir.const #cir.int<1> : !s32i
+  // CHECK:           cir.br ^bb2(%[[ONE]] : !s32i)
+  // CHECK:         ^bb2(%[[X:.*]]: !s32i):
+  // CHECK:           cir.call @use(%[[X]])
+  // CHECK:       cir.return %arg0
+  cir.func @multi_block_scope(%arg0: !s32i, %arg1: !cir.bool) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    cir.scope {
+      cir.brcond %arg1 ^bb1, ^bb2
+    ^bb1:
+      %1 = cir.const #cir.int<1> : !s32i
+      cir.store %1, %0 : !s32i, !cir.ptr<!s32i>
+      cir.br ^bb2
+    ^bb2:
+      %2 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+      cir.call @use(%2) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return %arg0 : !s32i
+  }
+
+  // A declared variable takes each stored value where it is stored, and the
+  // value of each new block argument where the block starts.
+  // CHECK-LABEL: cir.func @debug_declare(
+  // CHECK-NOT:     cir.alloca
+  // CHECK-NOT:     cir.debug.declare
+  // CHECK:         cir.debug.value %arg0 {varInfo = "x"} : !s32i
+  // CHECK:         cir.scope {
+  // CHECK:           %[[ONE:.*]] = cir.const #cir.int<1> : !s32i
+  // CHECK-NEXT:      cir.debug.value %[[ONE]] {varInfo = "x"} : !s32i
+  // CHECK:         ^bb2(%[[X:.*]]: !s32i):
+  // CHECK-NEXT:      cir.debug.value %[[X]] {varInfo = "x"} : !s32i
+  cir.func @debug_declare(%arg0: !s32i, %arg1: !cir.bool) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init] {alignment = 4 : i64}
+    cir.debug.declare %0 {varInfo = "x"} : !cir.ptr<!s32i>
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    cir.scope {
+      cir.brcond %arg1 ^bb1, ^bb2
+    ^bb1:
+      %1 = cir.const #cir.int<1> : !s32i
+      cir.store %1, %0 : !s32i, !cir.ptr<!s32i>
+      cir.br ^bb2
+    ^bb2:
+      %2 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+      cir.call @use(%2) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return %arg0 : !s32i
+  }
+
+  // A variable recorded on the alloca, as a fat object records it, gets the
+  // same values, at the recorded location.
+  // CHECK-LABEL: cir.func @debug_local(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.debug.value %arg0 {varInfo = "y"} : !s32i
+  // CHECK:         cir.if %arg1 {
+  // CHECK:           %[[TWO:.*]] = cir.const #cir.int<2> : !s32i
+  // CHECK-NEXT:      cir.debug.value %[[TWO]] {varInfo = "y"} : !s32i
+  // CHECK:           cir.call @use(%[[TWO]])
+  // CHECK:         cir.call @use(%arg0)
+  // DEBUGLOC-LABEL: cir.func @debug_local(
+  // DEBUGLOC:         cir.debug.value %arg0 {varInfo = "y"} : !s32i loc(#[[LOC:loc[0-9]*]])
+  // DEBUGLOC:       #[[LOC]] = loc("t.cpp":3:7)
+  cir.func @debug_local(%arg0: !s32i, %arg1: !cir.bool) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["y", init] {alignment = 4 : i64, cir.debug_local = "y", cir.debug_local_loc = loc("t.cpp":3:7)}
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    cir.if %arg1 {
+      %1 = cir.const #cir.int<2> : !s32i
+      cir.store %1, %0 : !s32i, !cir.ptr<!s32i>
+      %2 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+      cir.call @use(%2) : (!s32i) -> ()
+    }
+    cir.call @use(%arg0) : (!s32i) -> ()
+    cir.return
+  }
+
+  // The value after an if is a new result of the if, and the variable takes
+  // it right after the if.
+  // CHECK-LABEL: cir.func @debug_local_result(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         %[[R:.*]] = cir.if %arg1 -> !s32i {
+  // CHECK:         } else {
+  // CHECK-NEXT:      cir.yield %arg0 : !s32i
+  // CHECK-NEXT:    }
+  // CHECK-NEXT:    cir.debug.value %[[R]] {varInfo = "y"} : !s32i
+  // CHECK-NEXT:    cir.call @use(%[[R]])
+  cir.func @debug_local_result(%arg0: !s32i, %arg1: !cir.bool) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["y", init] {alignment = 4 : i64, cir.debug_local = "y", cir.debug_local_loc = loc("t.cpp":3:7)}
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    cir.if %arg1 {
+      %1 = cir.const #cir.int<2> : !s32i
+      cir.store %1, %0 : !s32i, !cir.ptr<!s32i>
+    }
+    %2 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.call @use(%2) : (!s32i) -> ()
+    cir.return
+  }
+
+  // A scope with a value of its own keeps it as its first result.
+  // CHECK-LABEL: cir.func @scope_own_value(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         %[[S:.*]]:2 = cir.scope {
+  // CHECK:           cir.yield %[[V:.*]], %[[V]] : !s32i, !s32i
+  // CHECK-NEXT:    } : !s32i, !s32i
+  // CHECK-NEXT:    cir.call @use(%[[S]]#1)
+  // CHECK-NEXT:    cir.return %[[S]]#0 : !s32i
+  cir.func @scope_own_value(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    %1 = cir.scope {
+      %2 = cir.const #cir.int<3> : !s32i
+      %3 = cir.binop(add, %arg0, %2) : !s32i
+      cir.store %3, %0 : !s32i, !cir.ptr<!s32i>
+      cir.yield %3 : !s32i
+    } : !s32i
+    %4 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.call @use(%4) : (!s32i) -> ()
+    cir.return %1 : !s32i
+  }
+
+  // A copy into the slot reads the source where it stood; a copy out of it
+  // stores the slot's value.
+  // CHECK-LABEL: cir.func @copies(
+  // CHECK-NOT:     cir.alloca !s32i, !cir.ptr<!s32i>, ["t"
+  // CHECK:         cir.if %arg2 {
+  // CHECK:           %[[V:.*]] = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+  // CHECK:           cir.store %[[V]], %arg1 : !s32i, !cir.ptr<!s32i>
+  // CHECK-NOT:     cir.copy
+  cir.func @copies(%arg0: !cir.ptr<!s32i>, %arg1: !cir.ptr<!s32i>, %arg2: !cir.bool) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["t"] {alignment = 4 : i64}
+    cir.if %arg2 {
+      cir.copy %arg0 to %0 : !cir.ptr<!s32i>
+      cir.copy %0 to %arg1 : !cir.ptr<!s32i>
+    }
+    cir.return
+  }
+
+  // The cleanup runs after whichever throwing call threw, so it reads a flag
+  // the body sets between them: the flag stays in memory.
+  // REMARK-DAG: remark: 'cleanup.cond' not promoted: exception at cir.cleanup.scope
+  // CHECK-LABEL: cir.func @cleanup_flag(
+  // CHECK:         cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["cleanup.cond"]
+  cir.func @cleanup_flag(%arg0: !s32i) {
+    %0 = cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["cleanup.cond"] {alignment = 1 : i64}
+    %f = cir.const #false
+    cir.store %f, %0 : !cir.bool, !cir.ptr<!cir.bool>
+    cir.cleanup.scope {
+      cir.call exception @mayThrow(%arg0) : (!s32i) -> ()
+      %t = cir.const #true
+      cir.store %t, %0 : !cir.bool, !cir.ptr<!cir.bool>
+      cir.call exception @mayThrow(%arg0) : (!s32i) -> ()
+      cir.yield
+    } cleanup {
+      %1 = cir.load %0 : !cir.ptr<!cir.bool>, !cir.bool
+      cir.if %1 {
+        cir.call @use(%arg0) : (!s32i) -> ()
+      }
+      cir.yield
+    }
+    cir.return
+  }
+
+  // A flag the cleanup reads but the body does not change is promoted.
+  // CHECK-LABEL: cir.func @cleanup_reads_constant(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.cleanup.scope
+  // CHECK:         } cleanup {
+  // CHECK-NEXT:      cir.if %arg1 {
+  cir.func @cleanup_reads_constant(%arg0: !s32i, %arg1: !cir.bool) {
+    %0 = cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["flag"] {alignment = 1 : i64}
+    cir.store %arg1, %0 : !cir.bool, !cir.ptr<!cir.bool>
+    cir.cleanup.scope {
+      cir.call exception @mayThrow(%arg0) : (!s32i) -> ()
+      cir.yield
+    } cleanup {
+      %1 = cir.load %0 : !cir.ptr<!cir.bool>, !cir.bool
+      cir.if %1 {
+        cir.call @use(%arg0) : (!s32i) -> ()
+      }
+      cir.yield
+    }
+    cir.return
+  }
+
+  // A call's cleanup reads the value at the call; a store after the call does
+  // not reach it.
+  // CHECK-LABEL: cir.func @call_cleanup(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.call exception @mayThrow(%arg0) : (!s32i) -> () cleanup {
+  // CHECK-NEXT:      cir.call @use(%arg0)
+  // CHECK:         cir.call @use(%[[NINE:.*]]) : (!s32i) -> ()
+  cir.func @call_cleanup(%arg0: !s32i) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["z", init] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    cir.call exception @mayThrow(%arg0) : (!s32i) -> () cleanup {
+      %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+      cir.call @use(%1) : (!s32i) -> ()
+      cir.yield
+    }
+    %2 = cir.const #cir.int<9> : !s32i
+    cir.store %2, %0 : !s32i, !cir.ptr<!s32i>
+    %3 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.call @use(%3) : (!s32i) -> ()
+    cir.return
+  }
+
+  // In a `cir.try`, a call marked `cir.share_synthetic_cleanup` runs the
+  // first call's cleanup when it throws, as CIRGen emits an array's element
+  // constructors, so the cleanup can read a store made between the two calls:
+  // the slot stays in memory.
+  // REMARK-DAG: remark: 'end' not promoted: exception at cir.call
+  // CHECK-LABEL: cir.func @shared_call_cleanup(
+  // CHECK:         cir.alloca !s32i, !cir.ptr<!s32i>, ["end", init]
+  cir.func @shared_call_cleanup(%arg0: !s32i) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["end", init] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    cir.try synthetic cleanup {
+      cir.call exception @mayThrow(%arg0) : (!s32i) -> () cleanup {
+        %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+        cir.call @use(%1) : (!s32i) -> ()
+        cir.yield
+      }
+      %2 = cir.const #cir.int<9> : !s32i
+      cir.store %2, %0 : !s32i, !cir.ptr<!s32i>
+      cir.call exception @mayThrow(%2) {cir.share_synthetic_cleanup} : (!s32i) -> ()
+      cir.yield
+    } unwind {
+      cir.resume
+    }
+    cir.return
+  }
+
+  // An alloca outside the entry block of its region stays in memory.
+  // CHECK-LABEL: cir.func @placement(
+  // CHECK:         cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init]
+  cir.func @placement(%arg0: !s32i) -> !s32i {
+    cir.br ^bb1
+  ^bb1:
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  }
+
+  // A join with a predecessor that is not a cir.br or a cir.brcond stays in
+  // memory.
+  // REMARK-DAG: remark: 'x' not promoted: region-op at cir.switch.flat
+  // CHECK-LABEL: cir.func @switch_flat_pred(
+  // CHECK:         cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init]
+  cir.func @switch_flat_pred(%arg0: !s32i, %arg1: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    cir.scope {
+      cir.switch.flat %arg1 : !s32i, ^bb1 [
+        1: ^bb2
+      ]
+    ^bb1:
+      cir.yield
+    ^bb2:
+      cir.store %arg1, %0 : !s32i, !cir.ptr<!s32i>
+      cir.br ^bb1
+    }
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  }
+
+  // A pointer variable that held the slot's address keeps its record, with a
+  // poison value: the debugger shows it optimized out, not its old value.
+  // CHECK-LABEL: cir.func @stale_debug_value(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         %[[P:.*]] = cir.const #cir.poison : !cir.ptr<!s32i>
+  // CHECK-NEXT:    cir.debug.value %[[P]] {varInfo = "p"} : !cir.ptr<!s32i>
+  // CHECK-NEXT:    cir.call @use(%arg0)
+  // CHECK-NEXT:    cir.return %arg0 : !s32i
+  cir.func @stale_debug_value(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init] {alignment = 4 : i64}
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    cir.debug.value %0 {varInfo = "p"} : !cir.ptr<!s32i>
+    cir.call @use(%arg0) : (!s32i) -> ()
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  }
+
+  // Two slots give one if results: the else region that the first makes
+  // also yields the second's value from before the if.
+  // CHECK-LABEL: cir.func @two_slots_shared_else(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         %[[R:.*]]:2 = cir.if %arg0 -> (!s32i, !s32i) {
+  // CHECK-NEXT:      cir.yield %arg2, %arg1 : !s32i, !s32i
+  // CHECK-NEXT:    } else {
+  // CHECK-NEXT:      cir.yield %arg1, %arg2 : !s32i, !s32i
+  // CHECK-NEXT:    }
+  // CHECK-NEXT:    cir.binop(sub, %[[R]]#0, %[[R]]#1)
+  cir.func @two_slots_shared_else(%c: !cir.bool, %a: !s32i, %b: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init] {alignment = 4 : i64}
+    %1 = cir.alloca !s32i, !cir.ptr<!s32i>, ["y", init] {alignment = 4 : i64}
+    cir.store %a, %0 : !s32i, !cir.ptr<!s32i>
+    cir.store %b, %1 : !s32i, !cir.ptr<!s32i>
+    cir.if %c {
+      cir.store %b, %0 : !s32i, !cir.ptr<!s32i>
+      cir.store %a, %1 : !s32i, !cir.ptr<!s32i>
+    }
+    %2 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    %3 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    %4 = cir.binop(sub, %2, %3) : !s32i
+    cir.return %4 : !s32i
+  }
+  // Nested ops each get a result: the inner if's result is the scope's, and
+  // the scope's is the outer if's.
+  // CHECK-LABEL: cir.func @nested_results(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         %[[O:.*]] = cir.if %arg0 -> !s32i {
+  // CHECK-NEXT:      %[[S:.*]] = cir.scope {
+  // CHECK-NEXT:        %[[I:.*]] = cir.if %arg1 -> !s32i {
+  // CHECK-NEXT:          cir.yield %arg3 : !s32i
+  // CHECK-NEXT:        } else {
+  // CHECK-NEXT:          cir.yield %arg2 : !s32i
+  // CHECK-NEXT:        }
+  // CHECK-NEXT:        cir.yield %[[I]] : !s32i
+  // CHECK-NEXT:      } : !s32i
+  // CHECK-NEXT:      cir.yield %[[S]] : !s32i
+  // CHECK-NEXT:    } else {
+  // CHECK-NEXT:      cir.yield %arg2 : !s32i
+  // CHECK-NEXT:    }
+  // CHECK-NEXT:    cir.return %[[O]] : !s32i
+  cir.func @nested_results(%c: !cir.bool, %d: !cir.bool, %a: !s32i, %b: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init] {alignment = 4 : i64}
+    cir.store %a, %0 : !s32i, !cir.ptr<!s32i>
+    cir.if %c {
+      cir.scope {
+        cir.if %d {
+          cir.store %b, %0 : !s32i, !cir.ptr<!s32i>
+        }
+      }
+    }
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  }
+  // Each yield of a multi-block scope passes the value at that yield; a block
+  // that returns passes nothing.
+  // CHECK-LABEL: cir.func @multi_yield_return(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         %[[R:.*]] = cir.scope {
+  // CHECK:           cir.yield %arg3 : !s32i
+  // CHECK:           cir.return %arg3 : !s32i
+  // CHECK:           cir.yield %arg2 : !s32i
+  // CHECK-NEXT:    } : !s32i
+  // CHECK-NEXT:    cir.return %[[R]] : !s32i
+  cir.func @multi_yield_return(%c: !cir.bool, %d: !cir.bool, %a: !s32i, %b: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init] {alignment = 4 : i64}
+    cir.store %a, %0 : !s32i, !cir.ptr<!s32i>
+    cir.scope {
+      cir.brcond %c ^bb1, ^bb2
+    ^bb1:
+      cir.store %b, %0 : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    ^bb2:
+      cir.brcond %d ^bb3, ^bb4
+    ^bb3:
+      cir.return %b : !s32i
+    ^bb4:
+      cir.yield
+    }
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  }
+  // The copy of a ternary keeps its attributes and its own value as its first
+  // result.
+  // CHECK-LABEL: cir.func @ternary_keeps_attrs(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         %[[T:.*]]:2 = cir.ternary(%arg0, true {
+  // CHECK-NEXT:      cir.yield %arg1, %arg2 : !cir.float, !cir.float
+  // CHECK-NEXT:    }, false {
+  // CHECK-NEXT:      cir.yield %arg2, %arg1 : !cir.float, !cir.float
+  // CHECK-NEXT:    }) : (!cir.bool) -> (!cir.float, !cir.float) {cir.unpredictable}
+  // CHECK-NEXT:    cir.binop(add, %[[T]]#0, %[[T]]#1)
+  cir.func @ternary_keeps_attrs(%c: !cir.bool, %a: !cir.float, %b: !cir.float) -> !cir.float {
+    %0 = cir.alloca !cir.float, !cir.ptr<!cir.float>, ["x", init] {alignment = 4 : i64}
+    cir.store %a, %0 : !cir.float, !cir.ptr<!cir.float>
+    %r = cir.ternary(%c, true {
+      cir.store %b, %0 : !cir.float, !cir.ptr<!cir.float>
+      cir.yield %a : !cir.float
+    }, false {
+      cir.yield %b : !cir.float
+    }) : (!cir.bool) -> !cir.float {cir.unpredictable}
+    %1 = cir.load %0 : !cir.ptr<!cir.float>, !cir.float
+    %2 = cir.binop(add, %r, %1) : !cir.float
+    cir.return %2 : !cir.float
+  }
+}

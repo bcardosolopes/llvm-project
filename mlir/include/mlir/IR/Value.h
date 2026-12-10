@@ -17,6 +17,7 @@
 #include "mlir/IR/UseDefLists.h"
 #include "mlir/Support/LLVM.h"
 #include "llvm/Support/PointerLikeTypeTraits.h"
+#include <atomic>
 
 namespace mlir {
 class AsmState;
@@ -332,8 +333,18 @@ private:
   }
 
   /// Destroy and deallocate this argument.
-  void destroy() { delete getImpl(); }
+  void destroy() {
+    if (auto hook = destroyHook.load(std::memory_order_relaxed))
+      hook(impl);
+    delete getImpl();
+  }
 
+public:
+  /// Operation::destroyHook's for block arguments: called with the
+  /// argument's implementation before it is freed, when set.
+  static std::atomic<void (*)(void *)> destroyHook;
+
+private:
   /// Get a raw pointer to the internal implementation.
   detail::BlockArgumentImpl *getImpl() const {
     return reinterpret_cast<detail::BlockArgumentImpl *>(impl);

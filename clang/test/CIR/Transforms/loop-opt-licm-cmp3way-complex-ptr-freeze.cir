@@ -1,0 +1,152 @@
+// RUN: cir-opt %s --cir-loop-opt="transforms=licm" | FileCheck %s
+//
+// Verifies `-cir-loop-opt="transforms=licm"` hoists loop-invariant C++20
+// `cir.cmp3way` (integer/pointer always; FP under non-`strictfp`),
+// `cir.complex.real_ptr`, `cir.complex.imag_ptr`, and `cir.freeze` out of
+// `cir.for`, while keeping:
+//   - FP `cir.cmp3way` inside `cir.for` under `strictfp`
+//   - a `noundef`-parameter `cir.call` consuming a value derived from
+//     `cir.complex.imag_ptr` inside `cir.for` (`inbounds` GEP can produce
+//     `poison` on `nullptr` on a 0-trip loop).
+
+!s32i = !cir.int<s, 32>
+!s8i = !cir.int<s, 8>
+!f32 = !cir.float
+!f64 = !cir.double
+!c64 = !cir.complex<!cir.double>
+
+#cmp3_strong = #cir.cmp3way_info<strong, lt = -1, eq = 0, gt = 1>
+#cmp3_partial = #cir.cmp3way_info<partial, lt = -1, eq = 0, gt = 1, unordered = 2>
+
+module {
+  cir.func dso_local @pure_f32(%x: !f32 {cir.noundef}) -> !f32 extra(#cir<extra({nothrow = #cir.nothrow})>) {
+    %one = cir.const #cir.fp<1.000000e+00> : !f32
+    %r = cir.binop(add, %x, %one) : !f32
+    cir.return %r : !f32
+  }
+
+  // 1. Positive: integer & FP `cir.cmp3way`, `cir.complex.real_ptr`,
+  //    `cir.complex.imag_ptr`, and `cir.freeze` all hoist before `cir.for`!
+  // CHECK-LABEL: cir.func dso_local @hoist_cmp3way_cptr_freeze
+  // CHECK: cir.cmp3way(%arg0 : !s32i, %arg1, #cmp3way_info
+  // CHECK: cir.cmp3way(%arg2 : !cir.double, %arg3, #cmp3way_info
+  // CHECK: cir.complex.real_ptr
+  // CHECK: cir.complex.imag_ptr
+  // CHECK: cir.freeze
+  // CHECK: cir.for
+  // CHECK-NOT: cir.cmp3way
+  // CHECK-NOT: cir.complex.real_ptr
+  // CHECK-NOT: cir.complex.imag_ptr
+  // CHECK-NOT: cir.freeze
+  // CHECK: cir.return
+  cir.func dso_local @hoist_cmp3way_cptr_freeze(
+      %a: !s32i, %b: !s32i, %x: !f64, %y: !f64, %cp: !cir.ptr<!c64>,
+      %out: !cir.ptr<!s32i>, %n: !s32i) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %o1 = cir.cmp3way(%a : !s32i, %b, #cmp3_strong) : !s8i
+      %o2 = cir.cmp3way(%x : !f64, %y, #cmp3_partial) : !s8i
+      %rp = cir.complex.real_ptr %cp : !cir.ptr<!c64> -> !cir.ptr<!f64>
+      %ip = cir.complex.imag_ptr %cp : !cir.ptr<!c64> -> !cir.ptr<!f64>
+      %fr = cir.freeze %a : !s32i
+      %o1i = cir.cast integral %o1 : !s8i -> !s32i
+      %o2i = cir.cast integral %o2 : !s8i -> !s32i
+      %rv = cir.load %rp : !cir.ptr<!f64>, !f64
+      %ivf = cir.load %ip : !cir.ptr<!f64>, !f64
+      %s = cir.binop(add, %o1i, %o2i) : !s32i
+      %s2 = cir.binop(add, %s, %fr) : !s32i
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      cir.store %s2, %p : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 2. Negative (`strictfp`): FP `cir.cmp3way` MUST stay inside `cir.for`!
+  // CHECK-LABEL: cir.func dso_local @strictfp_keeps_fp_cmp3way
+  // CHECK-NOT: cir.cmp3way
+  // CHECK: cir.for
+  // CHECK: cir.cmp3way(%arg2 : !cir.double, %arg3, #cmp3way_info
+  // CHECK: cir.return
+  cir.func dso_local @strictfp_keeps_fp_cmp3way(
+      %a: !s32i, %b: !s32i, %x: !f64, %y: !f64,
+      %out: !cir.ptr<!s32i>, %n: !s32i) extra(#cir<extra({strictfp})>) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %o1 = cir.cmp3way(%a : !s32i, %b, #cmp3_strong) : !s8i
+      %o2 = cir.cmp3way(%x : !f64, %y, #cmp3_partial) : !s8i
+      %o1i = cir.cast integral %o1 : !s8i -> !s32i
+      %o2i = cir.cast integral %o2 : !s8i -> !s32i
+      %s = cir.binop(add, %o1i, %o2i) : !s32i
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      cir.store %s, %p : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 3. Negative (`noundef` poison UB guard): a `noundef`-param call consuming
+  //    a value derived from `cir.complex.imag_ptr` MUST stay inside `cir.for`!
+  // CHECK-LABEL: cir.func dso_local @neg_complex_imag_ptr_noundef_call
+  // CHECK-NOT: cir.call @pure_f32
+  // CHECK: cir.for
+  // CHECK: cir.call @pure_f32
+  // CHECK: cir.return
+  cir.func dso_local @neg_complex_imag_ptr_noundef_call(
+      %cp: !cir.ptr<!c64> {cir.noundef}, %out: !cir.ptr<!f32> {cir.noundef},
+      %n: !s32i {cir.noundef}) {
+    %i = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %z = cir.const #cir.int<0> : !s32i
+    cir.store %z, %i : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %ip = cir.complex.imag_ptr %cp : !cir.ptr<!c64> -> !cir.ptr<!f64>
+      %null = cir.const #cir.ptr<null> : !cir.ptr<!f64>
+      %ne = cir.cmp(ne, %ip, %null) : !cir.ptr<!f64>, !cir.bool
+      %f1 = cir.const #cir.fp<1.000000e+00> : !f32
+      %f0 = cir.const #cir.fp<0.000000e+00> : !f32
+      %arg = cir.select if %ne then %f1 else %f0 : (!cir.bool, !f32, !f32) -> !f32
+      %v = cir.call @pure_f32(%arg) nothrow : (!f32) -> !f32
+      %p = cir.ptr_stride %out, %iv : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+      cir.store %v, %p : !f32, !cir.ptr<!f32>
+      cir.yield
+    } step {
+      %iv = cir.load %i : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) : !s32i
+      cir.store %nx, %i : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+}

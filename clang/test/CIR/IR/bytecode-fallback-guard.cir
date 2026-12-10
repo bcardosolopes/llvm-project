@@ -1,0 +1,43 @@
+// RUN: cir-opt %s --emit-bytecode -o %t.bc
+// RUN: cir-opt %t.bc | FileCheck %s
+// RUN: not grep -a -q '!cir.record<' %t.bc
+// RUN: wc -c < %t.bc | FileCheck %s --check-prefix=SIZE
+
+// Each CIR type and attribute that can carry a record has a bytecode
+// encoding, so the bytecode refers to the record instead of printing it.
+// R9 nests three copies of R8 and so on down to R0: printed in full it is
+// 3^9 copies of R0, and a member pointer, a method pointer or a pattern
+// over it would take hundreds of kilobytes each. The module must stay
+// under 10,000 bytes.
+
+// SIZE: {{^ *[0-9]{1,4}$}}
+
+!s32i = !cir.int<s, 32>
+!rec_R0 = !cir.record<struct "R0" {!s32i, !s32i, !s32i}>
+!rec_R1 = !cir.record<struct "R1" {!rec_R0, !rec_R0, !rec_R0}>
+!rec_R2 = !cir.record<struct "R2" {!rec_R1, !rec_R1, !rec_R1}>
+!rec_R3 = !cir.record<struct "R3" {!rec_R2, !rec_R2, !rec_R2}>
+!rec_R4 = !cir.record<struct "R4" {!rec_R3, !rec_R3, !rec_R3}>
+!rec_R5 = !cir.record<struct "R5" {!rec_R4, !rec_R4, !rec_R4}>
+!rec_R6 = !cir.record<struct "R6" {!rec_R5, !rec_R5, !rec_R5}>
+!rec_R7 = !cir.record<struct "R7" {!rec_R6, !rec_R6, !rec_R6}>
+!rec_R8 = !cir.record<struct "R8" {!rec_R7, !rec_R7, !rec_R7}>
+!rec_R9 = !cir.record<struct "R9" {!rec_R8, !rec_R8, !rec_R8}>
+!method_R9 = !cir.method<!cir.func<(!cir.ptr<!rec_R9>) -> !s32i> in !rec_R9>
+module {
+  cir.func private @f(!cir.ptr<!rec_R9>) -> !s32i
+  cir.global external @dm = #cir.data_member<0> : !cir.data_member<!rec_R8 in !rec_R9>
+  cir.global external @m = #cir.method<@f> : !method_R9
+  cir.global external @vec = #cir.const_vector<[#cir.int<1> : !s32i, #cir.int<2> : !s32i]> : !cir.vector<2 x !s32i>
+  cir.func @patterns() {
+    %0 = cir.const #cir.pattern_init : !cir.data_member<!rec_R8 in !rec_R9>
+    %1 = cir.const #cir.pattern_init : !method_R9
+    cir.return
+  }
+}
+
+// CHECK: cir.global external @dm = #cir.data_member<0> : !cir.data_member<!rec_R8 in !rec_R9>
+// CHECK: cir.global external @m = #cir.method<@f> : !cir.method<!cir.func<(!cir.ptr<!rec_R9>) -> !s32i> in !rec_R9>
+// CHECK: cir.global external @vec = #cir.const_vector<[#cir.int<1> : !s32i, #cir.int<2> : !s32i]> : !cir.vector<2 x !s32i>
+// CHECK: cir.const #cir.pattern_init : !cir.data_member<!rec_R8 in !rec_R9>
+// CHECK: cir.const #cir.pattern_init : !cir.method<!cir.func<(!cir.ptr<!rec_R9>) -> !s32i> in !rec_R9>

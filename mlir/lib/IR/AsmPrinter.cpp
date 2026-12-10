@@ -201,6 +201,10 @@ struct AsmPrinterOptions {
   llvm::cl::opt<bool> useNameLocAsPrefix{
       "mlir-use-nameloc-as-prefix", llvm::cl::init(false),
       llvm::cl::desc("Print SSA IDs using NameLocs as prefixes")};
+
+  llvm::cl::opt<bool> alwaysUseAliasesOpt{
+      "mlir-print-always-use-aliases", llvm::cl::init(false),
+      llvm::cl::desc("Always use aliases even for non top-level ops")};
 };
 } // namespace
 
@@ -217,9 +221,9 @@ void mlir::registerAsmPrinterCLOptions() {
 OpPrintingFlags::OpPrintingFlags()
     : printDebugInfoFlag(false), printDebugInfoPrettyFormFlag(false),
       printGenericOpFormFlag(false), skipRegionsFlag(false),
-      assumeVerifiedFlag(false), printLocalScope(false),
-      printValueUsersFlag(false), printUniqueSSAIDsFlag(false),
-      useNameLocAsPrefix(false) {
+      assumeVerifiedFlag(false), alwaysUseAliasesFlag(false),
+      printLocalScope(false), printValueUsersFlag(false),
+      printUniqueSSAIDsFlag(false), useNameLocAsPrefix(false) {
   // Initialize based upon command line options, if they are available.
   if (!clOptions.isConstructed())
     return;
@@ -239,6 +243,7 @@ OpPrintingFlags::OpPrintingFlags()
   printValueUsersFlag = clOptions->printValueUsers;
   printUniqueSSAIDsFlag = clOptions->printUniqueSSAIDs;
   useNameLocAsPrefix = clOptions->useNameLocAsPrefix;
+  alwaysUseAliasesFlag = clOptions->alwaysUseAliasesOpt;
 }
 
 /// Enable the elision of large elements attributes, by printing a '...'
@@ -287,6 +292,11 @@ OpPrintingFlags &OpPrintingFlags::skipRegions(bool skip) {
 /// Do not verify the operation when using custom operation printers.
 OpPrintingFlags &OpPrintingFlags::assumeVerified(bool enable) {
   assumeVerifiedFlag = enable;
+  return *this;
+}
+
+OpPrintingFlags &OpPrintingFlags::alwaysUseAliases(bool enable) {
+  alwaysUseAliasesFlag = enable;
   return *this;
 }
 
@@ -367,6 +377,10 @@ bool OpPrintingFlags::shouldSkipRegions() const { return skipRegionsFlag; }
 /// Return if operation verification should be skipped.
 bool OpPrintingFlags::shouldAssumeVerified() const {
   return assumeVerifiedFlag;
+}
+
+bool OpPrintingFlags::shouldAlwaysUseAliases() const {
+  return alwaysUseAliasesFlag;
 }
 
 /// Return if the printer should use local scope when dumping the IR.
@@ -470,6 +484,10 @@ public:
   /// Print the alias for the given type, return failure if no alias could
   /// be printed.
   LogicalResult printAlias(Type type);
+
+  /// Returns true if the given type has an alias whose definition is printed
+  /// on its own and is not being printed now.
+  bool hasTypeAliasDefinition(Type type);
 
   /// Print the given location to the stream. If `allowAlias` is true, this
   /// allows for the internal location to use an attribute alias.
@@ -598,6 +616,8 @@ private:
 public:
   /// Used to avoid printing incomplete aliases for recursive types.
   bool isPrinted = false;
+  /// Set while the definition of this alias is being printed.
+  bool isPrintingDefinition = false;
 };
 
 /// This class represents a utility that initializes the set of attribute and
@@ -1288,6 +1308,10 @@ public:
   /// Returns success if an alias was printed, failure otherwise.
   LogicalResult getAlias(Type ty, raw_ostream &os) const;
 
+  /// Returns true if the given type has an alias whose definition is printed
+  /// on its own and is not being printed now.
+  bool hasTypeAliasDefinition(Type ty) const;
+
   /// Print all of the referenced aliases that can not be resolved in a deferred
   /// manner.
   void printNonDeferredAliases(AsmPrinter::Impl &p, NewLineCounter &newLine) {
@@ -1339,6 +1363,12 @@ LogicalResult AliasState::getAlias(Type ty, raw_ostream &os) const {
   return success();
 }
 
+bool AliasState::hasTypeAliasDefinition(Type ty) const {
+  const auto *it = attrTypeToAlias.find(ty.getAsOpaquePointer());
+  return it != attrTypeToAlias.end() && it->second.isTypeAlias() &&
+         !it->second.isPrintingDefinition;
+}
+
 void AliasState::printAliases(AsmPrinter::Impl &p, NewLineCounter &newLine,
                               bool isDeferred) {
   auto filterFn = [=](const auto &aliasIt) {
@@ -1351,7 +1381,9 @@ void AliasState::printAliases(AsmPrinter::Impl &p, NewLineCounter &newLine,
 
     if (alias.isTypeAlias()) {
       Type type = Type::getFromOpaquePointer(opaqueSymbol);
+      alias.isPrintingDefinition = true;
       p.printTypeImpl(type);
+      alias.isPrintingDefinition = false;
       alias.isPrinted = true;
     } else {
       // TODO: Support nested aliases in mutable attributes.
@@ -2401,6 +2433,10 @@ LogicalResult AsmPrinter::Impl::printAlias(Type type) {
   return state.getAliasState().getAlias(type, os);
 }
 
+bool AsmPrinter::Impl::hasTypeAliasDefinition(Type type) {
+  return state.getAliasState().hasTypeAliasDefinition(type);
+}
+
 void AsmPrinter::Impl::printAttribute(Attribute attr,
                                       AttrTypeElision typeElision) {
   if (!attr) {
@@ -3038,6 +3074,12 @@ LogicalResult AsmPrinter::printAlias(Attribute attr) {
 LogicalResult AsmPrinter::printAlias(Type type) {
   assert(impl && "expected AsmPrinter::printAlias to be overriden");
   return impl->printAlias(type);
+}
+
+bool AsmPrinter::hasTypeAliasDefinition(Type type) {
+  // A printer without an implementation, such as the one that collects the
+  // aliases, prints every type in full.
+  return impl && impl->hasTypeAliasDefinition(type);
 }
 
 void AsmPrinter::printAttributeWithoutType(Attribute attr) {
@@ -4159,7 +4201,8 @@ void Operation::print(raw_ostream &os, const OpPrintingFlags &printerFlags) {
 }
 void Operation::print(raw_ostream &os, AsmState &state) {
   OperationPrinter printer(os, state.getImpl());
-  if (!getParent() && !state.getPrinterFlags().shouldUseLocalScope()) {
+  if (state.getPrinterFlags().shouldAlwaysUseAliases() ||
+      (!getParent() && !state.getPrinterFlags().shouldUseLocalScope())) {
     state.getImpl().initializeAliases(this);
     printer.printTopLevelOperation(this);
   } else {

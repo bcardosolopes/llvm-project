@@ -1726,6 +1726,7 @@ defm gnu_inline_asm : BoolFOption<"gnu-inline-asm",
           "Disable GNU style inline asm">,
   PosFlag<SetTrue>>;
 
+
 def fno_profile_sample_use : Flag<["-"], "fno-profile-sample-use">, Group<f_Group>,
     Visibility<[ClangOption, CLOption]>;
 def fprofile_sample_use_EQ : Joined<["-"], "fprofile-sample-use=">,
@@ -1827,6 +1828,8 @@ def fmcdc_max_test_vectors_EQ : Joined<["-"], "fmcdc-max-test-vectors=">,
   Group<f_Group>, Visibility<[CC1Option]>,
   HelpText<"Maximum number of test vectors in MC/DC coverage">,
   MarshallingInfoInt<CodeGenOpts<"MCDCMaxTVs">, "0x7FFFFFFE">;
+
+
 def fprofile_generate : Flag<["-"], "fprofile-generate">,
     Group<f_Group>, Visibility<[ClangOption, CLOption, FlangOption, FC1Option]>,
     HelpText<"Generate instrumented code to collect execution counts into default.profraw (overridden by LLVM_PROFILE_FILE env var)">;
@@ -2411,6 +2414,18 @@ def fmemory_profile_use_EQ : Joined<["-"], "fmemory-profile-use=">,
     HelpText<"Use memory profile for profile-guided memory optimization">,
     MarshallingInfoString<CodeGenOpts<"MemoryProfileUsePath">>;
 
+defm copyprof : BoolFOption<"copyprof",
+  CodeGenOpts<"CopyProf">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option], "Enable">,
+  NegFlag<SetFalse, [], [ClangOption], "Disable">,
+  BothFlags<[], [ClangOption], " copy profiling">>;
+def fcopyprof_static_size_threshold_EQ
+    : Joined<["-"], "fcopyprof-static-size-threshold=">,
+      Group<f_Group>, Visibility<[ClangOption, CC1Option]>,
+      MetaVarName<"<N>">,
+      HelpText<"Minimum C++ object size in bytes to enable CopyProf instrumentation (default: 16).">,
+      MarshallingInfoInt<CodeGenOpts<"CopyProfStaticSizeThreshold">, "16">;
+
 // Begin sanitizer flags. These should all be core options exposed in all driver
 // modes.
 let Visibility = [ClangOption, CC1Option, CLOption] in {
@@ -2421,6 +2436,14 @@ def fsanitize_EQ : CommaJoined<["-"], "fsanitize=">, Group<f_clang_Group>,
                             "or suspicious behavior. See user manual for available checks">;
 def fno_sanitize_EQ : CommaJoined<["-"], "fno-sanitize=">, Group<f_clang_Group>,
                       Visibility<[ClangOption, CLOption]>;
+def fsanitize_ignore_for_ubsan_feature_EQ
+    : CommaJoined<["-"], "fsanitize-ignore-for-ubsan-feature=">,
+      Group<f_clang_Group>,
+      MetaVarName<"<check>">,
+      HelpText<
+          "Prevents `__has_feature(undefined_behavior_sanitizer)` from "
+          "evaluating true for "
+          "these UBSan checks. See user manual for available UBSan checks">;
 
 def fsanitize_ignorelist_EQ : Joined<["-"], "fsanitize-ignorelist=">,
   Group<f_clang_Group>, HelpText<"Path to ignorelist file for sanitizers">;
@@ -3211,11 +3234,391 @@ def clangir_disable_verifier : Flag<["-"], "clangir-disable-verifier">,
 
 defm clangir : BoolFOption<"clangir",
   FrontendOpts<"UseClangIRPipeline">, DefaultFalse,
-  PosFlag<SetTrue, [], [ClangOption, CC1Option], "Use the ClangIR pipeline to compile">,
-  NegFlag<SetFalse, [], [ClangOption, CC1Option], "Use the AST -> LLVM pipeline to compile">,
+  PosFlag<SetTrue, [NoArgumentUnused], [ClangOption, CC1Option], "Use the ClangIR pipeline to compile">,
+  NegFlag<SetFalse, [NoArgumentUnused], [ClangOption, CC1Option], "Use the AST -> LLVM pipeline to compile">,
   BothFlags<[], [ClangOption, CC1Option], "">>;
+// Driver-only: it selects a different linker, and never reaches cc1.
+def fclangir_lto : Flag<["-"], "fclangir-lto">, Visibility<[ClangOption]>,
+  Flags<[NoArgumentUnused]>,
+  HelpText<"At link time, merge the ClangIR carried by the input objects, "
+           "lower it as one module and link the result in their place. Acts "
+           "only on objects built with -fclangir-fat-objects; a link whose "
+           "inputs carry no ClangIR is left exactly as it was. Implemented "
+           "for GNU-style linkers only, and ignored by every other toolchain">;
+def fno_clangir_lto : Flag<["-"], "fno-clangir-lto">,
+  Visibility<[ClangOption]>, Flags<[NoArgumentUnused]>,
+  HelpText<"Do not run the ClangIR link-time pipeline">;
+// The counterpart of --ld-path= for the wrapper that -fclangir-lto substitutes
+// for the linker. Without it the wrapper has to be a sibling of clang or on
+// PATH, which it is not under a build system that gives every binary its own
+// output directory.
+def fclangir_lto_wrapper_EQ : Joined<["-"], "fclangir-lto-wrapper=">,
+  Visibility<[ClangOption]>, Flags<[NoArgumentUnused]>,
+  MetaVarName<"<path>">,
+  HelpText<"Use <path> as the cir-link-wrapper executable that -fclangir-lto "
+           "runs in place of the linker, instead of looking it up next to "
+           "clang">;
+// -Xlinker for the wrapper. The wrapper in turn runs cir-link, cir-translate
+// and clang, and looks each up beside itself; a build system that gives every
+// binary its own output directory has to say where they are, and this is the
+// seam for saying it without the driver learning an option per tool.
+def Xclangir_lto : Separate<["-"], "Xclangir-lto">, Visibility<[ClangOption]>,
+  Flags<[NoArgumentUnused]>, MetaVarName<"<arg>">,
+  HelpText<"Pass <arg> to cir-link-wrapper">;
+
+defm clangir_fat_objects : BoolFOption<"clangir-fat-objects",
+  FrontendOpts<"ClangIRFatObjects">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "Emit an object that carries its ClangIR in a .cir section as well "
+          "as native code, so it can be consumed either by an ordinary link "
+          "or by a CIR link-time pipeline">,
+  NegFlag<SetFalse>, BothFlags<[], [ClangOption, CC1Option], "">>;
+defm clangir_fat_objects_debug_info : BoolFOption<"clangir-fat-objects-debug-info",
+  FrontendOpts<"ClangIRFatObjectsDebugInfo">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "With -fclangir-fat-objects and debug information, record on the "
+          "ClangIR of the object each function's finished debug information "
+          "as this compile emits it, so that whoever lowers that ClangIR "
+          "without the AST emits the same">,
+  NegFlag<SetFalse>, BothFlags<[], [ClangOption, CC1Option], "">>;
+defm clangir_debug_info_at_cirgen : BoolFOption<"clangir-debug-info-at-cirgen",
+  FrontendOpts<"ClangIRDebugInfoAtCIRGen">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "With debug information, describe the unit's debug information "
+          "while generating its ClangIR, with the builder classic code "
+          "generation uses. With -fclangir-fat-objects, record it on the "
+          "ClangIR of the object, without lowering it; without, the object's "
+          "own lowering takes it, and runs CIR mem2reg as it does without "
+          "debug information">,
+  NegFlag<SetFalse>, BothFlags<[], [ClangOption, CC1Option], "">>;
+defm clangir_only_objects : BoolFOption<"clangir-only-objects",
+  FrontendOpts<"ClangIROnlyObjects">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "With -fclangir-fat-objects, generate no native code: the object "
+          "carries its ClangIR and, in place of optimized bitcode, the "
+          "unoptimized LLVM IR it lowers to, which a link reads only to "
+          "resolve symbols. Only a link that builds the code from the ClangIR "
+          "can use the object">,
+  NegFlag<SetFalse>, BothFlags<[], [ClangOption, CC1Option], "">>;
+defm clangir_symtab_objects : BoolFOption<"clangir-symtab-objects",
+  FrontendOpts<"ClangIRSymtabObjects">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "With -fclangir-only-objects, the object's bitcode carries only the "
+          "symbols: every function body is unreachable and every variable is "
+          "zero. LTO refuses to generate code from it">,
+  NegFlag<SetFalse>, BothFlags<[], [ClangOption, CC1Option], "">>;
+def fclangir_classic_debug_types : Flag<["-"], "fclangir-classic-debug-types">,
+  Visibility<[CC1Option]>,
+  HelpText<"Describe record and enumeration types in ClangIR's debug info "
+           "with the types classic CodeGen builds">,
+  MarshallingInfoFlag<FrontendOpts<"ClangIRClassicDebugTypes">>;
 def emit_cir : Flag<["-"], "emit-cir">, Visibility<[ClangOption, CC1Option]>,
   Group<Action_Group>, HelpText<"Build ASTs and then lower to ClangIR">;
+defm clangir_call_conv_lowering : BoolFOption<"clangir-call-conv-lowering",
+  FrontendOpts<"ClangIRCallConvLowering">, DefaultTrue,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option], "Enable CIR calling convention lowering pass">,
+  NegFlag<SetFalse, [], [ClangOption, CC1Option], "Disable CIR calling convention lowering pass">,
+  BothFlags<[], [ClangOption, CC1Option], "">>;
+defm clangir_direct_lowering : BoolFOption<"clangir-direct-lowering",
+  FrontendOpts<"ClangIRDirectLowering">, DefaultTrue,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option], "Lower directly from CIR to LLVM">,
+  NegFlag<SetFalse, [], [ClangOption, CC1Option], "Lower through MLIR core dialects to LLVM">,
+  BothFlags<[], [ClangOption, CC1Option], "">>;
+defm clangir_analysis_only : BoolFOption<"clangir-analysis-only",
+  FrontendOpts<"ClangIRAnalysisOnly">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option], "Only run ClangIR analysis passes">,
+  NegFlag<SetFalse, [], [ClangOption, CC1Option], "">,
+  BothFlags<[], [ClangOption, CC1Option], "">>;
+defm clangir_idiom_recognizer : BoolFOption<"clangir-idiom-recognizer",
+  FrontendOpts<"ClangIRIdiomRecognizer">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option], "Enable CIR idiom recognizer pass">,
+  NegFlag<SetFalse, [], [ClangOption, CC1Option], "">,
+  BothFlags<[], [ClangOption, CC1Option], "">>;
+def fclangir_idiom_recognizer_EQ : Joined<["-"], "fclangir-idiom-recognizer=">,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<"Configure CIR idiom recognizer pass">,
+  MarshallingInfoString<FrontendOpts<"ClangIRIdiomRecognizerOpts">>;
+defm clangir_lib_opt : BoolFOption<"clangir-lib-opt",
+  FrontendOpts<"ClangIRLibOpt">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option], "Enable CIR library optimization pass">,
+  NegFlag<SetFalse, [], [ClangOption, CC1Option], "">,
+  BothFlags<[], [ClangOption, CC1Option], "">>;
+def fclangir_lib_opt_EQ : Joined<["-"], "fclangir-lib-opt=">,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<"Configure CIR library optimization pass">,
+  MarshallingInfoString<FrontendOpts<"ClangIRLibOptOpts">>;
+def fclangir_lifetime_check_EQ : Joined<["-"], "fclangir-lifetime-check=">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"Run lifetime checker">,
+  MarshallingInfoString<FrontendOpts<"ClangIRLifetimeCheckOpts">>;
+def fclangir_lifetime_check : Flag<["-"], "fclangir-lifetime-check">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  Alias<fclangir_lifetime_check_EQ>, AliasArgs<["history=invalid,null"]>,
+  HelpText<"Run lifetime checker">;
+def clangir_verify_diagnostics : Flag<["-"], "clangir-verify-diagnostics">,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<"ClangIR: Enable diagnostic verification in MLIR, similar to clang's -verify">,
+  MarshallingInfoFlag<FrontendOpts<"ClangIRVerifyDiags">>;
+def clangir_verify_diagnostics_only_expected :
+  Flag<["-"], "clangir-verify-diagnostics-only-expected">,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<"ClangIR: With -clangir-verify-diagnostics, check only that the "
+           "expected-* diagnostics were produced; ignore any others instead of "
+           "failing on them">,
+  MarshallingInfoFlag<FrontendOpts<"ClangIRVerifyDiagsOnlyExpected">>;
+def fcir_output : Flag<["-"], "fcir-output">,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<"Save CIR output alongside object file">;
+def fcir_output_EQ : Joined<["-"], "fcir-output=">,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<"Save CIR output to specified file">,
+  MarshallingInfoString<FrontendOpts<"ClangIROutputFile">>;
+def fclangir_build_deferred_threshold_EQ : Joined<["-"], "fclangir-build-deferred-threshold=">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"ClangIR (internal): Control the recursion level for calls to emitDeferred (defaults to 500)">,
+  MarshallingInfoInt<CodeGenOpts<"ClangIRBuildDeferredThreshold">, "500u">;
+def fclangir_skip_system_headers : Flag<["-"], "fclangir-skip-system-headers">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"ClangIR (internal): emitDeferred skip functions defined in system headers">,
+  MarshallingInfoFlag<CodeGenOpts<"ClangIRSkipFunctionsFromSystemHeaders">>;
+def fclangir_local_static_init_op : Flag<["-"], "fclangir-local-static-init-op">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"ClangIR: emit the thread-safe initialization of a function-local "
+           "static as a cir.local_static_init region; LoweringPrepare lowers "
+           "it to the guard protocol">,
+  MarshallingInfoFlag<CodeGenOpts<"ClangIRLocalStaticInitOp">>;
+def fclangir_classic_fidelity : Flag<["-"], "fclangir-classic-fidelity">,
+  Visibility<[ClangOption]>, Group<f_Group>,
+  HelpText<"ClangIR: turn on every -fclangir-classic-* option and leave "
+           "mem2reg to LLVM, so the LLVM IR matches classic CodeGen's shape">;
+def fclangir_classic_loop_layout : Flag<["-"], "fclangir-classic-loop-layout">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"ClangIR: lay out loop blocks in classic CodeGen's order">,
+  MarshallingInfoFlag<CodeGenOpts<"ClangIRClassicLoopLayout">>;
+def fclangir_classic_tail_merge : Flag<["-"], "fclangir-classic-tail-merge">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"ClangIR: tail-merge only the copies of one source construct, "
+           "which classic CodeGen emits once">,
+  MarshallingInfoFlag<CodeGenOpts<"ClangIRClassicTailMerge">>;
+def fclangir_classic_pointer_sub : Flag<["-"], "fclangir-classic-pointer-sub">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"ClangIR: widen the index of pointer minus integer before negating "
+           "it, as classic CodeGen does">,
+  MarshallingInfoFlag<CodeGenOpts<"ClangIRClassicPointerSub">>;
+def fclangir_classic_branches : Flag<["-"], "fclangir-classic-branches">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"ClangIR: branch on the operand of a logical not with the "
+           "destinations swapped, as classic CodeGen does">,
+  MarshallingInfoFlag<CodeGenOpts<"ClangIRClassicBranches">>;
+def fclangir_classic_eval_order : Flag<["-"], "fclangir-classic-eval-order">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"ClangIR: emit an array subscript's base before its index, in "
+           "lexical order, as classic CodeGen does">,
+  MarshallingInfoFlag<CodeGenOpts<"ClangIRClassicEvalOrder">>;
+def fclangir_classic_returns : Flag<["-"], "fclangir-classic-returns">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"ClangIR: return through one block at the end of the function and "
+           "lay terminate landing pads out last, as classic CodeGen does">,
+  MarshallingInfoFlag<CodeGenOpts<"ClangIRClassicReturns">>;
+def fclangir_classic_cleanups : Flag<["-"], "fclangir-classic-cleanups">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"ClangIR: send every exit from a scope through one shared cleanup "
+           "block that dispatches on a destination index, as classic CodeGen "
+           "does">,
+  MarshallingInfoFlag<CodeGenOpts<"ClangIRClassicCleanups">>;
+def fclangir_classic_alloca_order : Flag<["-"], "fclangir-classic-alloca-order">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"ClangIR: order the hoisted allocas of a function as classic "
+           "CodeGen does">,
+  MarshallingInfoFlag<CodeGenOpts<"ClangIRClassicAllocaOrder">>;
+def emit_mlir_EQ : Joined<["-"], "emit-mlir=">,
+  Visibility<[ClangOption, CC1Option]>,
+  Group<Action_Group>, HelpText<"Build ASTs and then lower to MLIR">,
+  Values<"llvm,core,cir,cir-prepare,cir-abi,cir-flat">;
+def emit_mlir : Flag<["-"], "emit-mlir">,
+  Visibility<[ClangOption, CC1Option, FC1Option]>,
+  Group<Action_Group>, HelpText<"Emit MLIR output">;
+def fclangir_mem2reg : Flag<["-"], "fclangir-mem2reg">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"Enable mem2reg on the flat ClangIR">,
+  MarshallingInfoFlag<FrontendOpts<"ClangIREnableMem2Reg">>;
+def fno_clangir_mem2reg : Flag<["-"], "fno-clangir-mem2reg">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"Disable mem2reg on the flat ClangIR">;
+def fclangir_function_devirt : Flag<["-"], "fclangir-function-devirt">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"Enable std::function devirtualization on ClangIR">,
+  MarshallingInfoFlag<FrontendOpts<"ClangIREnableFunctionDevirt">>;
+def fclangir_function_devirt_ipa : Flag<["-"], "fclangir-function-devirt-ipa">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"Enable interprocedural std::function devirtualization on ClangIR">,
+  MarshallingInfoFlag<FrontendOpts<"ClangIREnableFunctionDevirtIPA">>;
+def fclangir_function_devirt_ipa_clone_budget_EQ
+    : Joined<["-"], "fclangir-function-devirt-ipa-clone-budget=">,
+      Visibility<[ClangOption, CC1Option]>,
+      Group<f_Group>,
+      HelpText<
+          "Maximum number of IPA-specialized clones to create per original "
+          "callee function (default: 4). Additional call sites fall back to "
+          "the indirect call.">,
+      MarshallingInfoInt<
+          FrontendOpts<"ClangIRFunctionDevirtIPAClonesPerFunction">, "4">;
+def fclangir_function_devirt_ipa_module_clone_budget_EQ
+    : Joined<["-"], "fclangir-function-devirt-ipa-module-clone-budget=">,
+      Visibility<[ClangOption, CC1Option]>,
+      Group<f_Group>,
+      HelpText<
+          "Maximum number of IPA-specialized clones to create across the "
+          "entire module (default: 100). Additional call sites fall back to "
+          "the indirect call.">,
+      MarshallingInfoInt<
+          FrontendOpts<"ClangIRFunctionDevirtIPAClonesPerModule">, "100">;
+defm clangir_force_instantiation : BoolFOption<"clangir-force-instantiation",
+  FrontendOpts<"ClangIRForceInstantiation">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "Emit extra implicit/template instantiations that ClangIR "
+          "optimizations need in order to fire. A pass can only rewrite a call "
+          "to a function the module actually contains, so a translation unit "
+          "that never uses a special member never emits it and the pass sees "
+          "the type as if it lacked one. Each consumer additionally checks its "
+          "own enable flag, so this alone emits nothing">,
+  NegFlag<SetFalse, [], [ClangOption, CC1Option],
+          "Do not emit extra instantiations for ClangIR optimizations">,
+  BothFlags<[], [ClangOption, CC1Option], "">>;
+defm clangir_inline : BoolFOption<"clangir-inline",
+  FrontendOpts<"ClangIREnableInline">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "Inline small and single-use functions on the flat ClangIR">,
+  NegFlag<SetFalse, [], [ClangOption], "Do not inline on the flat ClangIR">,
+  BothFlags<[], [ClangOption, CC1Option], "">>;
+def fclangir_inline_threshold_EQ : Joined<["-"], "fclangir-inline-threshold=">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>, MetaVarName<"<N>">,
+  HelpText<"Largest weighted callee size -fclangir-inline inlines at any call "
+           "site (default: the inliner's own)">,
+  MarshallingInfoInt<FrontendOpts<"ClangIRInlineThreshold">, "~0u">;
+def fclangir_move_opt : Flag<["-"], "fclangir-move-opt">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"Enable move semantic optimizations on ClangIR">,
+  MarshallingInfoFlag<FrontendOpts<"ClangIREnableMoveOpt">>;
+def fclangir_refcount_opt : Flag<["-"], "fclangir-refcount-opt">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"Enable shared_ptr refcount pair elimination on ClangIR. Known "
+           "unsound: do not enable">,
+  MarshallingInfoFlag<FrontendOpts<"ClangIREnableRefcountOpt">>;
+def fclangir_refcount_opt_xfunc_clone :
+  Flag<["-"], "fclangir-refcount-opt-xfunc-clone">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"Enable multi-caller function cloning for cross-function "
+           "refcount elimination on ClangIR. Known unsound: do not enable">,
+  MarshallingInfoFlag<FrontendOpts<"ClangIREnableRefcountOptXfuncClone">>;
+def fclangir_refcount_opt_agg : Flag<["-"], "fclangir-refcount-opt-agg">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"Run cir-refcount-opt with its aggregate phase: shared_ptr members "
+           "of local aggregates borrow their source on paths that discard the "
+           "aggregate (implies -fclangir-refcount-opt), on ClangIR. Known "
+           "unsound: do not enable">,
+  MarshallingInfoFlag<FrontendOpts<"ClangIREnableRefcountOptAgg">>;
+def fclangir_vector_reserve_opt : Flag<["-"], "fclangir-vector-reserve-opt">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"Enable vector reserve capacity check elimination on ClangIR">,
+  MarshallingInfoFlag<FrontendOpts<"ClangIREnableVectorReserveOpt">>;
+def fclangir_make_shared_stack_promo : Flag<["-"], "fclangir-make-shared-stack-promo">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"Enable make_shared stack promotion on ClangIR">,
+  MarshallingInfoFlag<FrontendOpts<"ClangIREnableMakeSharedStackPromo">>;
+def fclangir_dead_moved_from_dtor
+    : Flag<["-"], "fclangir-dead-moved-from-dtor">,
+      Visibility<[ClangOption, CC1Option]>,
+      Group<f_Group>,
+      HelpText<"Enable dead moved-from destructor elimination on ClangIR">,
+      MarshallingInfoFlag<FrontendOpts<"ClangIREnableDeadMovedFromDtor">>;
+def fclangir_dead_moved_from_dtor_ipa
+    : Flag<["-"], "fclangir-dead-moved-from-dtor-ipa">,
+      Visibility<[ClangOption, CC1Option]>,
+      Group<f_Group>,
+      HelpText<"Enable interprocedural dead moved-from destructor elimination "
+               "on ClangIR (callee-always-moves-param analysis)">,
+      MarshallingInfoFlag<FrontendOpts<"ClangIREnableDeadMovedFromDtorIPA">>;
+
+// -fclangir-emit-pass-remarks[=<mode>]. The bare flag and the =<mode> form feed
+// a single ClangIREmitPassRemarks enum; Parse/Generate are handled manually in
+// CompilerInvocation.cpp. Bare == "stream" for back-compat.
+def fclangir_emit_pass_remarks : Flag<["-"], "fclangir-emit-pass-remarks">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"Turn on applied/missed-optimization remarks for all CIR "
+           "optimization passes (defaults to =stream). Routes pass-emitted "
+           "remarks through clang's -Rpass / -Rpass-missed infrastructure "
+           "with the cir-* prefix. Off by default (rejection remarks can be "
+           "very large on real builds).">;
+def fclangir_emit_pass_remarks_EQ
+  : Joined<["-"], "fclangir-emit-pass-remarks=">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  Values<"stream,embed">,
+  HelpText<"Turn on applied/missed-optimization remarks for all CIR "
+           "optimization passes with the given output transport: 'stream' "
+           "(default; route through -Rpass / -Rpass-missed) or 'embed' "
+           "(serialize the same records into the .cir_opportunity object-file "
+           "section instead of the diagnostic stream).">;
+def fno_clangir_emit_pass_remarks : Flag<["-"], "fno-clangir-emit-pass-remarks">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"Disable -fclangir-emit-pass-remarks (the default).">;
+
+// -fclangir-opt-evaluate-only. ONE global switch that puts every CIR
+// optimization pass into analysis-only (evaluate-only / dry-run) mode: the pass
+// runs its REAL detection/classification (emitting applied/missed remarks and
+// bumping its ALWAYS_ENABLED_STATISTIC counters exactly as in a transform run)
+// but SKIPS the IR-mutating step, so the "would-fire" count equals what the pass
+// would actually transform without changing the IR. Orthogonal to
+// -fclangir-emit-pass-remarks (EMIT axis). Off by default.
+def fclangir_opt_evaluate_only : Flag<["-"], "fclangir-opt-evaluate-only">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"Run the CIR optimization passes in analysis-only "
+           "(evaluate-only) mode: they perform their real detection and "
+           "classification (still emitting remarks and bumping counters) but "
+           "skip the IR-mutating transform, so the reported opportunity count "
+           "matches what the pass would transform without mutating the IR. Off "
+           "by default.">,
+  MarshallingInfoFlag<FrontendOpts<"ClangIROptEvaluateOnly">>;
+
+// Per-pass tuning knobs, as data. The CIR optimization passes carry internal budgets
+// (points-to set sizes, solver work caps, per-function operation limits) that
+// were compile-time constants, so sweeping one meant rebuilding clang per
+// candidate value. The file is
+//   { "<pass>": { "<knob>": <int>, ... }, ... }
+// keyed by the same pass names the evaluate-only census prints, so a name can
+// be copied straight from a blocker table into a knob file. Anything absent
+// keeps its compiled-in default; an empty file is exactly today's behavior.
+// Unknown names and out-of-range values are errors, not silent skips.
+def fclangir_opt_knobs_EQ
+    : Joined<["-"], "fclangir-opt-knobs=">,
+      Visibility<[ClangOption, CC1Option]>,
+      Group<f_Group>,
+      MetaVarName<"<file>">,
+      HelpText<
+          "JSON file of per-pass tuning knobs for the CIR optimization "
+          "passes, as {\"pass\": {\"knob\": value}}. Unset knobs keep their "
+          "compiled-in defaults.">,
+      MarshallingInfoString<FrontendOpts<"ClangIROptKnobsFile">>;
+
+def fstd_lib_stats : Flag<["-"], "fstd-lib-stats">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>,
+  HelpText<"Enable gathering statistics about the std libary from the AST.">,
+  MarshallingInfoFlag<FrontendOpts<"StdLibStats">>;
+def fstd_lib_stats_EQ : Joined<["-"], "fstd-lib-stats=">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>, MetaVarName<"<mode>">,
+  HelpText<"Enable gathering statistics about the std libary from the AST. "
+           "<mode> is 'json' (default: write the report to stderr) or 'embed' "
+           "(embed the report in the .stdlib_stats section of the output "
+           "object).">,
+  MarshallingInfoString<FrontendOpts<"StdLibStatsMode">>;
+def fstd_lib_stats_libs_EQ : Joined<["-"], "fstd-lib-stats-libs=">,
+  Visibility<[ClangOption, CC1Option]>, Group<f_Group>, MetaVarName<"<libs>">,
+  HelpText<"Comma-separated list of additional top-level namespaces to census "
+           "alongside the std library with -fstd-lib-stats, e.g. "
+           "'folly,absl,unifex'. The std library and the C standard library "
+           "are always censused.">,
+  MarshallingInfoString<FrontendOpts<"StdLibStatsLibs">>;
+
 /// ClangIR-specific options - END
 
 def flto_EQ : Joined<["-"], "flto=">,
@@ -4571,6 +4974,12 @@ defm virtual_function_elimination : BoolFOption<"virtual-function-elimination",
   PosFlag<SetTrue, [], [ClangOption, CC1Option],
           "Enables dead virtual function elimination optimization. Requires -flto=full">,
   NegFlag<SetFalse>, BothFlags<[], [ClangOption, CLOption]>>;
+defm mark_polymorphic_typeid : BoolFOption<"mark-polymorphic-typeid",
+  CodeGenOpts<"MarkPolymorphicTypeid">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "Emit the RTTI read of each polymorphic typeid as llvm.typeid.load, "
+          "naming its operand's static type, and record that in the module">,
+  NegFlag<SetFalse>>;
 
 def fwrapv : Flag<["-"], "fwrapv">, Group<f_Group>,
   Visibility<[ClangOption, CLOption, CC1Option, FlangOption, FC1Option]>,
@@ -7545,7 +7954,8 @@ defm analyzed_objects_for_unparse : OptOutFC1FFlag<"analyzed-objects-for-unparse
 
 def emit_fir : Flag<["-"], "emit-fir">, Group<Action_Group>,
   HelpText<"Build the parse tree, then lower it to FIR">;
-def emit_mlir : Flag<["-"], "emit-mlir">, Alias<emit_fir>;
+// Note: emit-mlir was previously an Alias<emit_fir> for Flang only.
+// Now it's a separate option visible to both Clang (for CIR) and Flang.
 
 def emit_hlfir : Flag<["-"], "emit-hlfir">, Group<Action_Group>,
   HelpText<"Build the parse tree, then lower it to HLFIR">;

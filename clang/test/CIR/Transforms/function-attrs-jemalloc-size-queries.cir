@@ -1,0 +1,94 @@
+// RUN: split-file %s %t
+// RUN: cir-opt %t/pos.cir --cir-function-attrs -o %t/pos.out.cir
+// RUN: FileCheck %s --input-file=%t/pos.out.cir --check-prefix=CIR
+// RUN: cir-translate --cir-to-llvmir %t/pos.out.cir -o %t/pos.out.ll
+// RUN: FileCheck %s --input-file=%t/pos.out.ll --check-prefix=LLVM
+// RUN: cir-opt %t/neg.cir --cir-function-attrs -o %t/neg.out.cir
+// RUN: FileCheck %s --input-file=%t/neg.out.cir --check-prefix=NEG
+//
+// Verifies `FunctionAttrsPass` stamps `memory(inaccessiblemem: readwrite)`,
+// `nothrow`, `willreturn`, `nofree`, `nosync`, `norecurse`, `nocallback` (and
+// `cir.noescape` on `ptr`) on allocator size-query helpers `nallocx`,
+// `sallocx`, and `malloc_usable_size` (including `je_`-prefixed forms), while
+// rejecting mismatched signatures, `-fno-builtin-*`, and mutating/hook-capable
+// `dallocx` / `sdallocx` / `mallocx`.
+
+//--- pos.cir
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!u64i = !cir.int<u, 64>
+!void = !cir.void
+
+// CIR: #[[INACC_DECL:.*]] = #cir<extra({memory = array<i32: 0, 0, 3, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+// CIR: #[[INACC_WRAP:.*]] = #cir<extra({memory = array<i32: 0, 0, 3, 0>, nofree, norecurse, nosync, willreturn})>
+
+module {
+  // CIR: cir.func private @nallocx(!u64i, !s32i) -> !u64i extra(#[[INACC_DECL]])
+  cir.func private @nallocx(!u64i, !s32i) -> !u64i
+
+  // CIR: cir.func private @je_nallocx(!u32i, !s32i) -> !u32i extra(#[[INACC_DECL]])
+  cir.func private @je_nallocx(!u32i, !s32i) -> !u32i
+
+  // CIR: cir.func private @sallocx(!cir.ptr<!void> {cir.noescape}, !s32i) -> !u64i extra(#[[INACC_DECL]])
+  cir.func private @sallocx(!cir.ptr<!void>, !s32i) -> !u64i
+
+  // CIR: cir.func private @je_sallocx(!cir.ptr<!void> {cir.noescape}, !s32i) -> !u64i extra(#[[INACC_DECL]])
+  cir.func private @je_sallocx(!cir.ptr<!void>, !s32i) -> !u64i
+
+  // CIR: cir.func private @malloc_usable_size(!cir.ptr<!void> {cir.noescape}) -> !u64i extra(#[[INACC_DECL]])
+  cir.func private @malloc_usable_size(!cir.ptr<!void>) -> !u64i
+
+  // CIR: cir.func private @je_malloc_usable_size(!cir.ptr<!void> {cir.noescape}) -> !u64i extra(#[[INACC_DECL]])
+  cir.func private @je_malloc_usable_size(!cir.ptr<!void>) -> !u64i
+
+  // Caller propagation: wrapper calling `nallocx` + `malloc_usable_size` gets
+  // `memory(inaccessiblemem: readwrite)` + `cir.noescape` on `%p`!
+  // CIR: cir.func dso_local @wrap_queries(%arg0: !cir.ptr<!void> {cir.noescape, cir.readnone}, %arg1: !u64i) -> !u64i extra(#[[INACC_WRAP]])
+  cir.func dso_local @wrap_queries(%p: !cir.ptr<!void>, %n: !u64i) -> !u64i {
+    %z = cir.const #cir.int<0> : !s32i
+    %a = cir.call @nallocx(%n, %z) : (!u64i, !s32i) -> !u64i
+    %b = cir.call @malloc_usable_size(%p) : (!cir.ptr<!void>) -> !u64i
+    %s = cir.binop(add, %a, %b) : !u64i
+    cir.return %s : !u64i
+  }
+}
+
+// LLVM: declare {{.*}}i64 @nallocx(i64, i32) #[[ATTR:[0-9]+]]
+// LLVM: declare {{.*}}i64 @sallocx(ptr captures(none), i32) #[[ATTR]]
+// LLVM: declare {{.*}}i64 @malloc_usable_size(ptr captures(none)) #[[ATTR]]
+// LLVM: attributes #[[ATTR]] = { {{.*}}nofree {{.*}}norecurse {{.*}}nosync {{.*}}nounwind {{.*}}willreturn memory(inaccessiblemem: readwrite) }
+
+//--- neg.cir
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!u64i = !cir.int<u, 64>
+!void = !cir.void
+#no_nb = #cir<extra({"no-builtin-nallocx"})>
+
+module {
+  // `-fno-builtin-nallocx` -> untouched.
+  // NEG: cir.func private @nallocx(!u64i, !s32i) -> !u64i{{$}}
+  cir.func private @nallocx(!u64i, !s32i) -> !u64i
+
+  // Signed size arg on `malloc_usable_size` -> untouched.
+  // NEG: cir.func private @malloc_usable_size(!cir.ptr<!void>) -> !s64i{{$}}
+  cir.func private @malloc_usable_size(!cir.ptr<!void>) -> !s64i
+
+  // Wrong return/arg width mismatch on `sallocx` -> untouched.
+  // NEG: cir.func private @sallocx(!cir.ptr<!void>, !u64i) -> !u64i{{$}}
+  cir.func private @sallocx(!cir.ptr<!void>, !u64i) -> !u64i
+
+  // Hook-capable allocator/deallocator APIs stay untouched.
+  // NEG: cir.func private @dallocx(!cir.ptr<!void>, !s32i){{$}}
+  cir.func private @dallocx(!cir.ptr<!void>, !s32i)
+  // NEG: cir.func private @sdallocx(!cir.ptr<!void>, !u64i, !s32i){{$}}
+  cir.func private @sdallocx(!cir.ptr<!void>, !u64i, !s32i)
+  // NEG: cir.func private @mallocx(!u64i, !s32i) -> !cir.ptr<!void>{{$}}
+  cir.func private @mallocx(!u64i, !s32i) -> !cir.ptr<!void>
+
+  cir.func dso_local @disable_nallocx(%n: !u64i) -> !u64i extra(#no_nb) {
+    %z = cir.const #cir.int<0> : !s32i
+    %r = cir.call @nallocx(%n, %z) : (!u64i, !s32i) -> !u64i
+    cir.return %r : !u64i
+  }
+}

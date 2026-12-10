@@ -1,0 +1,74 @@
+// RUN: cir-opt %s --cir-function-attrs -o - | FileCheck %s --check-prefix=ON
+// RUN: cir-opt %s --cir-function-attrs="lib-funcs=false" -o - | FileCheck %s --check-prefix=OFF
+
+// Verifies `FunctionAttrsPass::inferLibFuncAttrs` infers read-only, non-escaping,
+// `nothrow`/`willreturn`/`nofree`/`nosync`/`norecurse`/`nocallback` attributes
+// on GNU libstdc++ `extern template` `std::__cxx11::basic_string<char>` and
+// `basic_string<wchar_t>` search and non-throwing `compare` declarations (and
+// propagates them to callers), while leaving throwing `compare(pos, n, ...)`
+// overloads, mismatched signatures, and `no-builtin-*` symbols untouched.
+
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!u64i = !cir.int<u, 64>
+!str = !cir.record<struct "std::__cxx11::basic_string<char>" {!cir.ptr<!s8i>, !u64i}>
+!wstr = !cir.record<struct "std::__cxx11::basic_string<wchar_t>" {!cir.ptr<!s32i>, !u64i}>
+
+// ON-DAG: #[[READ_ONLY:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 1, 1, 0, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+// ON-DAG: #[[CALLER_ATTR:fn_attr[0-9]*]] = #cir<extra({memory = array<i32: 1, 1, 0, 0>, nofree, norecurse, nosync, willreturn})>
+
+module attributes {cir.triple = "x86_64-unknown-linux-gnu"} {
+  // 1-ptr char find(char, size_t)
+  // ON: cir.func private @_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEcm(!cir.ptr<!rec_std3A3A__cxx113A3Abasic_string3Cchar3E> {cir.noescape, cir.readonly}, !s8i, !u64i) -> !u64i extra(#[[READ_ONLY]])
+  // OFF: cir.func private @_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEcm(!cir.ptr<!rec_std3A3A__cxx113A3Abasic_string3Cchar3E>, !s8i, !u64i) -> !u64i
+  // OFF-NOT: cir.readonly
+  cir.func private @_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEcm(!cir.ptr<!str>, !s8i, !u64i) -> !u64i
+
+  // 2-ptr char find(const char *, size_t, size_t)
+  // ON: cir.func private @_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEPKcmm(!cir.ptr<!rec_std3A3A__cxx113A3Abasic_string3Cchar3E> {cir.noescape, cir.readonly}, !cir.ptr<!s8i> {cir.noescape, cir.readonly}, !u64i, !u64i) -> !u64i extra(#[[READ_ONLY]])
+  cir.func private @_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEPKcmm(!cir.ptr<!str>, !cir.ptr<!s8i>, !u64i, !u64i) -> !u64i
+
+  // 2-ptr char find_first_not_of(const string &, size_t)
+  // ON: cir.func private @_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE17find_first_not_ofERKS4_m(!cir.ptr<!rec_std3A3A__cxx113A3Abasic_string3Cchar3E> {cir.noescape, cir.readonly}, !cir.ptr<!rec_std3A3A__cxx113A3Abasic_string3Cchar3E> {cir.noescape, cir.readonly}, !u64i) -> !u64i extra(#[[READ_ONLY]])
+  cir.func private @_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE17find_first_not_ofERKS4_m(!cir.ptr<!str>, !cir.ptr<!str>, !u64i) -> !u64i
+
+  // 2-ptr non-throwing compare(const char *) & compare(const string &)
+  // ON: cir.func private @_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7compareEPKc(!cir.ptr<!rec_std3A3A__cxx113A3Abasic_string3Cchar3E> {cir.noescape, cir.readonly}, !cir.ptr<!s8i> {cir.noescape, cir.readonly}) -> !s32i extra(#[[READ_ONLY]])
+  cir.func private @_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7compareEPKc(!cir.ptr<!str>, !cir.ptr<!s8i>) -> !s32i
+  // ON: cir.func private @_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7compareERKS4_(!cir.ptr<!rec_std3A3A__cxx113A3Abasic_string3Cchar3E> {cir.noescape, cir.readonly}, !cir.ptr<!rec_std3A3A__cxx113A3Abasic_string3Cchar3E> {cir.noescape, cir.readonly}) -> !s32i extra(#[[READ_ONLY]])
+  cir.func private @_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7compareERKS4_(!cir.ptr<!str>, !cir.ptr<!str>) -> !s32i
+
+  // wchar_t 32-bit size_t rfind(wchar_t, uint32_t) and 2-ptr compare(const wchar_t *)
+  // ON: cir.func private @_ZNKSt7__cxx1112basic_stringIwSt11char_traitsIwESaIwEE5rfindEwj(!cir.ptr<!rec_std3A3A__cxx113A3Abasic_string3Cwchar_t3E> {cir.noescape, cir.readonly}, !s32i, !u32i) -> !u32i extra(#[[READ_ONLY]])
+  cir.func private @_ZNKSt7__cxx1112basic_stringIwSt11char_traitsIwESaIwEE5rfindEwj(!cir.ptr<!wstr>, !s32i, !u32i) -> !u32i
+  // ON: cir.func private @_ZNKSt7__cxx1112basic_stringIwSt11char_traitsIwESaIwEE7compareEPKw(!cir.ptr<!rec_std3A3A__cxx113A3Abasic_string3Cwchar_t3E> {cir.noescape, cir.readonly}, !cir.ptr<!s32i> {cir.noescape, cir.readonly}) -> !s32i extra(#[[READ_ONLY]])
+  cir.func private @_ZNKSt7__cxx1112basic_stringIwSt11char_traitsIwESaIwEE7compareEPKw(!cir.ptr<!wstr>, !cir.ptr<!s32i>) -> !s32i
+
+  // Negative 1: position-checked throwing compare(pos, count, const char *) must NOT be marked.
+  // ON: cir.func private @_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7compareEmmPKc(!cir.ptr<!rec_std3A3A__cxx113A3Abasic_string3Cchar3E>, !u64i, !u64i, !cir.ptr<!s8i>) -> !s32i{{$}}
+  cir.func private @_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7compareEmmPKc(!cir.ptr<!str>, !u64i, !u64i, !cir.ptr<!s8i>) -> !s32i
+
+  // Negative 2: mismatched signature (pointer return instead of int return).
+  // ON: cir.func private @_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE5rfindEPKcm(!cir.ptr<!rec_std3A3A__cxx113A3Abasic_string3Cchar3E>, !cir.ptr<!s8i>, !u64i) -> !cir.ptr<!s8i>{{$}}
+  cir.func private @_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE5rfindEPKcm(!cir.ptr<!str>, !cir.ptr<!s8i>, !u64i) -> !cir.ptr<!s8i>
+
+  // Caller propagates read-only + non-escaping + nothrow + willreturn + nofree + nosync + norecurse!
+  // ON: cir.func dso_local @caller_find_cmp(%arg0: !cir.ptr<!rec_std3A3A__cxx113A3Abasic_string3Cchar3E> {cir.noescape, cir.readonly}, %arg1: !cir.ptr<!s8i> {cir.noescape, cir.readonly}, %arg2: !u64i) -> !s32i extra(#[[CALLER_ATTR]])
+  cir.func dso_local @caller_find_cmp(%s: !cir.ptr<!str>, %needle: !cir.ptr<!s8i>, %n: !u64i) -> !s32i {
+    %z = cir.const #cir.int<0> : !u64i
+    %p = cir.call @_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEPKcmm(%s, %needle, %z, %n) : (!cir.ptr<!str>, !cir.ptr<!s8i>, !u64i, !u64i) -> !u64i
+    %c = cir.call @_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7compareEPKc(%s, %needle) : (!cir.ptr<!str>, !cir.ptr<!s8i>) -> !s32i
+    %pi = cir.cast integral %p : !u64i -> !s32i
+    %r = cir.binop(add, %c, %pi) : !s32i
+    cir.return %r : !s32i
+  }
+
+  // Caller of throwing compare(pos, count, const char *) must NOT get nothrow / readonly!
+  // ON: cir.func dso_local @caller_throwing_cmp(%arg0: !cir.ptr<!rec_std3A3A__cxx113A3Abasic_string3Cchar3E>, %arg1: !cir.ptr<!s8i>, %arg2: !u64i) -> !s32i {
+  cir.func dso_local @caller_throwing_cmp(%s: !cir.ptr<!str>, %needle: !cir.ptr<!s8i>, %pos: !u64i) -> !s32i {
+    %len = cir.const #cir.int<4> : !u64i
+    %c = cir.call @_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7compareEmmPKc(%s, %pos, %len, %needle) : (!cir.ptr<!str>, !u64i, !u64i, !cir.ptr<!s8i>) -> !s32i
+    cir.return %c : !s32i
+  }
+}

@@ -62,6 +62,25 @@ class EnumClassFlag<string flag, string getter> :
 //===----------------------------------------------------------------------===//
 
 //===----------------------------------------------------------------------===//
+// AliasScopeDomainAttr
+//===----------------------------------------------------------------------===//
+
+def AliasScopeDomainAttr : DialectAttribute<(attr
+  Attr<"Attribute">:$id,
+  OptionalAttribute<"StringAttr">:$description
+)>;
+
+//===----------------------------------------------------------------------===//
+// AliasScopeAttr
+//===----------------------------------------------------------------------===//
+
+def AliasScopeAttr : DialectAttribute<(attr
+  Attr<"Attribute">:$id,
+  Attr<"AliasScopeDomainAttr">:$domain,
+  OptionalAttribute<"StringAttr">:$description
+)>;
+
+//===----------------------------------------------------------------------===//
 // DIBasicTypeAttr
 //===----------------------------------------------------------------------===//
 
@@ -121,6 +140,8 @@ def DILocalVariableAttr : DialectAttribute<(attr
 
 def DISubroutineTypeAttr : DialectAttribute<(attr
   VarInt:$callingConvention,
+  EnumClassFlag<"DIFlags", "getFlags()">:$_rawflags,
+  LocalVar<"DIFlags", "(DIFlags)_rawflags">:$flags,
   OptionalArrayRef<"DITypeAttr">:$types
 )>;
 
@@ -138,7 +159,24 @@ def DICompileUnitAttr : DialectAttribute<(attr
   LocalVar<"DIEmissionKind", "(DIEmissionKind)_rawEmissionKind">:$emissionKind,
   EnumClassFlag<"DINameTableKind", "getNameTableKind()">:$_rawNameTableKind,
   LocalVar<"DINameTableKind",
-           "(DINameTableKind)_rawNameTableKind">:$nameTableKind
+           "(DINameTableKind)_rawNameTableKind">:$nameTableKind,
+  OptionalAttribute<"StringAttr">:$splitDebugFilename,
+  OptionalAttribute<"StringAttr">:$flags,
+  VarInt:$runtimeVersion,
+  VarInt:$dwoId,
+  Bool:$splitDebugInlining,
+  Bool:$debugInfoForProfiling,
+  Bool:$rangesBaseAddress,
+  OptionalAttribute<"StringAttr">:$sysroot,
+  OptionalAttribute<"StringAttr">:$sdk
+)>;
+
+def DICompileUnitListsAttr : DialectAttribute<(attr
+  Attr<"DICompileUnitAttr">:$compileUnit,
+  OptionalArrayRef<"DINodeAttr">:$importedEntities,
+  OptionalArrayRef<"DINodeAttr">:$enums,
+  OptionalArrayRef<"DINodeAttr">:$retainedTypes,
+  OptionalArrayRef<"DIGlobalVariableExpressionAttr">:$globals
 )>;
 
 //===----------------------------------------------------------------------===//
@@ -146,7 +184,7 @@ def DICompileUnitAttr : DialectAttribute<(attr
 //===----------------------------------------------------------------------===//
 
 def DISubprogramAttr : DialectAttribute<(attr
-  OptionalAttribute<"DistinctAttr">:$recId,
+  OptionalAttribute<"Attribute">:$recId,
   Bool:$isRecSelf,
   OptionalAttribute<"DistinctAttr">:$id,
   OptionalAttribute<"DICompileUnitAttr">:$compileUnit,
@@ -156,19 +194,31 @@ def DISubprogramAttr : DialectAttribute<(attr
   OptionalAttribute<"DIFileAttr">:$file,
   VarInt:$line,
   VarInt:$scopeLine,
+  EnumClassFlag<"DIFlags", "getFlags()">:$_rawDIFlags,
+  LocalVar<"DIFlags", "(DIFlags)_rawDIFlags">:$flags,
   EnumClassFlag<"DISubprogramFlags", "getSubprogramFlags()">:$_rawflags,
   LocalVar<"DISubprogramFlags", "(DISubprogramFlags)_rawflags">:$subprogramFlags,
   OptionalAttribute<"DISubroutineTypeAttr">:$type,
   OptionalArrayRef<"DINodeAttr">:$retainedNodes,
-  OptionalArrayRef<"DINodeAttr">:$annotations
+  OptionalArrayRef<"DINodeAttr">:$annotations,
+  Bool:$keyInstructions,
+  OptionalAttribute<"DIScopeAttr">:$declaration,
+  OptionalArrayRef<"DINodeAttr">:$templateParams,
+  OptionalAttribute<"DITypeAttr">:$containingType,
+  VarInt:$virtualIndex,
+  SignedVarInt:$thisAdjustment,
+  OptionalArrayRef<"DINodeAttr">:$thrownTypes
 )>;
 
 //===----------------------------------------------------------------------===//
 // DICompositeTypeAttr
 //===----------------------------------------------------------------------===//
 
+// Without an `enumKind` (every one outside the pass import) as before the
+// `enumKind`, so a container without one is written as it was.
+let cType = "DICompositeTypeAttr" in {
 def DICompositeTypeAttr : DialectAttribute<(attr
-  OptionalAttribute<"DistinctAttr">:$recId,
+  OptionalAttribute<"Attribute">:$recId,
   Bool:$isRecSelf,
   VarInt:$tag,
   OptionalAttribute<"StringAttr">:$name,
@@ -184,8 +234,49 @@ def DICompositeTypeAttr : DialectAttribute<(attr
   OptionalAttribute<"DIExpressionAttr">:$rank,
   OptionalAttribute<"DIExpressionAttr">:$allocated,
   OptionalAttribute<"DIExpressionAttr">:$associated,
-  OptionalArrayRef<"DINodeAttr">:$elements
-)>;
+  OptionalArrayRef<"DINodeAttr">:$annotations,
+  OptionalArrayRef<"DINodeAttr">:$elements,
+  OptionalAttribute<"StringAttr">:$identifier,
+  OptionalArrayRef<"DINodeAttr">:$templateParams,
+  OptionalAttribute<"DITypeAttr">:$vtableHolder,
+  OptionalAttribute<"DistinctAttr">:$id,
+  Bool:$uniqued,
+  OptionalAttribute<"DITypeAttr">:$discriminator
+)> {
+  let cBuilder = "$_resultType::get(context, $_args, std::nullopt)";
+  let printerPredicate = "!$_val.getEnumKind()";
+}
+
+def DICompositeTypeWithEnumKindAttr : DialectAttribute<(attr
+  OptionalAttribute<"Attribute">:$recId,
+  Bool:$isRecSelf,
+  VarInt:$tag,
+  OptionalAttribute<"StringAttr">:$name,
+  OptionalAttribute<"DIFileAttr">:$file,
+  VarInt:$line,
+  OptionalAttribute<"DIScopeAttr">:$scope,
+  OptionalAttribute<"DITypeAttr">:$baseType,
+  EnumClassFlag<"DIFlags", "getFlags()">:$_rawflags,
+  LocalVar<"DIFlags", "(DIFlags)_rawflags">:$flags,
+  VarInt:$sizeInBits,
+  VarInt:$alignInBits,
+  OptionalAttribute<"DIExpressionAttr">:$dataLocation,
+  OptionalAttribute<"DIExpressionAttr">:$rank,
+  OptionalAttribute<"DIExpressionAttr">:$allocated,
+  OptionalAttribute<"DIExpressionAttr">:$associated,
+  OptionalArrayRef<"DINodeAttr">:$annotations,
+  OptionalArrayRef<"DINodeAttr">:$elements,
+  OptionalAttribute<"StringAttr">:$identifier,
+  OptionalArrayRef<"DINodeAttr">:$templateParams,
+  OptionalAttribute<"DITypeAttr">:$vtableHolder,
+  OptionalAttribute<"DistinctAttr">:$id,
+  Bool:$uniqued,
+  OptionalAttribute<"DITypeAttr">:$discriminator,
+  OptionalInt<"uint32_t">:$enumKind
+)> {
+  let printerPredicate = "$_val.getEnumKind().has_value()";
+}
+}
 
 //===----------------------------------------------------------------------===//
 // DIDerivedTypeAttr
@@ -199,7 +290,14 @@ def DIDerivedTypeAttr : DialectAttribute<(attr
   VarInt:$alignInBits,
   VarInt:$offsetInBits,
   OptionalInt<"unsigned">:$dwarfAddressSpace,
-  OptionalAttribute<"DINodeAttr">:$extraData
+  OptionalAttribute<"DINodeAttr">:$extraData,
+  OptionalAttribute<"DIFileAttr">:$file,
+  VarInt:$line,
+  OptionalAttribute<"DIScopeAttr">:$scope,
+  EnumClassFlag<"DIFlags", "getFlags()">:$_rawflags,
+  LocalVar<"DIFlags", "(DIFlags)_rawflags">:$flags,
+  OptionalAttribute<"Attribute">:$extraValue,
+  OptionalArrayRef<"DINodeAttr">:$annotations
 )>;
 
 //===----------------------------------------------------------------------===//
@@ -217,9 +315,61 @@ def DIImportedEntityAttr : DialectAttribute<(attr
 )>;
 
 //===----------------------------------------------------------------------===//
+// DITemplateTypeParameterAttr, DITemplateValueParameterAttr
+//===----------------------------------------------------------------------===//
+
+def DITemplateTypeParameterAttr : DialectAttribute<(attr
+  OptionalAttribute<"StringAttr">:$name,
+  OptionalAttribute<"DITypeAttr">:$type,
+  Bool:$isDefault
+)>;
+
+// Without an `id` (every one but the pass import's distinct ones) as before
+// the `id`, so a container without one is written as it was.
+let cType = "DITemplateValueParameterAttr" in {
+def DITemplateValueParameterAttr : DialectAttribute<(attr
+  VarInt:$tag,
+  OptionalAttribute<"StringAttr">:$name,
+  OptionalAttribute<"DITypeAttr">:$type,
+  Bool:$isDefault,
+  OptionalAttribute<"Attribute">:$value,
+  OptionalAttribute<"StringAttr">:$global,
+  OptionalArrayRef<"DINodeAttr">:$elements
+)> {
+  let printerPredicate = "!$_val.getId()";
+}
+
+def DITemplateValueParameterWithIdAttr : DialectAttribute<(attr
+  VarInt:$tag,
+  OptionalAttribute<"StringAttr">:$name,
+  OptionalAttribute<"DITypeAttr">:$type,
+  Bool:$isDefault,
+  OptionalAttribute<"Attribute">:$value,
+  OptionalAttribute<"StringAttr">:$global,
+  OptionalArrayRef<"DINodeAttr">:$elements,
+  Attr<"DistinctAttr">:$id
+)> {
+  let printerPredicate = "$_val.getId()";
+}
+}
+
+//===----------------------------------------------------------------------===//
+// DIEnumeratorAttr
+//===----------------------------------------------------------------------===//
+
+def DIEnumeratorAttr : DialectAttribute<(attr
+  Attr<"StringAttr">:$name,
+  Attr<"IntegerAttr">:$value,
+  Bool:$isUnsigned
+)>;
+
+//===----------------------------------------------------------------------===//
 // DIGlobalVariableAttr, DIGlobalVariableExpressionAttr
 //===----------------------------------------------------------------------===//
 
+// Without an `id` or `uniqued` (every one outside the pass import) as before
+// them, so a container without them is written as it was.
+let cType = "DIGlobalVariableAttr" in {
 def DIGlobalVariableAttr : DialectAttribute<(attr
   OptionalAttribute<"DIScopeAttr">:$scope,
   OptionalAttribute<"StringAttr">:$name,
@@ -229,8 +379,33 @@ def DIGlobalVariableAttr : DialectAttribute<(attr
   Attr<"DITypeAttr">:$type,
   Bool:$isLocalToUnit,
   Bool:$isDefined,
-  VarInt:$alignInBits
-)>;
+  VarInt:$alignInBits,
+  OptionalArrayRef<"DINodeAttr">:$annotations,
+  OptionalArrayRef<"DINodeAttr">:$templateParams,
+  OptionalAttribute<"DITypeAttr">:$declaration
+)> {
+  let printerPredicate = "!$_val.getId() && !$_val.getUniqued()";
+}
+
+def DIGlobalVariableWithIdentityAttr : DialectAttribute<(attr
+  OptionalAttribute<"DIScopeAttr">:$scope,
+  OptionalAttribute<"StringAttr">:$name,
+  OptionalAttribute<"StringAttr">:$linkageName,
+  Attr<"DIFileAttr">:$file,
+  VarInt:$line,
+  Attr<"DITypeAttr">:$type,
+  Bool:$isLocalToUnit,
+  Bool:$isDefined,
+  VarInt:$alignInBits,
+  OptionalArrayRef<"DINodeAttr">:$annotations,
+  OptionalArrayRef<"DINodeAttr">:$templateParams,
+  OptionalAttribute<"DITypeAttr">:$declaration,
+  OptionalAttribute<"DistinctAttr">:$id,
+  Bool:$uniqued
+)> {
+  let printerPredicate = "$_val.getId() || $_val.getUniqued()";
+}
+}
 
 def DIGlobalVariableExpressionAttr : DialectAttribute<(attr
   Attr<"DIGlobalVariableAttr">:$var,
@@ -241,6 +416,10 @@ def DIGlobalVariableExpressionAttr : DialectAttribute<(attr
 // DILabelAttr
 //===----------------------------------------------------------------------===//
 
+// Without LLVM 22's `column`, `isArtificial` and `coroSuspendIdx` (every one
+// outside the pass import) as before them, so a container without them is
+// written as it was.
+let cType = "DILabelAttr" in {
 def DILabelAttr : DialectAttribute<(attr
   Attr<"DIScopeAttr">:$scope,
   OptionalAttribute<"StringAttr">:$name,
@@ -250,7 +429,25 @@ def DILabelAttr : DialectAttribute<(attr
   // DILabelAttr direct getter uses a `StringRef` for `name`. Since the
   // more direct getter is prefered during bytecode reading, force the base one
   // and prevent crashes for empty `StringAttr`.
+  let cBuilder = "$_resultType::get(context, $_args, /*column=*/0, " #
+                 "/*isArtificial=*/false, /*coroSuspendIdx=*/std::nullopt)";
+  let printerPredicate = "!$_val.getColumn() && !$_val.getIsArtificial() && " #
+                         "!$_val.getCoroSuspendIdx()";
+}
+
+def DILabelWithLLVM22FieldsAttr : DialectAttribute<(attr
+  Attr<"DIScopeAttr">:$scope,
+  OptionalAttribute<"StringAttr">:$name,
+  OptionalAttribute<"DIFileAttr">:$file,
+  VarInt:$line,
+  VarInt:$column,
+  Bool:$isArtificial,
+  OptionalInt<"unsigned">:$coroSuspendIdx
+)> {
   let cBuilder = "$_resultType::get(context, $_args)";
+  let printerPredicate = "$_val.getColumn() || $_val.getIsArtificial() || " #
+                         "$_val.getCoroSuspendIdx().has_value()";
+}
 }
 
 //===----------------------------------------------------------------------===//
@@ -261,14 +458,31 @@ def DILexicalBlockAttr : DialectAttribute<(attr
   Attr<"DIScopeAttr">:$scope,
   OptionalAttribute<"DIFileAttr">:$file,
   VarInt:$line,
-  VarInt:$column
+  VarInt:$column,
+  OptionalAttribute<"DistinctAttr">:$id
 )>;
 
+// Without an `id` (every one but the pass import's distinct ones) as before
+// the `id`, so a container without one is written as it was.
+let cType = "DILexicalBlockFileAttr" in {
 def DILexicalBlockFileAttr : DialectAttribute<(attr
   Attr<"DIScopeAttr">:$scope,
   OptionalAttribute<"DIFileAttr">:$file,
   VarInt:$discriminator
-)>;
+)> {
+  let cBuilder = "$_resultType::get(context, $_args, DistinctAttr())";
+  let printerPredicate = "!$_val.getId()";
+}
+
+def DILexicalBlockFileWithIdAttr : DialectAttribute<(attr
+  Attr<"DIScopeAttr">:$scope,
+  OptionalAttribute<"DIFileAttr">:$file,
+  VarInt:$discriminator,
+  Attr<"DistinctAttr">:$id
+)> {
+  let printerPredicate = "$_val.getId()";
+}
+}
 
 //===----------------------------------------------------------------------===//
 // DINamespaceAttr
@@ -308,9 +522,14 @@ def LoopAnnotationAttr : DialectAttribute<(attr
   OptionalAttribute<"LoopUnswitchAttr">:$unswitch,
   OptionalAttribute<"BoolAttr">:$mustProgress,
   OptionalAttribute<"BoolAttr">:$isVectorized,
-  OptionalAttribute<"FusedLoc">:$startLoc,
-  OptionalAttribute<"FusedLoc">:$endLoc,
-  OptionalArrayRef<"AccessGroupAttr">:$parallelAccesses
+  OptionalAttribute<"IntegerAttr">:$codeAlign,
+  OptionalAttribute<"LocationAttr">:$startLoc,
+  OptionalAttribute<"LocationAttr">:$endLoc,
+  OptionalArrayRef<"AccessGroupAttr">:$parallelAccesses,
+  // Appended, not prepended: these are decoded positionally, so a new field in
+  // the middle would change how every later one reads.
+  OptionalAttribute<"DistinctAttr">:$id,
+  OptionalAttribute<"IntegerAttr">:$estimatedTripCount
 )>;
 
 //===----------------------------------------------------------------------===//
@@ -320,6 +539,8 @@ def LoopAnnotationAttr : DialectAttribute<(attr
 // All the attributes with custom bytecode handling.
 def LLVMDialectAttributes : DialectAttributes<"LLVM"> {
   let elems = [
+    AliasScopeDomainAttr,
+    AliasScopeAttr,
     DIBasicTypeAttr,
     DICompileUnitAttr,
     DICompositeTypeAttr,
@@ -338,7 +559,16 @@ def LLVMDialectAttributes : DialectAttributes<"LLVM"> {
     DISubprogramAttr,
     DISubrangeAttr,
     DISubroutineTypeAttr,
-    LoopAnnotationAttr
+    LoopAnnotationAttr,
+    DIEnumeratorAttr,
+    DITemplateTypeParameterAttr,
+    DITemplateValueParameterAttr,
+    DICompileUnitListsAttr,
+    DILexicalBlockFileWithIdAttr,
+    DITemplateValueParameterWithIdAttr,
+    DIGlobalVariableWithIdentityAttr,
+    DICompositeTypeWithEnumKindAttr,
+    DILabelWithLLVM22FieldsAttr
     // Referenced attributes currently missing support:
     // AccessGroupAttr, LoopVectorizeAttr, LoopInterleaveAttr, LoopUnrollAttr,
     // LoopUnrollAndJamAttr, LoopLICMAttr, LoopDistributeAttr, LoopPipelineAttr,

@@ -160,6 +160,13 @@ public:
     return threadingSibling ? threadingSibling : this;
   }
 
+  /// The analyses this pass instance's last run marked preserved, for a
+  /// PassInstrumentation's runAfterPass (the pass manager has already
+  /// invalidated the others); null before the pass has run.
+  const detail::PreservedAnalyses *getLastPreservedAnalyses() const {
+    return passState ? &passState->preservedAnalyses : nullptr;
+  }
+
 protected:
   explicit Pass(TypeID passID, std::optional<StringRef> opName = std::nullopt)
       : passID(passID), opName(opName) {}

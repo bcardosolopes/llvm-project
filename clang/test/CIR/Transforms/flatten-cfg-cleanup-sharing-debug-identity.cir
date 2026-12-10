@@ -1,0 +1,146 @@
+// RUN: cir-opt %s -cir-flatten-cfg -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: sed -e '/cir.debug/d' -e '/#cir.poison/d' %t.g.cir | cir-opt -o %t.g.stripped
+// RUN: sed -e '/cir.debug/d' %s | cir-opt -cir-flatten-cfg -o %t.n.cir
+// RUN: diff %t.g.stripped %t.n.cir
+//
+// cir-flatten-cfg shares cleanup code between landing pads the same way with
+// and without debug ops (-g). Debug ops do not make two cleanups different,
+// do not split a cleanup into units, and do not keep two pads that forward
+// the exception to the same shared chain apart. A shared block keeps the
+// debug ops of the copy it is made from when what they describe is defined
+// in it or at the function's entry.
+
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!void = !cir.void
+!rec_S = !cir.record<struct "S" {!s32i}>
+module {
+  cir.func private @__gxx_personality_v0(...) -> !s32i
+  cir.func private @may_throw()
+  cir.func private @_ZN1SD1Ev(!cir.ptr<!rec_S>)
+
+  // The second pad destroys `a` with a debug value beside it. The
+  // destruction of `a` is still shared with the first pad.
+  // CHECK-LABEL: cir.func @share_suffix(
+  // CHECK:         cir.call @_ZN1SD1Ev(%arg1)
+  // CHECK-NEXT:    cir.br ^[[CHAIN:bb[0-9]+]](
+  // CHECK:         cir.eh.inflight_exception cleanup
+  // CHECK-NEXT:    cir.br ^[[CHAIN]](
+  // CHECK-NEXT:  ^[[CHAIN]](%{{[0-9]+}}: !cir.ptr<!void>, %{{[0-9]+}}: !u32i):
+  // CHECK-NEXT:    cir.call @_ZN1SD1Ev(%arg0)
+  // CHECK-NEXT:    cir.resume.flat
+  cir.func @share_suffix(%a: !cir.ptr<!rec_S>, %b: !cir.ptr<!rec_S>, %x: !s32i) personality(@__gxx_personality_v0) {
+    cir.try synthetic cleanup {
+      cir.call exception @may_throw() : () -> () cleanup {
+        cir.call @_ZN1SD1Ev(%b) nothrow : (!cir.ptr<!rec_S>) -> ()
+        cir.call @_ZN1SD1Ev(%a) nothrow : (!cir.ptr<!rec_S>) -> ()
+        cir.yield
+      }
+      cir.yield
+    } unwind {
+      cir.resume
+    }
+    cir.try synthetic cleanup {
+      cir.call exception @may_throw() : () -> () cleanup {
+        cir.call @_ZN1SD1Ev(%a) nothrow : (!cir.ptr<!rec_S>) -> ()
+        cir.debug.value %x {varInfo = "x"} : !s32i
+        cir.yield
+      }
+      cir.yield
+    } unwind {
+      cir.resume
+    }
+    cir.return
+  }
+
+  // Both copies of the shared cleanup have a debug value of an argument: the
+  // shared block keeps the one of the copy it is made from.
+  // CHECK-LABEL: cir.func @keep_debug(
+  // CHECK:       ^{{bb[0-9]+}}(%{{[0-9]+}}: !cir.ptr<!void>, %{{[0-9]+}}: !u32i):
+  // CHECK-NEXT:    cir.call @_ZN1SD1Ev(%arg0)
+  // CHECK-NEXT:    cir.debug.value %arg2 {varInfo = "x"} : !s32i
+  // CHECK-NEXT:    cir.resume.flat
+  cir.func @keep_debug(%a: !cir.ptr<!rec_S>, %b: !cir.ptr<!rec_S>, %x: !s32i) personality(@__gxx_personality_v0) {
+    cir.try synthetic cleanup {
+      cir.call exception @may_throw() : () -> () cleanup {
+        cir.call @_ZN1SD1Ev(%b) nothrow : (!cir.ptr<!rec_S>) -> ()
+        cir.call @_ZN1SD1Ev(%a) nothrow : (!cir.ptr<!rec_S>) -> ()
+        cir.debug.value %x {varInfo = "x"} : !s32i
+        cir.yield
+      }
+      cir.yield
+    } unwind {
+      cir.resume
+    }
+    cir.try synthetic cleanup {
+      cir.call exception @may_throw() : () -> () cleanup {
+        cir.call @_ZN1SD1Ev(%a) nothrow : (!cir.ptr<!rec_S>) -> ()
+        cir.debug.value %x {varInfo = "x"} : !s32i
+        cir.yield
+      }
+      cir.yield
+    } unwind {
+      cir.resume
+    }
+    cir.return
+  }
+
+  // Two calls of one try whose cleanups differ only in a debug value share
+  // one landing pad.
+  // CHECK-LABEL: cir.func @same_cleanup(
+  // CHECK-NEXT:    cir.try_call @may_throw() ^bb1, ^[[PAD:bb[0-9]+]]
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    cir.try_call @may_throw() ^bb2, ^[[PAD]]
+  // CHECK:       ^[[PAD]]:
+  // CHECK-NEXT:    cir.eh.inflight_exception cleanup
+  // CHECK-NEXT:    cir.call @_ZN1SD1Ev(%arg0)
+  // CHECK-NEXT:    cir.resume.flat
+  cir.func @same_cleanup(%a: !cir.ptr<!rec_S>, %x: !s32i) personality(@__gxx_personality_v0) {
+    cir.try synthetic cleanup {
+      cir.call exception @may_throw() : () -> () cleanup {
+        cir.call @_ZN1SD1Ev(%a) nothrow : (!cir.ptr<!rec_S>) -> ()
+        cir.yield
+      }
+      cir.call exception @may_throw() : () -> () cleanup {
+        cir.debug.value %x {varInfo = "x"} : !s32i
+        cir.call @_ZN1SD1Ev(%a) nothrow : (!cir.ptr<!rec_S>) -> ()
+        cir.yield
+      }
+      cir.yield
+    } unwind {
+      cir.resume
+    }
+    cir.return
+  }
+
+  // Two pads that forward the exception to the same chain, one of them with
+  // a debug value between: the second goes with its debug value, both edges
+  // unwind to the first, and the chain, now reached from one pad, folds back
+  // into it.
+  // CHECK-LABEL: cir.func @dedup_pads(
+  // CHECK-NEXT:    cir.try_call @may_throw() ^bb1, ^[[PAD:bb[0-9]+]]
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    cir.try_call @may_throw() ^bb2, ^[[PAD]]
+  // CHECK:       ^[[PAD]]:
+  // CHECK-NEXT:    cir.eh.inflight_exception cleanup
+  // CHECK-NEXT:    cir.call @_ZN1SD1Ev(%arg0)
+  // CHECK-NEXT:    cir.resume.flat
+  cir.func @dedup_pads(%a: !cir.ptr<!rec_S>, %x: !s32i) personality(@__gxx_personality_v0) {
+    cir.try_call @may_throw() ^bb1, ^bb3 : () -> ()
+  ^bb1:
+    cir.try_call @may_throw() ^bb2, ^bb4 : () -> ()
+  ^bb2:
+    cir.return
+  ^bb3:
+    %e0, %t0 = cir.eh.inflight_exception cleanup
+    cir.br ^bb5(%e0, %t0 : !cir.ptr<!void>, !u32i)
+  ^bb4:
+    %e1, %t1 = cir.eh.inflight_exception cleanup
+    cir.debug.value %x {varInfo = "x"} : !s32i
+    cir.br ^bb5(%e1, %t1 : !cir.ptr<!void>, !u32i)
+  ^bb5(%e: !cir.ptr<!void>, %t: !u32i):
+    cir.call @_ZN1SD1Ev(%a) nothrow : (!cir.ptr<!rec_S>) -> ()
+    cir.resume.flat %e, %t
+  }
+}

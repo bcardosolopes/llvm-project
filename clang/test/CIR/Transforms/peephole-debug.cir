@@ -1,0 +1,135 @@
+// RUN: cir-opt %s -cir-peephole -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: sed -e '/cir\.debug\./d' %s | cir-opt -cir-peephole -o %t.n.cir
+// RUN: sed -e '/cir\.debug\./d' %t.g.cir > %t.g.code.cir
+// RUN: diff %t.n.cir %t.g.code.cir
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-peephole{remarks=true}))' -o /dev/null 2>&1 | FileCheck %s --check-prefix=REMARK --allow-empty
+//
+// cir-peephole makes the same code with and without debug ops: the second
+// run deletes every debug op from the input, and its output must equal the
+// output of the first run without its debug ops. A debug op does not count
+// as an op of a ternary's region, and a region that becomes part of a select
+// loses its debug values, as LLVM's SimplifyCFG drops the debug records of a
+// block it speculates.
+
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+!rec_S = !cir.record<struct "S" {!s32i, !s32i}>
+#false = #cir.bool<false> : !cir.bool
+
+module {
+  cir.func private @use(!s32i)
+  cir.func private @usep(!cir.ptr<!s32i>)
+
+  // `c && n < 23` where `n` is the parameter of an inlined callee: the
+  // compare's region also gives that parameter its value. It becomes a
+  // select, and the debug value goes with the region.
+  // CHECK-LABEL: cir.func @inlined_param(
+  // CHECK-NOT:     cir.ternary
+  // CHECK-NOT:     cir.debug.value
+  // CHECK:         %[[C:.*]] = cir.cmp(lt, %arg1, %{{.*}})
+  // CHECK-NEXT:    %[[S:.*]] = cir.select if %arg0 then %[[C]] else %{{.*}}
+  // CHECK-NEXT:    cir.return %[[S]]
+  cir.func @inlined_param(%c: !cir.bool, %n: !u64i) -> !cir.bool {
+    %k = cir.const #cir.int<23> : !u64i
+    %f = cir.const #false
+    %r = cir.ternary(%c, true {
+      cir.debug.value %n {varInfo = "n"} : !u64i
+      %lt = cir.cmp(lt, %n, %k) : !u64i, !cir.bool
+      cir.yield %lt : !cir.bool
+    }, false {
+      cir.yield %f : !cir.bool
+    }) : (!cir.bool) -> !cir.bool
+    cir.return %r : !cir.bool
+  }
+
+  // A value in the region that only a debug value uses goes with it, as it
+  // does without the debug value.
+  // CHECK-LABEL: cir.func @debug_only_value(
+  // CHECK-NOT:     cir.cast
+  // CHECK-NOT:     cir.debug.value
+  // CHECK:         cir.select if %arg0 then %arg1 else %arg2
+  cir.func @debug_only_value(%c: !cir.bool, %a: !s32i, %b: !s32i) -> !s32i {
+    %r = cir.ternary(%c, true {
+      %w = cir.cast integral %a : !s32i -> !u64i
+      cir.debug.value %w {varInfo = "w"} : !u64i
+      cir.yield %a : !s32i
+    }, false {
+      cir.debug.value %b {varInfo = "v"} : !s32i
+      cir.yield %b : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.return %r : !s32i
+  }
+
+  // A declaration of a slot holds anywhere and keeps nothing alive: it
+  // stays, in front of the select. Other declarations go, and so do the
+  // values only they used.
+  // CHECK-LABEL: cir.func @declarations(
+  // CHECK-NEXT:    %[[X:.*]] = cir.alloca !s32i, !cir.ptr<!s32i>, ["x"]
+  // CHECK-NEXT:    cir.debug.declare %[[X]] {varInfo = "x"}
+  // CHECK-NEXT:    %[[S:.*]] = cir.select if %arg0 then %arg1 else %[[X]]
+  // CHECK-NEXT:    cir.return %[[S]]
+  cir.func @declarations(%c: !cir.bool, %p: !cir.ptr<!s32i>, %d: !cir.bool,
+                         %q: !cir.ptr<!rec_S>,
+                         %q2: !cir.ptr<!rec_S>) -> !cir.ptr<!s32i> {
+    %x = cir.alloca !s32i, !cir.ptr<!s32i>, ["x"] {alignment = 4 : i64}
+    %r = cir.ternary(%c, true {
+      cir.debug.declare %x {varInfo = "x"} : !cir.ptr<!s32i>
+      cir.debug.declare %p {varInfo = "p"} : !cir.ptr<!s32i>
+      cir.yield %p : !cir.ptr<!s32i>
+    }, false {
+      %s = cir.select if %d then %q else %q2 : (!cir.bool, !cir.ptr<!rec_S>, !cir.ptr<!rec_S>) -> !cir.ptr<!rec_S>
+      %m = cir.get_member %s[1] {name = "b"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+      cir.debug.declare %m {varInfo = "m"} : !cir.ptr<!s32i>
+      cir.yield %x : !cir.ptr<!s32i>
+    }) : (!cir.bool) -> !cir.ptr<!s32i>
+    cir.return %r : !cir.ptr<!s32i>
+  }
+
+  // A region that keeps a load stays a ternary, and its regions keep their
+  // debug values.
+  // CHECK-LABEL: cir.func @not_speculated(
+  // CHECK:         cir.ternary(%arg0, true {
+  // CHECK-NEXT:      cir.debug.value %arg2 {varInfo = "x"}
+  // CHECK-NEXT:      %[[L:.*]] = cir.load %arg1
+  // CHECK:         }, false {
+  // CHECK-NEXT:      cir.debug.value %arg2 {varInfo = "y"}
+  cir.func @not_speculated(%c: !cir.bool, %p: !cir.ptr<!s32i>,
+                           %x: !s32i) -> !s32i {
+    %r = cir.ternary(%c, true {
+      cir.debug.value %x {varInfo = "x"} : !s32i
+      %l = cir.load %p : !cir.ptr<!s32i>, !s32i
+      cir.yield %l : !s32i
+    }, false {
+      cir.debug.value %x {varInfo = "y"} : !s32i
+      cir.yield %x : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.return %r : !s32i
+  }
+
+  // A debug value beside the cases of a switch leaves its control flow
+  // modeled: the member addresses still leave the cases.
+  // REMARK-NOT: remark: not simplified
+  // CHECK-LABEL: cir.func @switch_body(
+  // CHECK-NEXT:    %[[A:.*]] = cir.get_member %arg1[1]
+  // CHECK-NEXT:    %[[B:.*]] = cir.get_member %arg1[1]
+  // CHECK-NEXT:    cir.switch(%arg0 : !s32i) {
+  // CHECK-NEXT:      cir.debug.value %arg0 {varInfo = "y"}
+  cir.func @switch_body(%x: !s32i, %s: !cir.ptr<!rec_S>) {
+    cir.switch(%x : !s32i) {
+      cir.debug.value %x {varInfo = "y"} : !s32i
+      cir.case(equal, [#cir.int<1> : !s32i]) {
+        %a = cir.get_member %s[1] {name = "b"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+        cir.call @usep(%a) : (!cir.ptr<!s32i>) -> ()
+        cir.break
+      }
+      cir.case(equal, [#cir.int<2> : !s32i]) {
+        %b = cir.get_member %s[1] {name = "b"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+        cir.call @usep(%b) : (!cir.ptr<!s32i>) -> ()
+        cir.break
+      }
+      cir.yield
+    }
+    cir.return
+  }
+}

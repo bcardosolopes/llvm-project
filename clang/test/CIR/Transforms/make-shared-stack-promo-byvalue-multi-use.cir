@@ -1,0 +1,57 @@
+// RUN: cir-opt %s -cir-make-shared-stack-promo -o %t.cir
+// RUN: FileCheck %s --check-prefix=CIR < %t.cir
+//
+// Regression: by-value make_shared whose result is consumed by MORE THAN
+// ONE use (here: two cir.store sinks). The pass used to find only the
+// FIRST cir.store user via `break`, then erase the call, which crashed
+// with "operation destroyed but still has uses" because the OTHER store
+// still referenced the call result.
+//
+// Expected behavior: the pass MUST NOT erase the make_shared call when it
+// cannot prove it has handled every use of its result. Conservatively bail
+// out and leave the IR intact.
+
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+!voidptr = !cir.ptr<!void>
+!widget = !cir.record<struct "Widget" {!s32i, !s32i, !s32i}>
+!widgetptr = !cir.ptr<!widget>
+!shared_ptr_widget = !cir.record<struct "std::shared_ptr<Widget>" {!cir.ptr<!widget>, !cir.ptr<!u8i>}>
+
+module {
+  cir.func private @_Znwm(!u64i) -> !voidptr
+
+  cir.func linkonce_odr @_ZSt11make_sharedI6WidgetJEESt10shared_ptrIT_EDpOT0_() -> !shared_ptr_widget {
+    %size = cir.const #cir.int<12> : !u64i
+    %raw = cir.call @_Znwm(%size) : (!u64i) -> !voidptr
+    %typed = cir.cast bitcast %raw : !voidptr -> !widgetptr
+    %sp = cir.alloca !shared_ptr_widget, !cir.ptr<!shared_ptr_widget>, ["retval"] {alignment = 8 : i64}
+    %val = cir.load %sp : !cir.ptr<!shared_ptr_widget>, !shared_ptr_widget
+    cir.return %val : !shared_ptr_widget
+  }
+
+  cir.func @_ZNSt10shared_ptrI6WidgetED2Ev(%this: !cir.ptr<!shared_ptr_widget>) {
+    cir.return
+  }
+
+  cir.func @test_double_store() {
+    %sp = cir.alloca !shared_ptr_widget, !cir.ptr<!shared_ptr_widget>, ["p"] {alignment = 8 : i64}
+    %sp2 = cir.alloca !shared_ptr_widget, !cir.ptr<!shared_ptr_widget>, ["q"] {alignment = 8 : i64}
+    %result = cir.call @_ZSt11make_sharedI6WidgetJEESt10shared_ptrIT_EDpOT0_() : () -> !shared_ptr_widget
+    cir.store %result, %sp : !shared_ptr_widget, !cir.ptr<!shared_ptr_widget>
+    cir.store %result, %sp2 : !shared_ptr_widget, !cir.ptr<!shared_ptr_widget>
+    cir.call @_ZNSt10shared_ptrI6WidgetED2Ev(%sp) : (!cir.ptr<!shared_ptr_widget>) -> ()
+    cir.call @_ZNSt10shared_ptrI6WidgetED2Ev(%sp2) : (!cir.ptr<!shared_ptr_widget>) -> ()
+    cir.return
+  }
+}
+
+// The pass must bail out: the make_shared call and its destructors must
+// remain unchanged.
+// CIR: cir.func @test_double_store
+// CIR:   cir.call @_ZSt11make_sharedI6WidgetJEESt10shared_ptrIT_EDpOT0_
+// CIR:   cir.call @_ZNSt10shared_ptrI6WidgetED2Ev
+// CIR:   cir.call @_ZNSt10shared_ptrI6WidgetED2Ev
+// CIR-NOT: cir.alloca {{.*}}["__make_shared_promoted"]

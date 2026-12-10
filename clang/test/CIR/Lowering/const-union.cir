@@ -1,0 +1,78 @@
+// RUN: cir-translate -cir-to-llvmir --target aarch64-unknown-linux-android29 --disable-cc-lowering -o - %s | FileCheck %s
+
+// A #cir.const_union lowers to the constant CIRGen builds today for the same
+// union initializer: a record of the active member's value and the padding,
+// the containing records and arrays rebuilt around it (compare
+// CodeGen/union-init-*.cpp; the CHECK lines are CIRGen's output for the
+// source in each comment).
+
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!rec_U = !cir.record<union "U" {!s32i, !cir.float, !cir.double}>
+!rec_V = !cir.record<union "V" {!s8i, !s32i}>
+!rec_S = !cir.record<struct "S" {!s32i, !rec_U}>
+!rec_W = !cir.record<union "W" {!rec_U, !s64i}>
+!rec_anon2E1 = !cir.record<struct "anon.1" {!cir.float, !cir.float, !cir.float, !cir.float}>
+!rec_anon2E0 = !cir.record<union "anon.0" {!cir.array<!cir.float x 4>, !rec_anon2E1}>
+!rec_Q = !cir.record<struct "Q" {!rec_anon2E0}>
+
+module attributes {cir.lang = #cir.lang<cxx>} {
+  // U u0 = {7};
+  cir.global external @u0 = #cir.const_union<0 = #cir.int<7> : !s32i> : !rec_U {alignment = 8 : i64}
+  // CHECK: @u0 = global { i32, [4 x i8] } { i32 7, [4 x i8] undef }, align 8
+
+  // U u1 = {.f = 1.0f};
+  cir.global external @u1 = #cir.const_union<1 = #cir.fp<1.0> : !cir.float> : !rec_U {alignment = 8 : i64}
+  // CHECK: @u1 = global { float, [4 x i8] } { float 1.000000e+00, [4 x i8] undef }, align 8
+
+  // U u2 = {.d = 2.0}; the storage member.
+  cir.global external @u2 = #cir.const_union<2 = #cir.fp<2.0> : !cir.double> : !rec_U {alignment = 8 : i64}
+  // CHECK: @u2 = global { double } { double 2.000000e+00 }, align 8
+
+  // V v1 = {.i = 5};
+  cir.global external @v1 = #cir.const_union<1 = #cir.int<5> : !s32i> : !rec_V {alignment = 4 : i64}
+  // CHECK: @v1 = global { i32 } { i32 5 }, align 4
+
+  // S s = {1, {.f = 2.0f}}; the union at offset 8 gets padding before it.
+  cir.global external @s = #cir.const_record<{#cir.int<1> : !s32i, #cir.const_union<1 = #cir.fp<2.0> : !cir.float> : !rec_U}> : !rec_S {alignment = 8 : i64}
+  // CHECK: @s = global { i32, [4 x i8], { float, [4 x i8] } } { i32 1, [4 x i8] undef, { float, [4 x i8] } { float 2.000000e+00, [4 x i8] undef } }, align 8
+
+  // U arr[3] = {{.i = 1}, {.f = 2.0f}, {.d = 3.0}}; different members make a
+  // packed record.
+  cir.global external @arr = #cir.const_array<[#cir.const_union<0 = #cir.int<1> : !s32i> : !rec_U, #cir.const_union<1 = #cir.fp<2.0> : !cir.float> : !rec_U, #cir.const_union<2 = #cir.fp<3.0> : !cir.double> : !rec_U]> : !cir.array<!rec_U x 3> {alignment = 8 : i64}
+  // CHECK: @arr = global <{ { i32, [4 x i8] }, { float, [4 x i8] }, { double } }> <{ { i32, [4 x i8] } { i32 1, [4 x i8] undef }, { float, [4 x i8] } { float 2.000000e+00, [4 x i8] undef }, { double } { double 3.000000e+00 } }>, align 8
+
+  // U same[2] = {{.f = 1.0f}, {.f = 2.0f}}; one member makes an array.
+  cir.global external @same = #cir.const_array<[#cir.const_union<1 = #cir.fp<1.0> : !cir.float> : !rec_U, #cir.const_union<1 = #cir.fp<2.0> : !cir.float> : !rec_U]> : !cir.array<!rec_U x 2> {alignment = 8 : i64}
+  // CHECK: @same = global [2 x { float, [4 x i8] }] [{ float, [4 x i8] } { float 1.000000e+00, [4 x i8] undef }, { float, [4 x i8] } { float 2.000000e+00, [4 x i8] undef }], align 8
+
+  // W w1 = {.u = {.f = 3.0f}}; a union in a union.
+  cir.global external @w1 = #cir.const_union<0 = #cir.const_union<1 = #cir.fp<3.0> : !cir.float> : !rec_U> : !rec_W {alignment = 8 : i64}
+  // CHECK: @w1 = global { { float, [4 x i8] } } { { float, [4 x i8] } { float 3.000000e+00, [4 x i8] undef } }, align 8
+
+  // Q q = {{.v = {1, 2, 3, 4}}}; the anonymous union of a record.
+  cir.global external @q = #cir.const_record<{#cir.const_union<0 = #cir.const_array<[#cir.fp<1.0> : !cir.float, #cir.fp<2.0> : !cir.float, #cir.fp<3.0> : !cir.float, #cir.fp<4.0> : !cir.float]> : !cir.array<!cir.float x 4>> : !rec_anon2E0}> : !rec_Q {alignment = 4 : i64}
+  // CHECK: @q = global { { [4 x float] } } { { [4 x float] } { [4 x float] [float 1.000000e+00, float 2.000000e+00, float 3.000000e+00, float 4.000000e+00] } }, align 4
+
+  // The quaternion.cpp shape: the second member, a record.
+  cir.global external @q2 = #cir.const_record<{#cir.const_union<1 = #cir.const_record<{#cir.fp<0.0> : !cir.float, #cir.fp<0.0> : !cir.float, #cir.fp<0.0> : !cir.float, #cir.fp<1.0> : !cir.float}> : !rec_anon2E1> : !rec_anon2E0}> : !rec_Q {alignment = 4 : i64}
+  // CHECK: @q2 = global { { %struct.anon.1 } } { { %struct.anon.1 } { %struct.anon.1 { float 0.000000e+00, float 0.000000e+00, float 0.000000e+00, float 1.000000e+00 } } }, align 4
+
+  // Zero padding, as a pass that evaluates an initializer writes it.
+  cir.global external @z = #cir.const_union<1 = #cir.fp<1.0> : !cir.float, zero_padding> : !rec_U {alignment = 8 : i64}
+  // CHECK: @z = global { float, [4 x i8] } { float 1.000000e+00, [4 x i8] zeroinitializer }, align 8
+
+  // A zero value with zero padding is all zero bytes.
+  cir.global external @zz = #cir.const_union<1 = #cir.fp<0.0> : !cir.float, zero_padding> : !rec_U {alignment = 8 : i64}
+  // CHECK: @zz = global { float, [4 x i8] } zeroinitializer, align 8
+
+  // A cir.const of a union: a private constant global, then a load.
+  cir.func @get() -> !rec_U {
+    %0 = cir.const #cir.const_union<1 = #cir.fp<5.0> : !cir.float, zero_padding> : !rec_U
+    cir.return %0 : !rec_U
+  }
+  // CHECK: @.cir.const_union = private unnamed_addr constant { float, [4 x i8] } { float 5.000000e+00, [4 x i8] zeroinitializer }, align 8
+  // CHECK-LABEL: define {{.*}} @get()
+  // CHECK: load %union.U, ptr @.cir.const_union, align 8
+}

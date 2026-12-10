@@ -1,0 +1,198 @@
+// RUN: cir-opt %s -cir-address-cse -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: cir-opt %s -cir-address-cse -mlir-pass-statistics -o /dev/null 2>&1 | FileCheck %s --check-prefix=STATS
+// RUN: sed -e '/cir\.debug\./d' %s | cir-opt -cir-address-cse -o %t.n.cir
+// RUN: sed -e '/cir\.debug\./d' %t.g.cir > %t.g.code.cir
+// RUN: diff %t.n.cir %t.g.code.cir
+//
+// cir-address-cse replaces an address computation or a plain cast with an
+// identical one that dominates it: earlier in its block, or in a block of
+// an op that holds it. Sibling regions and the blocks of one region share
+// nothing; floating-point casts, thread-local addresses, coroutines and
+// functions with gotos, labels or cases below their switch stay.
+// The output is the same with and without debug ops, which follow the value
+// they describe.
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!rec_P = !cir.record<struct "P" {!s32i, !s32i}>
+!rec_A = !cir.record<struct "A" {!s32i}>
+!rec_C = !cir.record<struct "C" {!rec_A, !s32i}>
+
+// STATS: 7 ops-reused
+
+module {
+  cir.global external @g = #cir.int<0> : !s32i
+  cir.global external tls_dyn @t = #cir.int<0> : !s32i
+  cir.func private @use(!cir.ptr<!s32i>)
+  cir.func private @usei(!s64i)
+  cir.func private @usef(!s32i)
+
+  // Two accesses to one member in a block: one address.
+  // CHECK-LABEL: cir.func @same_block(
+  // CHECK:         %[[M:.*]] = cir.get_member %arg0[1] {name = "y"}
+  // CHECK-NEXT:    cir.call @use(%[[M]])
+  // CHECK-NEXT:    cir.debug.value %[[M]]
+  // CHECK-NEXT:    cir.call @use(%[[M]])
+  // CHECK-NEXT:    %[[X:.*]] = cir.get_member %arg0[0] {name = "x"}
+  // CHECK-NEXT:    cir.call @use(%[[X]])
+  cir.func @same_block(%arg0: !cir.ptr<!rec_P>) {
+    %0 = cir.get_member %arg0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.call @use(%0) : (!cir.ptr<!s32i>) -> ()
+    %1 = cir.get_member %arg0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.debug.value %1 {varInfo = "p"} : !cir.ptr<!s32i>
+    cir.call @use(%1) : (!cir.ptr<!s32i>) -> ()
+    %2 = cir.get_member %arg0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.call @use(%2) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+
+  // An address before an if serves both branches; an address made in one
+  // branch serves neither the other branch nor what follows.
+  // CHECK-LABEL: cir.func @regions(
+  // CHECK:         %[[Y:.*]] = cir.get_member %arg0[1]
+  // CHECK:         cir.if
+  // CHECK-NEXT:      cir.call @use(%[[Y]])
+  // CHECK-NEXT:      %[[X1:.*]] = cir.get_member %arg0[0]
+  // CHECK-NEXT:      cir.call @use(%[[X1]])
+  // CHECK:         } else {
+  // CHECK-NEXT:      cir.call @use(%[[Y]])
+  // CHECK-NEXT:      %[[X2:.*]] = cir.get_member %arg0[0]
+  // CHECK-NEXT:      cir.call @use(%[[X2]])
+  // CHECK:         %[[X3:.*]] = cir.get_member %arg0[0]
+  // CHECK-NEXT:    cir.call @use(%[[X3]])
+  cir.func @regions(%arg0: !cir.ptr<!rec_P>, %arg1: !cir.bool) {
+    %0 = cir.get_member %arg0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.call @use(%0) : (!cir.ptr<!s32i>) -> ()
+    cir.if %arg1 {
+      %1 = cir.get_member %arg0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+      cir.call @use(%1) : (!cir.ptr<!s32i>) -> ()
+      %2 = cir.get_member %arg0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+      cir.call @use(%2) : (!cir.ptr<!s32i>) -> ()
+    } else {
+      %3 = cir.get_member %arg0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+      cir.call @use(%3) : (!cir.ptr<!s32i>) -> ()
+      %4 = cir.get_member %arg0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+      cir.call @use(%4) : (!cir.ptr<!s32i>) -> ()
+    }
+    %5 = cir.get_member %arg0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.call @use(%5) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+
+  // Integral casts, base addresses and plain globals repeat no more; a
+  // floating-point cast and a thread-local address stay.
+  // CHECK-LABEL: cir.func @kinds(
+  // CHECK:         %[[I:.*]] = cir.cast integral %arg1 : !s32i -> !s64i
+  // CHECK-NEXT:    cir.call @usei(%[[I]])
+  // CHECK-NEXT:    cir.call @usei(%[[I]])
+  // CHECK:         cir.cast float_to_int
+  // CHECK:         cir.cast float_to_int
+  // CHECK:         %[[B:.*]] = cir.base_class_addr
+  // CHECK-NOT:     cir.base_class_addr
+  // CHECK:         %[[G:.*]] = cir.get_global @g
+  // CHECK-NEXT:    cir.call @use(%[[G]])
+  // CHECK-NEXT:    cir.call @use(%[[G]])
+  // CHECK:         cir.get_global thread_local @t
+  // CHECK:         cir.get_global thread_local @t
+  cir.func @kinds(%arg0: !cir.ptr<!rec_C>, %arg1: !s32i, %arg2: !cir.float) {
+    %0 = cir.cast integral %arg1 : !s32i -> !s64i
+    cir.call @usei(%0) : (!s64i) -> ()
+    %1 = cir.cast integral %arg1 : !s32i -> !s64i
+    cir.call @usei(%1) : (!s64i) -> ()
+    %2 = cir.cast float_to_int %arg2 : !cir.float -> !s32i
+    cir.call @usef(%2) : (!s32i) -> ()
+    %3 = cir.cast float_to_int %arg2 : !cir.float -> !s32i
+    cir.call @usef(%3) : (!s32i) -> ()
+    %4 = cir.base_class_addr %arg0 : !cir.ptr<!rec_C> nonnull [0] -> !cir.ptr<!rec_A>
+    %5 = cir.get_member %4[0] {name = "a"} : !cir.ptr<!rec_A> -> !cir.ptr<!s32i>
+    cir.call @use(%5) : (!cir.ptr<!s32i>) -> ()
+    %6 = cir.base_class_addr %arg0 : !cir.ptr<!rec_C> nonnull [0] -> !cir.ptr<!rec_A>
+    %7 = cir.get_member %6[0] {name = "a"} : !cir.ptr<!rec_A> -> !cir.ptr<!s32i>
+    cir.call @use(%7) : (!cir.ptr<!s32i>) -> ()
+    %8 = cir.get_global @g : !cir.ptr<!s32i>
+    cir.call @use(%8) : (!cir.ptr<!s32i>) -> ()
+    %9 = cir.get_global @g : !cir.ptr<!s32i>
+    cir.call @use(%9) : (!cir.ptr<!s32i>) -> ()
+    %10 = cir.get_global thread_local @t : !cir.ptr<!s32i>
+    cir.call @use(%10) : (!cir.ptr<!s32i>) -> ()
+    %11 = cir.get_global thread_local @t : !cir.ptr<!s32i>
+    cir.call @use(%11) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+
+  // The blocks of a region share nothing.
+  // CHECK-LABEL: cir.func @blocks(
+  // CHECK:         cir.get_member %arg0[1]
+  // CHECK:       ^bb1:
+  // CHECK-NEXT:    cir.get_member %arg0[1]
+  cir.func @blocks(%arg0: !cir.ptr<!rec_P>) {
+    %0 = cir.get_member %arg0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.call @use(%0) : (!cir.ptr<!s32i>) -> ()
+    cir.br ^bb1
+  ^bb1:
+    %1 = cir.get_member %arg0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.call @use(%1) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+
+  // A goto into a scope enters it past the address before the scope: the
+  // function is left alone.
+  // CHECK-LABEL: cir.func @goto_into_scope(
+  // CHECK:         cir.get_member %arg0[1]
+  // CHECK:         cir.label "L"
+  // CHECK-NEXT:    cir.get_member %arg0[1]
+  cir.func @goto_into_scope(%arg0: !cir.ptr<!rec_P>, %arg1: !cir.bool) {
+    cir.if %arg1 {
+      cir.goto "L"
+    }
+    %0 = cir.get_member %arg0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.call @use(%0) : (!cir.ptr<!s32i>) -> ()
+    cir.scope {
+      cir.br ^bb1
+    ^bb1:
+      cir.label "L"
+      %1 = cir.get_member %arg0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+      cir.call @use(%1) : (!cir.ptr<!s32i>) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // A case below an if of its switch enters the if past what precedes it:
+  // the function is left alone.
+  // CHECK-LABEL: cir.func @case_below_switch(
+  // CHECK:         cir.get_member %arg0[1]
+  // CHECK:         cir.case(equal, [#cir.int<1> : !s32i])
+  // CHECK-NEXT:      cir.get_member %arg0[1]
+  cir.func @case_below_switch(%arg0: !cir.ptr<!rec_P>, %arg1: !s32i, %arg2: !cir.bool) {
+    cir.switch(%arg1 : !s32i) {
+      cir.case(equal, [#cir.int<0> : !s32i]) {
+        %0 = cir.get_member %arg0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+        cir.call @use(%0) : (!cir.ptr<!s32i>) -> ()
+        cir.if %arg2 {
+          cir.case(equal, [#cir.int<1> : !s32i]) {
+            %1 = cir.get_member %arg0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+            cir.call @use(%1) : (!cir.ptr<!s32i>) -> ()
+            cir.yield
+          }
+        }
+        cir.break
+      }
+      cir.yield
+    }
+    cir.return
+  }
+
+  // A coroutine is left alone.
+  // CHECK-LABEL: cir.func coroutine @coro(
+  // CHECK:         cir.get_member %arg0[1]
+  // CHECK:         cir.get_member %arg0[1]
+  cir.func coroutine @coro(%arg0: !cir.ptr<!rec_P>) {
+    %0 = cir.get_member %arg0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.call @use(%0) : (!cir.ptr<!s32i>) -> ()
+    %1 = cir.get_member %arg0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.call @use(%1) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+}

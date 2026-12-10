@@ -1,0 +1,14 @@
+# With -g, cir.debug.value and cir.debug.declare are ops in their blocks, so a
+# transform that asks whether a block is empty, what the next or previous op
+# is, or how many ops a region holds can make different code under -g. A new
+# such query in the ClangIR transforms must skip debug ops (cir::isDebugOp),
+# or say on its line why a debug op cannot be there or does not count
+# (`// debug-ops: <why>`). The baseline holds the queries each file had when
+# this check was added; lower it as they go
+# (check_debug_uses.py --shape <dir> <baseline> --write).
+
+# RUN: %python %S/Inputs/check_debug_uses.py --shape \
+# RUN:   %src_dir/lib/CIR/Dialect/Transforms %S/Inputs/debug-shape-baseline.txt \
+# RUN:   | FileCheck %s
+# CHECK-NOT: ABOVE BASELINE
+# CHECK: files, 0 files above their baseline

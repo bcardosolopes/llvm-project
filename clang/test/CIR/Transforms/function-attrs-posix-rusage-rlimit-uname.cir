@@ -1,0 +1,47 @@
+// RUN: cir-opt %s --cir-function-attrs | FileCheck %s --check-prefix=LINUX
+// RUN: sed 's/x86_64-linux-gnu/x86_64-pc-windows-msvc/' %s | cir-opt --cir-function-attrs | FileCheck %s --check-prefix=WIN
+//
+// Verifies `--cir-function-attrs` models non-blocking kernel-memory-only POSIX
+// queries (`getpgrp`, `getpgid`, `getsid`, `sched_getcpu`, `uname`,
+// `getrusage`, `getrlimit`, `getrlimit64`) with precise `memory(...)`,
+// `writeonly`, and `noescape` attributes on POSIX/Linux triples while staying
+// conservative on non-POSIX targets and `-fno-builtin-*`.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+
+module attributes {cir.triple = "x86_64-linux-gnu"} {
+  // LINUX-DAG: #[[MEM_INACC_R:.*]] = #cir<extra({memory = array<i32: 0, 0, 1, 0>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+  // LINUX-DAG: #[[MEM_INACC_RW_E:.*]] = #cir<extra({memory = array<i32: 0, 0, 3, 2>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+  // LINUX-DAG: #[[MEM_INACC_R_E:.*]] = #cir<extra({memory = array<i32: 0, 0, 1, 2>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+  // LINUX-DAG: #[[MEM_ARG_W:.*]] = #cir<extra({memory = array<i32: 0, 2, 3, 3>, nocallback, nofree, norecurse, nosync, nothrow, willreturn})>
+
+  // LINUX: cir.func private @getpgrp() -> !s32i extra(#[[MEM_INACC_R]])
+  // WIN: cir.func private @getpgrp() -> !s32i{{$}}
+  cir.func private @getpgrp() -> !s32i
+
+  // LINUX: cir.func private @sched_getcpu() -> !s32i extra(#[[MEM_INACC_RW_E]])
+  // WIN: cir.func private @sched_getcpu() -> !s32i{{$}}
+  cir.func private @sched_getcpu() -> !s32i
+
+  // LINUX: cir.func private @getpgid(!s32i) -> !s32i extra(#[[MEM_INACC_R_E]])
+  // WIN: cir.func private @getpgid(!s32i) -> !s32i{{$}}
+  cir.func private @getpgid(!s32i) -> !s32i
+
+  // LINUX: cir.func private @getsid(!s32i) -> !s32i extra(#[[MEM_INACC_R_E]])
+  cir.func private @getsid(!s32i) -> !s32i
+
+  // LINUX: cir.func private @uname(!cir.ptr<!u8i> {cir.noescape, cir.writeonly}) -> !s32i extra(#[[MEM_ARG_W]])
+  // WIN: cir.func private @uname(!cir.ptr<!u8i>) -> !s32i{{$}}
+  cir.func private @uname(!cir.ptr<!u8i>) -> !s32i
+
+  // LINUX: cir.func private @getrusage(!s32i, !cir.ptr<!u8i> {cir.noescape, cir.writeonly}) -> !s32i extra(#[[MEM_ARG_W]])
+  // WIN: cir.func private @getrusage(!s32i, !cir.ptr<!u8i>) -> !s32i{{$}}
+  cir.func private @getrusage(!s32i, !cir.ptr<!u8i>) -> !s32i
+
+  // LINUX: cir.func private @getrlimit(!s32i, !cir.ptr<!u8i> {cir.noescape, cir.writeonly}) -> !s32i extra(#[[MEM_ARG_W]])
+  cir.func private @getrlimit(!s32i, !cir.ptr<!u8i>) -> !s32i
+
+  // LINUX: cir.func private @getrlimit64(!s32i, !cir.ptr<!u8i> {cir.noescape, cir.writeonly}) -> !s32i extra(#[[MEM_ARG_W]])
+  cir.func private @getrlimit64(!s32i, !cir.ptr<!u8i>) -> !s32i
+}

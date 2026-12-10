@@ -68,6 +68,9 @@ enum ActionKind {
   /// Emit a .cir file
   EmitCIR,
 
+  /// Emit MLIR output
+  EmitMLIR,
+
   /// Emit a .ll file.
   EmitLLVM,
 
@@ -154,11 +157,7 @@ enum ActionKind {
 class InputKind {
 public:
   /// The input file format.
-  enum Format {
-    Source,
-    ModuleMap,
-    Precompiled
-  };
+  enum Format { Source, ModuleMap, Precompiled };
 
   // If we are building a header unit, what kind it is; this affects whether
   // we look for the file in the user or system include search paths before
@@ -272,6 +271,23 @@ public:
     assert(isBuffer());
     return *Buffer;
   }
+};
+
+/// Output transport for CIR optimization-pass applied/missed remarks
+/// (`-fclangir-emit-pass-remarks[=stream|embed]`). The two
+/// transports carry the identical per-site payload (pass, applied/missed,
+/// reason+category, location, message); only where the records go differs.
+enum ClangIREmitPassRemarksKind : unsigned {
+  /// -fno-clangir-emit-pass-remarks (default): passes emit no remarks.
+  CIR_EmitPassRemarks_Off = 0,
+  /// -fclangir-emit-pass-remarks[=stream] (bare == stream, back-compat):
+  /// route the records through clang's -Rpass / -Rpass-missed infrastructure
+  /// (stderr / -fsave-optimization-record YAML), cir-* prefixed.
+  CIR_EmitPassRemarks_Stream = 1,
+  /// -fclangir-emit-pass-remarks=embed: serialize the SAME records into the
+  /// `.cir_opportunity` object-file section instead of the diagnostic stream
+  /// (OOM-safe; consumed by the opportunity-analysis pipeline).
+  CIR_EmitPassRemarks_Embed = 2,
 };
 
 /// FrontendOptions - Options for controlling the behavior of the frontend.
@@ -422,6 +438,158 @@ public:
   LLVM_PREFERRED_TYPE(bool)
   unsigned ClangIRDisableCIRVerifier : 1;
 
+  /// Emit the ClangIR for this TU into a .cir section of the object, in
+  /// addition to generating native code. The analogue of
+  /// -ffat-lto-objects: one object that an ordinary link and a CIR
+  /// link-time pipeline can both consume.
+  unsigned ClangIRFatObjects : 1;
+
+  /// With ClangIRFatObjects, generate no native code: the object carries the
+  /// ClangIR, and in .llvm.lto the unoptimized LLVM IR it lowers to, which a
+  /// link reads only to resolve symbols.
+  unsigned ClangIROnlyObjects : 1;
+
+  /// With ClangIROnlyObjects, the bitcode carries only the symbols: function
+  /// bodies are unreachable, variables are zero, and a module flag
+  /// (`clangir.symbols-only`) makes LTO refuse to generate code from it.
+  unsigned ClangIRSymtabObjects : 1;
+
+  /// With ClangIRFatObjects and debug information, record on the object's
+  /// ClangIR each function's finished debug information.
+  unsigned ClangIRFatObjectsDebugInfo : 1;
+
+  /// Replace the record and enumeration types in the debug info that ClangIR
+  /// builds with the types classic CodeGen builds.
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned ClangIRClassicDebugTypes : 1;
+
+  /// With ClangIRFatObjects and debug information, describe the debug
+  /// information while CIRGen runs and record it on the object's ClangIR.
+  unsigned ClangIRDebugInfoAtCIRGen : 1;
+
+  /// Enable Clang IR calling convention lowering pass
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned ClangIRCallConvLowering : 1;
+
+  /// Lower directly from CIR to LLVM (vs through MLIR core dialects)
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned ClangIRDirectLowering : 1;
+
+  /// Enable ClangIR analysis only mode
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned ClangIRAnalysisOnly : 1;
+
+  /// Enable CIR idiom recognizer pass
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned ClangIRIdiomRecognizer : 1;
+
+  /// Enable CIR library optimization pass
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned ClangIRLibOpt : 1;
+
+  /// Enable diagnostic verification for CIR
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned ClangIRVerifyDiags : 1;
+
+  /// With ClangIRVerifyDiags, verify only that the expected-* diagnostics were
+  /// produced and ignore every other diagnostic, instead of also failing on
+  /// unexpected ones. For tests that pin a handful of specific remarks in a TU
+  /// where a pass legitimately emits many more (e.g. a per-reject-site missed
+  /// remark firing inside a test's own hand-rolled std:: mimic).
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned ClangIRVerifyDiagsOnlyExpected : 1;
+
+  // Enable Clang IR based lifetime check
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned ClangIRLifetimeCheck : 1;
+
+  // Enable Clang IR mem2reg pass on the flat CIR.
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned ClangIREnableMem2Reg : 1;
+
+  /// Enable Clang IR std::function devirtualization.
+  unsigned ClangIREnableFunctionDevirt : 1;
+
+  /// Enable Clang IR interprocedural std::function devirtualization.
+  unsigned ClangIREnableFunctionDevirtIPA : 1;
+
+  // Enable the Clang IR inliner on the flat CIR.
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned ClangIREnableInline : 1;
+
+  // -fclangir-inline-threshold=, or ~0u when not given (the inliner's own).
+  unsigned ClangIRInlineThreshold = ~0u;
+
+  // Enable Clang IR std::move optimizations.
+  /// Emit extra implicit/template instantiations that ClangIR optimizations
+  /// need. Generic on purpose: several passes are limited by the same thing
+  /// (copy-to-move needs the move constructor emitted; vector-reserve needs
+  /// vector<T>::reserve). Each consumer also checks its own enable flag.
+  unsigned ClangIRForceInstantiation : 1;
+
+  unsigned ClangIREnableMoveOpt : 1;
+
+  // Enable Clang IR shared_ptr refcount pair elimination.
+  unsigned ClangIREnableRefcountOpt : 1;
+
+  // Enable multi-caller function cloning for cross-function refcount
+  // elimination.
+  unsigned ClangIREnableRefcountOptXfuncClone : 1;
+
+  /// Run cir-refcount-opt with its aggregate phase (borrowing shared_ptr
+  /// members of local aggregates) on ClangIR. Implies refcount-opt.
+  unsigned ClangIREnableRefcountOptAgg : 1;
+
+  // Enable Clang IR vector reserve capacity check elimination.
+  unsigned ClangIREnableVectorReserveOpt : 1;
+
+  // Enable Clang IR make_shared stack promotion.
+  unsigned ClangIREnableMakeSharedStackPromo : 1;
+
+  // Enable dead moved-from destructor elimination.
+  unsigned ClangIREnableDeadMovedFromDtor : 1;
+
+  // Enable interprocedural dead moved-from destructor elimination
+  // (callee-always-moves-param analysis).
+  unsigned ClangIREnableDeadMovedFromDtorIPA : 1;
+
+  /// Turn on applied/missed-optimization remarks for all CIR optimization
+  /// passes and select their output transport (a ClangIREmitPassRemarksKind).
+  /// Off by default. `=stream` (and the bare flag, for back-compat) routes the
+  /// records through clang's -Rpass / -Rpass-missed infrastructure for the
+  /// cir-* pass family; `=embed` serializes the same records into the
+  /// `.cir_opportunity` object-file section instead (these remarks can be very
+  /// large on real builds, so the section is the OOM-safe transport).
+  ClangIREmitPassRemarksKind ClangIREmitPassRemarks : 2;
+
+  /// Run the CIR optimization passes in evaluate-only (analysis-only /
+  /// dry-run) mode: each pass performs its real detection/classification —
+  /// still emitting applied/missed remarks and bumping its
+  /// ALWAYS_ENABLED_STATISTIC counters — but skips the IR-mutating transform.
+  /// The "would-fire" count therefore equals what the pass would transform,
+  /// with zero IR mutation. One global switch for all passes
+  /// (-fclangir-opt-evaluate-only). Off by default.
+  unsigned ClangIROptEvaluateOnly : 1;
+
+  /// Enable gather statistics about std library usage.
+  unsigned StdLibStats : 1;
+
+  /// How the std library statistics report is delivered: "json" (the default,
+  /// write it to stderr) or "embed" (park it in the .stdlib_stats section of
+  /// the output object). Only meaningful when StdLibStats is set.
+  std::string StdLibStatsMode;
+
+  /// Comma-separated list of additional top-level namespaces to census
+  /// alongside the std library, e.g. "folly,absl,unifex". Empty by default;
+  /// the std library and the C standard library are always censused.
+  std::string StdLibStatsLibs;
+
+  /// Per-function clone budget for the CIR function-devirt IPA pass.
+  unsigned ClangIRFunctionDevirtIPAClonesPerFunction = 4;
+
+  /// Per-module clone budget for the CIR function-devirt IPA pass.
+  unsigned ClangIRFunctionDevirtIPAClonesPerModule = 100;
+
   CodeCompleteOptions CodeCompleteOpts;
 
   /// Specifies the output format of the AST.
@@ -440,6 +608,28 @@ public:
 
   /// The output file, if any.
   std::string OutputFile;
+
+  /// If given, save CIR output to this file.
+  std::string ClangIROutputFile;
+
+  /// If given, configure CIR idiom recognizer pass options.
+  std::string ClangIRIdiomRecognizerOpts;
+
+  /// If given, configure CIR lifetime check pass options.
+  std::string ClangIRLifetimeCheckOpts;
+
+  /// If given, configure CIR lib opt pass options.
+  std::string ClangIRLibOptOpts;
+
+  /// If given, path to a JSON file of per-pass tuning knobs for the CIR
+  /// optimization passes, shaped { "<pass>": { "<knob>": <int> } }. Knobs left
+  /// out keep their compiled-in defaults, so an absent file (the usual case)
+  /// changes nothing. See
+  /// clang/include/clang/CIR/Dialect/Transforms/OptKnobs.h.
+  std::string ClangIROptKnobsFile;
+
+  /// If given, the kind of MLIR to emit (llvm, core, cir, cir-flat).
+  std::string ClangIREmitMLIR;
 
   /// If given, the new suffix for fix-it rewritten files.
   std::string FixItSuffix;
@@ -552,8 +742,27 @@ public:
         EmitSymbolGraphSymbolLabelsForTesting(false),
         EmitPrettySymbolGraphs(false), GenReducedBMI(false),
         UseClangIRPipeline(false), ClangIRDisablePasses(false),
-        ClangIRDisableCIRVerifier(false), TimeTraceGranularity(500),
-        TimeTraceVerbose(false) {}
+        ClangIRDisableCIRVerifier(false), ClangIRFatObjects(false),
+        ClangIROnlyObjects(false), ClangIRSymtabObjects(false),
+        ClangIRFatObjectsDebugInfo(false), ClangIRClassicDebugTypes(false),
+        ClangIRDebugInfoAtCIRGen(false), ClangIRCallConvLowering(true),
+        ClangIRDirectLowering(true), ClangIRAnalysisOnly(false),
+        ClangIRIdiomRecognizer(false), ClangIRLibOpt(false),
+        ClangIRVerifyDiags(false), ClangIRVerifyDiagsOnlyExpected(false),
+        ClangIRLifetimeCheck(false), ClangIREnableMem2Reg(false),
+        ClangIREnableFunctionDevirt(false),
+        ClangIREnableFunctionDevirtIPA(false), ClangIREnableInline(false),
+        ClangIRForceInstantiation(false), ClangIREnableMoveOpt(false),
+        ClangIREnableRefcountOpt(false),
+        ClangIREnableRefcountOptXfuncClone(false),
+        ClangIREnableRefcountOptAgg(false),
+        ClangIREnableVectorReserveOpt(false),
+        ClangIREnableMakeSharedStackPromo(false),
+        ClangIREnableDeadMovedFromDtor(false),
+        ClangIREnableDeadMovedFromDtorIPA(false),
+        ClangIREmitPassRemarks(CIR_EmitPassRemarks_Off),
+        ClangIROptEvaluateOnly(false), StdLibStats(false),
+        TimeTraceGranularity(500), TimeTraceVerbose(false) {}
 
   /// getInputKindForExtension - Return the appropriate input kind for a file
   /// extension. For example, "c" would return Language::C.

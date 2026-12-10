@@ -1,0 +1,227 @@
+// RUN: cir-opt %s --cir-loop-opt="transforms=licm" | FileCheck %s
+
+// Verifies `isPureLLVMIntrinsic` in `LoopAnalysis.cpp`:
+// 1. Hoists pure, speculatable TableGen intrinsics (e.g. `nvvm.sub.rn.f`,
+//    `nvvm.f2h.rn`, `x86.aesni.aesenc`, `ctlz`/`abs` with poison flag `false`).
+// 2. Rejects `ctlz`/`cttz`/`abs` with poison flag `true` (0-trip poison UB),
+//    constrained `strictfp` FP intrinsics, timer/sync intrinsics
+//    (`nvvm.read.ptx.sreg.clock64`, `nvvm.shfl.sync.idx.i32`), and
+//    pointer-vector intrinsics.
+
+!s32i = !cir.int<s, 32>
+!u16i = !cir.int<u, 16>
+!s64i = !cir.int<s, 64>
+!v2s64 = !cir.vector<2 x !s64i>
+
+#false = #cir.bool<false> : !cir.bool
+#true = #cir.bool<true> : !cir.bool
+#fn_strict = #cir<extra({strictfp})>
+
+module {
+  // 1. Positive: `nvvm.sub.rn.f` + `ctlz(..., false)` hoist before `cir.for`.
+  // CHECK-LABEL: cir.func dso_local @pos_hoist_pure_intrinsics
+  // CHECK: cir.call_llvm_intrinsic "nvvm.sub.rn.f"
+  // CHECK: cir.call_llvm_intrinsic "ctlz"
+  // CHECK: cir.for : cond
+  // CHECK-NOT: cir.call_llvm_intrinsic "nvvm.sub.rn.f"
+  // CHECK-NOT: cir.call_llvm_intrinsic "ctlz"
+  // CHECK: cir.return
+  cir.func dso_local @pos_hoist_pure_intrinsics(%out: !cir.ptr<!cir.float>, %n: !s32i, %a: !cir.float, %b: !cir.float, %x: !s32i) {
+    %i_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %zero = cir.const #cir.int<0> : !s32i
+    cir.store %zero, %i_slot : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %sub = cir.call_llvm_intrinsic "nvvm.sub.rn.f" %a, %b : (!cir.float, !cir.float) -> !cir.float
+      %f = cir.const #false
+      %lz = cir.call_llvm_intrinsic "ctlz" %x, %f : (!s32i, !cir.bool) -> !s32i
+      %lzf = cir.cast int_to_float %lz : !s32i -> !cir.float
+      %sum = cir.binop(add, %sub, %lzf) : !cir.float
+      %dst = cir.ptr_stride %out, %iv : (!cir.ptr<!cir.float>, !s32i) -> !cir.ptr<!cir.float>
+      cir.store %sum, %dst : !cir.float, !cir.ptr<!cir.float>
+      cir.yield
+    } step {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nx, %i_slot : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 2. Positive (TableGen `NVVMPureIntrinsic` `[IntrNoMem, IntrSpeculatable]`
+  //    fallback, not in the fast-path list): `nvvm.neg.bf16` hoists!
+  // CHECK-LABEL: cir.func dso_local @pos_hoist_tablegen_nvvm_bf16
+  // CHECK: cir.call_llvm_intrinsic "nvvm.neg.bf16"
+  // CHECK: cir.for : cond
+  // CHECK-NOT: cir.call_llvm_intrinsic "nvvm.neg.bf16"
+  // CHECK: cir.return
+  cir.func dso_local @pos_hoist_tablegen_nvvm_bf16(%out: !cir.ptr<!cir.bf16>, %n: !s32i, %x: !cir.bf16) {
+    %i_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %zero = cir.const #cir.int<0> : !s32i
+    cir.store %zero, %i_slot : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %neg = cir.call_llvm_intrinsic "nvvm.neg.bf16" %x : (!cir.bf16) -> !cir.bf16
+      %dst = cir.ptr_stride %out, %iv : (!cir.ptr<!cir.bf16>, !s32i) -> !cir.ptr<!cir.bf16>
+      cir.store %neg, %dst : !cir.bf16, !cir.ptr<!cir.bf16>
+      cir.yield
+    } step {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nx, %i_slot : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 3. NEGATIVE: `ctlz(x, true)` & `abs(x, true)` carry poison flags -> MUST
+  //    stay inside `cir.for`!
+  // CHECK-LABEL: cir.func dso_local @neg_poison_flag_ctlz_abs
+  // CHECK-NOT: cir.call_llvm_intrinsic
+  // CHECK: cir.for : cond
+  // CHECK: cir.call_llvm_intrinsic "ctlz"
+  // CHECK: cir.call_llvm_intrinsic "abs"
+  // CHECK: cir.return
+  cir.func dso_local @neg_poison_flag_ctlz_abs(%out: !cir.ptr<!s32i>, %n: !s32i, %x: !s32i) {
+    %i_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %zero = cir.const #cir.int<0> : !s32i
+    cir.store %zero, %i_slot : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %c = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%c)
+    } body {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %t = cir.const #true
+      %lz = cir.call_llvm_intrinsic "ctlz" %x, %t : (!s32i, !cir.bool) -> !s32i
+      %ab = cir.call_llvm_intrinsic "abs" %x, %t : (!s32i, !cir.bool) -> !s32i
+      %s = cir.binop(add, %lz, %ab) : !s32i
+      %dst = cir.ptr_stride %out, %iv : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      cir.store %s, %dst : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nx, %i_slot : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 4. NEGATIVE: `strictfp` FP intrinsic (`nvvm.fma.rn.f`) MUST stay inside `cir.for`!
+  // CHECK-LABEL: cir.func dso_local @neg_strictfp_intrinsic
+  // CHECK-NOT: cir.call_llvm_intrinsic
+  // CHECK: cir.for : cond
+  // CHECK: cir.call_llvm_intrinsic "nvvm.fma.rn.f"
+  // CHECK: cir.return
+  cir.func dso_local @neg_strictfp_intrinsic(%out: !cir.ptr<!cir.float>, %n: !s32i, %a: !cir.float, %b: !cir.float, %c: !cir.float) extra(#fn_strict) {
+    %i_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %zero = cir.const #cir.int<0> : !s32i
+    cir.store %zero, %i_slot : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %cond = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cond)
+    } body {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %fma = cir.call_llvm_intrinsic "nvvm.fma.rn.f" %a, %b, %c : (!cir.float, !cir.float, !cir.float) -> !cir.float
+      %dst = cir.ptr_stride %out, %iv : (!cir.ptr<!cir.float>, !s32i) -> !cir.ptr<!cir.float>
+      cir.store %fma, %dst : !cir.float, !cir.ptr<!cir.float>
+      cir.yield
+    } step {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nx, %i_slot : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 5. NEGATIVE: `nvvm.read.ptx.sreg.clock64` MUST NOT hoist!
+  // CHECK-LABEL: cir.func dso_local @neg_timer_clock64
+  // CHECK-NOT: cir.call_llvm_intrinsic
+  // CHECK: cir.for : cond
+  // CHECK: cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.clock64"
+  // CHECK: cir.return
+  cir.func dso_local @neg_timer_clock64(%out: !cir.ptr<!s64i>, %n: !s32i) {
+    %i_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %zero = cir.const #cir.int<0> : !s32i
+    cir.store %zero, %i_slot : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %cond = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cond)
+    } body {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %t = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.clock64" : () -> !s64i
+      %dst = cir.ptr_stride %out, %iv : (!cir.ptr<!s64i>, !s32i) -> !cir.ptr<!s64i>
+      cir.store %t, %dst : !s64i, !cir.ptr<!s64i>
+      cir.yield
+    } step {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nx, %i_slot : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 6. NEGATIVE: `amdgcn.s.getpc` (PC-dependent even though TableGen marks it
+  //    `IntrNoMem, IntrSpeculatable`), `experimental.cttz.elts`, `ppc.mftbu`,
+  //    and `amdgcn.ps.live` MUST NOT hoist!
+  // CHECK-LABEL: cir.func dso_local @neg_pc_and_metadata_guards
+  // CHECK-NOT: cir.call_llvm_intrinsic
+  // CHECK: cir.for : cond
+  // CHECK: cir.call_llvm_intrinsic "amdgcn.s.getpc"
+  // CHECK: cir.call_llvm_intrinsic "experimental.cttz.elts"
+  // CHECK: cir.call_llvm_intrinsic "ppc.mftbu"
+  // CHECK: cir.call_llvm_intrinsic "amdgcn.ps.live"
+  // CHECK: cir.return
+  cir.func dso_local @neg_pc_and_metadata_guards(%out: !cir.ptr<!s64i>, %n: !s32i, %x: !s32i) {
+    %i_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %zero = cir.const #cir.int<0> : !s32i
+    cir.store %zero, %i_slot : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %cond = cir.cmp(lt, %iv, %n) : !s32i, !cir.bool
+      cir.condition(%cond)
+    } body {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %pc = cir.call_llvm_intrinsic "amdgcn.s.getpc" : () -> !s64i
+      %f = cir.const #false
+      %ex = cir.call_llvm_intrinsic "experimental.cttz.elts" %x, %f : (!s32i, !cir.bool) -> !s32i
+      %tb = cir.call_llvm_intrinsic "ppc.mftbu" : () -> !s32i
+      %pl = cir.call_llvm_intrinsic "amdgcn.ps.live" : () -> !cir.bool
+      %ex64 = cir.cast integral %ex : !s32i -> !s64i
+      %tb64 = cir.cast integral %tb : !s32i -> !s64i
+      %pl64 = cir.cast bool_to_int %pl : !cir.bool -> !s64i
+      %s0 = cir.binop(add, %pc, %ex64) : !s64i
+      %s1 = cir.binop(add, %tb64, %pl64) : !s64i
+      %s2 = cir.binop(add, %s0, %s1) : !s64i
+      %dst = cir.ptr_stride %out, %iv : (!cir.ptr<!s64i>, !s32i) -> !cir.ptr<!s64i>
+      cir.store %s2, %dst : !s64i, !cir.ptr<!s64i>
+      cir.yield
+    } step {
+      %iv = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %one = cir.const #cir.int<1> : !s32i
+      %nx = cir.binop(add, %iv, %one) nsw : !s32i
+      cir.store %nx, %i_slot : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+}

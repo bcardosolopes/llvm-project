@@ -1,0 +1,21 @@
+// RUN: cir-opt -emit-bytecode %s -o %t.bc
+// RUN: cir-opt %t.bc | FileCheck %s
+// RUN: not grep -a -q 'const_union' %t.bc
+
+// A union constant has a bytecode encoding of its own, so a fat object holds
+// a reference to the union type and the value, not the printed attribute.
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!rec_U = !cir.record<union "U" {!s32i, !cir.float, !cir.double}>
+!rec_W = !cir.record<union "W" {!rec_U, !s64i}>
+
+module {
+  cir.global external @u1 = #cir.const_union<1 = #cir.fp<1.0> : !cir.float> : !rec_U
+  cir.global external @z = #cir.const_union<0 = #cir.int<7> : !s32i, zero_padding> : !rec_U
+  cir.global external @w = #cir.const_union<0 = #cir.const_union<2 = #cir.fp<2.0> : !cir.double> : !rec_U> : !rec_W
+}
+
+// CHECK: cir.global external @u1 = #cir.const_union<1 = #cir.fp<1.000000e+00> : !cir.float> : !rec_U
+// CHECK: cir.global external @z = #cir.const_union<0 = #cir.int<7> : !s32i, zero_padding> : !rec_U
+// CHECK: cir.global external @w = #cir.const_union<0 = #cir.const_union<2 = #cir.fp<2.000000e+00> : !cir.double> : !rec_U> : !rec_W

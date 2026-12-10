@@ -1,0 +1,233 @@
+// A region of a cir.ternary may end in a terminator other than a yield or an
+// unreachable: a trap, or a break, continue or goto that leaves a statement
+// expression. FlattenCFG keeps that terminator and branches only the yields
+// to the code after the ternary.
+//
+// RUN: cir-opt %s --cir-flatten-cfg -o - | FileCheck %s
+// RUN: cir-opt %s --cir-flatten-cfg --cir-goto-solver -o - \
+// RUN:   | FileCheck %s --check-prefix=GOTO
+
+!s32i = !cir.int<s, 32>
+
+module {
+  cir.func private @use(!s32i)
+  cir.func private @step()
+
+  // CHECK-LABEL: cir.func @trap_arm
+  // CHECK:         cir.brcond %arg0 ^[[TRAP:bb[0-9]+]], ^[[ELSE:bb[0-9]+]]
+  // CHECK:       ^[[TRAP]]:
+  // CHECK-NEXT:    cir.trap
+  // CHECK:       ^[[ELSE]]:
+  // CHECK-NEXT:    %[[S:.+]] = cir.const #cir.int<7> : !s32i
+  // CHECK-NEXT:    cir.br ^[[JOIN:bb[0-9]+]](%[[S]] : !s32i)
+  // CHECK:       ^[[JOIN]](%[[R:.+]]: !s32i):
+  // CHECK-NEXT:    cir.return %[[R]] : !s32i
+  cir.func @trap_arm(%c: !cir.bool) -> !s32i {
+    %r = cir.ternary(%c, true {
+      cir.trap
+    }, false {
+      %s = cir.const #cir.int<7> : !s32i
+      cir.yield %s : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.return %r : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @break_arm
+  // CHECK:       ^[[COND:bb[0-9]+]]:
+  // CHECK-NEXT:    cir.brcond %arg1 ^[[BODY:bb[0-9]+]], ^[[EXIT:bb[0-9]+]]
+  // CHECK:       ^[[BODY]]:
+  // CHECK-NEXT:    cir.brcond %arg0 ^[[BRK:bb[0-9]+]], ^[[ELSE:bb[0-9]+]]
+  // CHECK:       ^[[BRK]]:
+  // CHECK-NEXT:    cir.br ^[[EXIT]]
+  // CHECK:       ^[[ELSE]]:
+  // CHECK-NEXT:    cir.const #cir.int<7> : !s32i
+  // CHECK-NEXT:    cir.br ^[[JOIN:bb[0-9]+]](
+  // CHECK:       ^[[JOIN]](
+  // CHECK-NEXT:    cir.br ^[[COND]]
+  // CHECK:       ^[[EXIT]]:
+  // CHECK-NEXT:    cir.return
+  cir.func @break_arm(%c: !cir.bool, %y: !cir.bool) {
+    cir.while {
+      cir.condition(%y)
+    } do {
+      %r = cir.ternary(%c, true {
+        cir.break
+      }, false {
+        %s = cir.const #cir.int<7> : !s32i
+        cir.yield %s : !s32i
+      }) : (!cir.bool) -> !s32i
+      cir.yield
+    }
+    cir.return
+  }
+
+  // Neither region yields: the code after the ternary is unreachable.
+  // CHECK-LABEL: cir.func @no_yield
+  // CHECK:       ^[[COND:bb[0-9]+]]:
+  // CHECK-NEXT:    cir.brcond %arg1 ^[[BODY:bb[0-9]+]], ^[[EXIT:bb[0-9]+]]
+  // CHECK:       ^[[BODY]]:
+  // CHECK-NEXT:    cir.brcond %arg0 ^[[CONT:bb[0-9]+]], ^[[BRK:bb[0-9]+]]
+  // CHECK:       ^[[CONT]]:
+  // CHECK-NEXT:    cir.br ^[[COND]]
+  // CHECK:       ^[[BRK]]:
+  // CHECK-NEXT:    cir.br ^[[EXIT]]
+  // CHECK:       ^[[EXIT]]:
+  // CHECK-NEXT:    cir.return
+  cir.func @no_yield(%c: !cir.bool, %y: !cir.bool) {
+    cir.while {
+      cir.condition(%y)
+    } do {
+      %q = cir.ternary(%c, true {
+        cir.continue
+      }, false {
+        cir.break
+      }) : (!cir.bool) -> !s32i
+      cir.yield
+    }
+    cir.return
+  }
+
+  // The break leaves the switch and not the loop around it: it branches to
+  // the exit of the switch, which goes back to the loop condition.
+  // CHECK-LABEL: cir.func @switch_break_arm
+  // CHECK:       ^[[COND:bb[0-9]+]]:
+  // CHECK-NEXT:    cir.brcond %arg2 ^{{bb[0-9]+}}, ^[[LOOPEXIT:bb[0-9]+]]
+  // CHECK:         cir.switch.flat %arg0 : !s32i, ^[[SWEXIT:bb[0-9]+]] [
+  // CHECK-NEXT:      1: ^[[CASE:bb[0-9]+]]
+  // CHECK:       ^[[CASE]]:
+  // CHECK-NEXT:    cir.brcond %arg1 ^[[BRK:bb[0-9]+]], ^[[ELSE:bb[0-9]+]]
+  // CHECK:       ^[[BRK]]:
+  // CHECK-NEXT:    cir.br ^[[SWEXIT]]
+  // CHECK:       ^[[ELSE]]:
+  // CHECK-NEXT:    cir.const #cir.int<6> : !s32i
+  // CHECK:       ^[[SWEXIT]]:
+  // CHECK-NEXT:    cir.br ^[[COND]]
+  // CHECK:       ^[[LOOPEXIT]]:
+  // CHECK-NEXT:    cir.return
+  cir.func @switch_break_arm(%x: !s32i, %c: !cir.bool, %y: !cir.bool) {
+    cir.while {
+      cir.condition(%y)
+    } do {
+      cir.switch (%x : !s32i) {
+        cir.case (equal, [#cir.int<1> : !s32i]) {
+          %r = cir.ternary(%c, true {
+            cir.break
+          }, false {
+            %s = cir.const #cir.int<6> : !s32i
+            cir.yield %s : !s32i
+          }) : (!cir.bool) -> !s32i
+          cir.call @use(%r) : (!s32i) -> ()
+          cir.yield
+        }
+        cir.yield
+      }
+      cir.yield
+    }
+    cir.return
+  }
+
+  // The continue goes to the step region, which goes back to the condition.
+  // CHECK-LABEL: cir.func @for_continue_arm
+  // CHECK:       ^[[COND:bb[0-9]+]]:
+  // CHECK-NEXT:    cir.brcond %arg1 ^[[BODY:bb[0-9]+]], ^[[EXIT:bb[0-9]+]]
+  // CHECK:       ^[[BODY]]:
+  // CHECK-NEXT:    cir.brcond %arg0 ^[[CONT:bb[0-9]+]], ^[[ELSE:bb[0-9]+]]
+  // CHECK:       ^[[CONT]]:
+  // CHECK-NEXT:    cir.br ^[[STEP:bb[0-9]+]]
+  // CHECK:       ^[[ELSE]]:
+  // CHECK-NEXT:    cir.const #cir.int<7> : !s32i
+  // CHECK:       ^[[STEP]]:
+  // CHECK-NEXT:    cir.call @step()
+  // CHECK-NEXT:    cir.br ^[[COND]]
+  // CHECK:       ^[[EXIT]]:
+  // CHECK-NEXT:    cir.return
+  cir.func @for_continue_arm(%c: !cir.bool, %y: !cir.bool) {
+    cir.for : cond {
+      cir.condition(%y)
+    } body {
+      %r = cir.ternary(%c, true {
+        cir.continue
+      }, false {
+        %s = cir.const #cir.int<7> : !s32i
+        cir.yield %s : !s32i
+      }) : (!cir.bool) -> !s32i
+      cir.call @use(%r) : (!s32i) -> ()
+      cir.yield
+    } step {
+      cir.call @step() : () -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // The goto stays for the goto solver, which sends it to the block of the
+  // label.
+  // CHECK-LABEL: cir.func @goto_arm
+  // CHECK:         cir.brcond %arg0 ^[[ARM:bb[0-9]+]], ^{{bb[0-9]+}}
+  // CHECK:       ^[[ARM]]:
+  // CHECK-NEXT:    cir.goto "out"
+  // CHECK:         cir.label "out"
+  // CHECK-NEXT:    cir.const #cir.int<3> : !s32i
+  // GOTO-LABEL:  cir.func @goto_arm
+  // GOTO:          cir.brcond %arg0 ^[[ARM:bb[0-9]+]], ^{{bb[0-9]+}}
+  // GOTO:        ^[[ARM]]:
+  // GOTO-NEXT:     cir.br ^[[LABEL:bb[0-9]+]]
+  // GOTO:        ^[[LABEL]]:
+  // GOTO-NEXT:     cir.const #cir.int<3> : !s32i
+  // GOTO-NEXT:     cir.return
+  cir.func @goto_arm(%c: !cir.bool) -> !s32i {
+    %r = cir.ternary(%c, true {
+      cir.goto "out"
+    }, false {
+      %s = cir.const #cir.int<7> : !s32i
+      cir.yield %s : !s32i
+    }) : (!cir.bool) -> !s32i
+    cir.return %r : !s32i
+  ^bb1:
+    cir.label "out"
+    %z = cir.const #cir.int<3> : !s32i
+    cir.return %z : !s32i
+  }
+
+  // An earlier block of the arm yields and its last block breaks.
+  // CHECK-LABEL: cir.func @yield_then_break
+  // CHECK:       ^[[COND:bb[0-9]+]]:
+  // CHECK-NEXT:    cir.brcond %arg2 ^[[BODY:bb[0-9]+]], ^[[EXIT:bb[0-9]+]]
+  // CHECK:       ^[[BODY]]:
+  // CHECK-NEXT:    cir.brcond %arg0 ^[[TRUE:bb[0-9]+]], ^[[ELSE:bb[0-9]+]]
+  // CHECK:       ^[[TRUE]]:
+  // CHECK-NEXT:    cir.brcond %arg1 ^[[YIELD:bb[0-9]+]], ^[[BRK:bb[0-9]+]]
+  // CHECK:       ^[[YIELD]]:
+  // CHECK-NEXT:    %[[A:.+]] = cir.const #cir.int<1> : !s32i
+  // CHECK-NEXT:    cir.br ^[[JOIN:bb[0-9]+]](%[[A]] : !s32i)
+  // CHECK:       ^[[BRK]]:
+  // CHECK-NEXT:    cir.br ^[[EXIT]]
+  // CHECK:       ^[[ELSE]]:
+  // CHECK-NEXT:    %[[S:.+]] = cir.const #cir.int<7> : !s32i
+  // CHECK-NEXT:    cir.br ^[[JOIN]](%[[S]] : !s32i)
+  // CHECK:       ^[[JOIN]](%[[R:.+]]: !s32i):
+  // CHECK-NEXT:    cir.call @use(%[[R]])
+  // CHECK-NEXT:    cir.br ^[[COND]]
+  // CHECK:       ^[[EXIT]]:
+  // CHECK-NEXT:    cir.return
+  cir.func @yield_then_break(%c: !cir.bool, %d: !cir.bool, %y: !cir.bool) {
+    cir.while {
+      cir.condition(%y)
+    } do {
+      %r = cir.ternary(%c, true {
+        cir.brcond %d ^bb1, ^bb2
+      ^bb1:
+        %a = cir.const #cir.int<1> : !s32i
+        cir.yield %a : !s32i
+      ^bb2:
+        cir.break
+      }, false {
+        %s = cir.const #cir.int<7> : !s32i
+        cir.yield %s : !s32i
+      }) : (!cir.bool) -> !s32i
+      cir.call @use(%r) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+}

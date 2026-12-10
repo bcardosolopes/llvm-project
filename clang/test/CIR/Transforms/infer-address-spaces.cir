@@ -1,0 +1,999 @@
+// RUN: cir-opt %s --cir-infer-address-spaces | FileCheck %s
+// RUN: cir-opt %s --cir-infer-address-spaces='specialize-calls=false' | FileCheck %s --check-prefix=NOSPEC
+// RUN: cir-opt %s --cir-infer-address-spaces='max-iterations=1' | FileCheck %s --check-prefix=CAP
+// RUN: sed -E 's/cir\.call_llvm_intrinsic "nvvm\.isspacep\.[^"]*"[^:]+: \([^)]*\) -> !cir\.bool/cir.const #cir.bool<false> : !cir.bool/' %s \
+// RUN:   | cir-opt --cir-infer-address-spaces | cir-translate --cir-to-llvmir - \
+// RUN:   | FileCheck %s --check-prefix=LLVM
+// RUN: sed 's/nvptx64-nvidia-cuda/amdgcn-amd-amdhsa/' %s | cir-opt --cir-infer-address-spaces \
+// RUN:   | FileCheck %s --check-prefix=AMDGPU
+//
+// Verifies `--cir-infer-address-spaces`:
+// 1. Propagates `offload_local` (shared), `offload_global`, `offload_constant`,
+//    and `offload_private` through `ptr_stride`, `get_element`, `get_member`,
+//    `bitcast`, `array_to_ptrdecay`, `select`, and tracked private pointer
+//    slots (including loop-carried pointer induction variables).
+// 2. Rewrites `cir.load`, `cir.store` (never into `offload_constant`),
+//    `cir.copy`, `cir.atomic.fetch` (shared/global only, never constant or
+//    private), same-AS `cir.cmp`, and round-trip `cir.cast address_space`.
+// 3. Folds NVPTX `nvvm.isspacep.*` to `false` on disjoint AS (even nullable)
+//    and to `true` only when matching AS + guaranteed non-null (refusing
+//    nullable `select` and non-`inbounds` `ptr_stride` and non-NVPTX).
+// 4. Specializes locally-bound device helpers whose direct call sites supply
+//    specific-AS pointers (including expressions like `p + idx`), while
+//    refusing preemptible/interposable/`optnone`/`ptx_kernel` callees.
+// 5. Treats `null` as generic on every target (never mapping shared/local
+//    offset 0 to generic null), treats non-rewritable AS (e.g. NVPTX p6) as
+//    generic rather than Bottom, preserves `cir.lifetime.{start,end}` on
+//    upgraded slots, and keeps `ptr_to_int` in generic AS.
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!u64i = !cir.int<u, 64>
+!f32 = !cir.float
+!rec_fam = !cir.record<struct "WithFam" {!s32i, !cir.array<!f32 x 0>}>
+!rec_incomp = !cir.record<struct "Incomp" incomplete>
+!rec_pair = !cir.record<struct "Pair" {!f32, !f32}>
+
+module attributes {cir.triple = "nvptx64-nvidia-cuda"} {
+  cir.global "private" internal dso_local lang_address_space(offload_local) @smem : !cir.array<!f32 x 64> {alignment = 4 : i64}
+  cir.global "private" internal dso_local lang_address_space(offload_local) @smem2 : !cir.array<!f32 x 64> {alignment = 4 : i64}
+  cir.global "private" extern_weak lang_address_space(offload_local) @weak_smem : !cir.array<!f32 x 64> {alignment = 4 : i64}
+  cir.global "private" internal dso_local lang_address_space(offload_local) @sstruct : !rec_pair {alignment = 4 : i64}
+  cir.global "private" internal dso_local lang_address_space(offload_local) @satomic : !s32i {alignment = 4 : i64}
+  cir.global "private" internal dso_local lang_address_space(offload_private) @patomic : !s32i {alignment = 4 : i64}
+  cir.global constant external dso_local lang_address_space(offload_constant) @cmem = #cir.zero : !cir.array<!f32 x 64> {alignment = 4 : i64}
+  cir.global external dso_local lang_address_space(offload_global) @gmem = #cir.zero : !cir.array<!f32 x 64> {alignment = 4 : i64}
+
+  // 1. Shared load/store + member access + round-trip address_space cast fold.
+  // CHECK-LABEL: cir.func dso_local @shared_mem_and_roundtrip
+  // CHECK-NOT: cir.cast address_space
+  // CHECK: cir.ptr_stride inbounds {{.*}} : (!cir.ptr<!cir.float, lang_address_space(offload_local)>, !s32i) -> !cir.ptr<!cir.float, lang_address_space(offload_local)>
+  // CHECK: cir.load align(4) {{.*}} : !cir.ptr<!cir.float, lang_address_space(offload_local)>, !cir.float
+  // CHECK: cir.store align(4) {{.*}} : !cir.float, !cir.ptr<!cir.float, lang_address_space(offload_local)>
+  // CHECK: cir.get_member {{.*}}[1] {name = ""} : !cir.ptr<!rec_Pair, lang_address_space(offload_local)> -> !cir.ptr<!cir.float, lang_address_space(offload_local)>
+  // CHECK: cir.return {{.*}} : !cir.ptr<!cir.float, lang_address_space(offload_local)>
+  // LLVM-LABEL: define dso_local ptr addrspace(3) @shared_mem_and_roundtrip
+  // LLVM-NOT: addrspacecast
+  // LLVM: load float, ptr addrspace(3)
+  // LLVM: store float {{.*}}, ptr addrspace(3)
+  cir.func dso_local @shared_mem_and_roundtrip(%i: !s32i) -> !cir.ptr<!f32, lang_address_space(offload_local)> {
+    %s = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %sp = cir.cast array_to_ptrdecay %s : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %g = cir.cast address_space %sp : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %ge = cir.ptr_stride inbounds %g, %i : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+    %v = cir.load align(4) %ge : !cir.ptr<!f32>, !f32
+    cir.store align(4) %v, %ge : !f32, !cir.ptr<!f32>
+    %st = cir.get_global @sstruct : !cir.ptr<!rec_pair, lang_address_space(offload_local)>
+    %stg = cir.cast address_space %st : !cir.ptr<!rec_pair, lang_address_space(offload_local)> -> !cir.ptr<!rec_pair>
+    %fld = cir.get_member %stg[1] {name = ""} : !cir.ptr<!rec_pair> -> !cir.ptr<!f32>
+    %fv = cir.load align(4) %fld : !cir.ptr<!f32>, !f32
+    cir.store align(4) %fv, %ge : !f32, !cir.ptr<!f32>
+    %back = cir.cast address_space %ge : !cir.ptr<!f32> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    cir.return %back : !cir.ptr<!f32, lang_address_space(offload_local)>
+  }
+
+  // 2. Constant memory: load upgrades to `offload_constant`, store MUST stay
+  //    generic!
+  // CHECK-LABEL: cir.func dso_local @constant_load_only
+  // CHECK: cir.load align(4) {{.*}} : !cir.ptr<!cir.float, lang_address_space(offload_constant)>, !cir.float
+  // CHECK: cir.store align(4) {{.*}} : !cir.float, !cir.ptr<!cir.float>
+  cir.func dso_local @constant_load_only(%i: !s32i) -> !f32 {
+    %c = cir.get_global @cmem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_constant)>
+    %cp = cir.cast array_to_ptrdecay %c : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_constant)> -> !cir.ptr<!f32, lang_address_space(offload_constant)>
+    %cg = cir.cast address_space %cp : !cir.ptr<!f32, lang_address_space(offload_constant)> -> !cir.ptr<!f32>
+    %ce = cir.ptr_stride inbounds %cg, %i : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+    %v = cir.load align(4) %ce : !cir.ptr<!f32>, !f32
+    cir.store align(4) %v, %ce : !f32, !cir.ptr<!f32>
+    cir.return %v : !f32
+  }
+
+  // 3. Atomics: `offload_local` atomic.fetch upgrades; `offload_private`
+  //    atomic.fetch stays generic!
+  // CHECK-LABEL: cir.func dso_local @atomic_as
+  // CHECK: cir.atomic.fetch add seq_cst fetch_first {{.*}} syncscope(system) : (!cir.ptr<!s32i, lang_address_space(offload_local)>, !s32i) -> !s32i
+  // CHECK: cir.atomic.fetch add seq_cst fetch_first {{.*}} syncscope(system) : (!cir.ptr<!s32i>, !s32i) -> !s32i
+  cir.func dso_local @atomic_as(%d: !s32i) -> !s32i {
+    %sa = cir.get_global @satomic : !cir.ptr<!s32i, lang_address_space(offload_local)>
+    %sg = cir.cast address_space %sa : !cir.ptr<!s32i, lang_address_space(offload_local)> -> !cir.ptr<!s32i>
+    %r1 = cir.atomic.fetch add seq_cst fetch_first %sg, %d syncscope(system) : (!cir.ptr<!s32i>, !s32i) -> !s32i
+    %pa = cir.get_global @patomic : !cir.ptr<!s32i, lang_address_space(offload_private)>
+    %pg = cir.cast address_space %pa : !cir.ptr<!s32i, lang_address_space(offload_private)> -> !cir.ptr<!s32i>
+    %r2 = cir.atomic.fetch add seq_cst fetch_first %pg, %d syncscope(system) : (!cir.ptr<!s32i>, !s32i) -> !s32i
+    %sum = cir.binop(add, %r1, %r2) : !s32i
+    cir.return %sum : !s32i
+  }
+
+  // 4. Loop-carried pointer induction variable in private stack slot upgrades
+  //    cleanly to `offload_local` with zero remaining generic casts.
+  // CHECK-LABEL: cir.func dso_local @loop_slot_shared
+  // CHECK-NOT: cir.cast address_space
+  // CHECK: cir.alloca !cir.ptr<!cir.float, lang_address_space(offload_local)>
+  // CHECK: cir.load align(4) {{.*}} : !cir.ptr<!cir.float, lang_address_space(offload_local)>, !cir.float
+  cir.func dso_local @loop_slot_shared(%n: !s32i) -> !f32 {
+    %slot = cir.alloca !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>, ["p", init] {alignment = 8 : i64}
+    %s = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %sp = cir.cast array_to_ptrdecay %s : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %sg = cir.cast address_space %sp : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    cir.store align(8) %sg, %slot : !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>
+    %one = cir.const #cir.int<1> : !s32i
+    %p0 = cir.load align(8) %slot : !cir.ptr<!cir.ptr<!f32>>, !cir.ptr<!f32>
+    %p1 = cir.ptr_stride inbounds %p0, %one : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+    cir.store align(8) %p1, %slot : !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>
+    %p2 = cir.load align(8) %slot : !cir.ptr<!cir.ptr<!f32>>, !cir.ptr<!f32>
+    %v = cir.load align(4) %p2 : !cir.ptr<!f32>, !f32
+    cir.return %v : !f32
+  }
+
+  // 5. Select & Cmp: same-AS (`smem` vs `smem2`) upgrades both `select` and
+  //    `cmp(eq)`; mixed-AS (`smem` vs `gmem`) stays generic; on NVPTX non-null
+  //    global `smem` vs `null` folds to `#false` (nullable `shared(3)` vs
+  //    `null` stays generic, tested in `@wave43_nullable_shared_and_disjoint_kept`).
+  // CHECK-LABEL: cir.func dso_local @select_cases
+  // CHECK: cir.select if %arg0 then {{.*}} : (!cir.bool, !cir.ptr<!cir.float, lang_address_space(offload_local)>, !cir.ptr<!cir.float, lang_address_space(offload_local)>) -> !cir.ptr<!cir.float, lang_address_space(offload_local)>
+  // CHECK: cir.load align(4) {{.*}} : !cir.ptr<!cir.float, lang_address_space(offload_local)>, !cir.float
+  // CHECK: cir.load align(4) {{.*}} : !cir.ptr<!cir.float>, !cir.float
+  // CHECK: cir.cmp(eq, {{.*}}) : !cir.ptr<!cir.float, lang_address_space(offload_local)>, !cir.bool
+  // CHECK: cir.const #false
+  // CHECK: cir.load align(4) {{.*}} : !cir.ptr<!cir.float>, !cir.float
+  // AMDGPU-LABEL: cir.func dso_local @select_cases
+  // AMDGPU: cir.cmp(eq, {{.*}}) : !cir.ptr<!cir.float>, !cir.bool
+  cir.func dso_local @select_cases(%c: !cir.bool) -> !cir.bool {
+    %s1 = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %s2 = cir.get_global @smem2 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %g1 = cir.get_global @gmem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_global)>
+    %p1 = cir.cast array_to_ptrdecay %s1 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %p2 = cir.cast array_to_ptrdecay %s2 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %pg = cir.cast array_to_ptrdecay %g1 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_global)> -> !cir.ptr<!f32, lang_address_space(offload_global)>
+    %gp1 = cir.cast address_space %p1 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %gp2 = cir.cast address_space %p2 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %gpg = cir.cast address_space %pg : !cir.ptr<!f32, lang_address_space(offload_global)> -> !cir.ptr<!f32>
+    %same = cir.select if %c then %gp1 else %gp2 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %v1 = cir.load align(4) %same : !cir.ptr<!f32>, !f32
+    %mixed = cir.select if %c then %gp1 else %gpg : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %v2 = cir.load align(4) %mixed : !cir.ptr<!f32>, !f32
+    %eq_same = cir.cmp(eq, %gp1, %gp2) : !cir.ptr<!f32>, !cir.bool
+    %null = cir.const #cir.ptr<null> : !cir.ptr<!f32>
+    %eq_null = cir.cmp(eq, %gp1, %null) : !cir.ptr<!f32>, !cir.bool
+    %sel_null = cir.select if %c then %gp1 else %null : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %v3 = cir.load align(4) %sel_null : !cir.ptr<!f32>, !f32
+    %res = cir.binop(xor, %eq_same, %eq_null) : !cir.bool
+    cir.return %res : !cir.bool
+  }
+
+  // 6. Negative: `ptr_to_int` MUST stay on generic pointer!
+  // CHECK-LABEL: cir.func dso_local @keep_ptr_to_int
+  // CHECK: cir.cast ptr_to_int {{.*}} : !cir.ptr<!cir.float> -> !u64i
+  cir.func dso_local @keep_ptr_to_int() -> !u64i {
+    %s = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %sp = cir.cast array_to_ptrdecay %s : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %sg = cir.cast address_space %sp : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %i = cir.cast ptr_to_int %sg : !cir.ptr<!f32> -> !u64i
+    cir.return %i : !u64i
+  }
+
+  // 7. NVPTX `nvvm.isspacep.*`:
+  //    - non-null shared ptr -> `isspacep.shared` = true, `isspacep.global` = false
+  //    - nullable shared ptr (`select(c, smem, null)`) -> Generic, both kept!
+  //    - non-`inbounds` `ptr_stride` -> `isspacep.shared` KEPT (wrapping!)
+  // CHECK-LABEL: cir.func dso_local @nvvm_isspacep_cases
+  // CHECK: %[[T:.*]] = cir.const #true
+  // CHECK: %[[F1:.*]] = cir.const #false
+  // CHECK: cir.call_llvm_intrinsic "nvvm.isspacep.global"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.isspacep.shared"
+  // CHECK: cir.call_llvm_intrinsic "nvvm.isspacep.shared"
+  // AMDGPU-LABEL: cir.func dso_local @nvvm_isspacep_cases
+  // AMDGPU: cir.call_llvm_intrinsic "nvvm.isspacep.shared"
+  // AMDGPU: cir.call_llvm_intrinsic "nvvm.isspacep.global"
+  cir.func dso_local @nvvm_isspacep_cases(%c: !cir.bool, %idx: !s32i) -> !cir.bool {
+    %s = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %sp = cir.cast array_to_ptrdecay %s : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %sg = cir.cast address_space %sp : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %inb = cir.ptr_stride inbounds %sg, %idx : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+    %b1 = cir.call_llvm_intrinsic "nvvm.isspacep.shared" %inb : (!cir.ptr<!f32>) -> !cir.bool
+    %b2 = cir.call_llvm_intrinsic "nvvm.isspacep.global" %inb : (!cir.ptr<!f32>) -> !cir.bool
+    %null = cir.const #cir.ptr<null> : !cir.ptr<!f32>
+    %nullable = cir.select if %c then %sg else %null : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %b3 = cir.call_llvm_intrinsic "nvvm.isspacep.global" %nullable : (!cir.ptr<!f32>) -> !cir.bool
+    %b4 = cir.call_llvm_intrinsic "nvvm.isspacep.shared" %nullable : (!cir.ptr<!f32>) -> !cir.bool
+    %wrap = cir.ptr_stride %sg, %idx : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+    %b5 = cir.call_llvm_intrinsic "nvvm.isspacep.shared" %wrap : (!cir.ptr<!f32>) -> !cir.bool
+    %t1 = cir.binop(xor, %b1, %b2) : !cir.bool
+    %t2 = cir.binop(xor, %t1, %b3) : !cir.bool
+    %t3 = cir.binop(xor, %t2, %b4) : !cir.bool
+    %t4 = cir.binop(xor, %t3, %b5) : !cir.bool
+    cir.return %t4 : !cir.bool
+  }
+
+  // 8. Interprocedural specialization: locally-bound helper `@dev_helper`
+  //    called with `p + idx` (derived from `offload_local`) specializes to
+  //    `@dev_helper.as.p0_s` with direct `offload_local` load; preemptible
+  //    `@preempt_helper` stays unspecialized!
+  // CHECK-LABEL: cir.func no_inline internal private dso_local @dev_helper.as.p0_s(%arg0: !cir.ptr<!cir.float, lang_address_space(offload_local)>, %arg1: !s32i) -> !cir.float
+  // CHECK: cir.load align(4) {{.*}} : !cir.ptr<!cir.float, lang_address_space(offload_local)>, !cir.float
+  // LLVM-LABEL: define internal float @dev_helper.as.p0_s(ptr addrspace(3) %0, i32 %1)
+  // LLVM: load float, ptr addrspace(3)
+  cir.func no_inline dso_local @dev_helper(%p: !cir.ptr<!f32>, %i: !s32i) -> !f32 {
+    %e = cir.ptr_stride inbounds %p, %i : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+    %v = cir.load align(4) %e : !cir.ptr<!f32>, !f32
+    cir.return %v : !f32
+  }
+
+  cir.func weak @preempt_helper(%p: !cir.ptr<!f32>) -> !f32 {
+    %v = cir.load align(4) %p : !cir.ptr<!f32>, !f32
+    cir.return %v : !f32
+  }
+
+  // CHECK-LABEL: cir.func dso_local @caller_spec
+  // CHECK: cir.call @dev_helper.as.p0_s({{.*}}) : (!cir.ptr<!cir.float, lang_address_space(offload_local)>, !s32i) -> !cir.float
+  // CHECK: cir.call @preempt_helper({{.*}}) : (!cir.ptr<!cir.float>) -> !cir.float
+  // NOSPEC-LABEL: cir.func dso_local @caller_spec
+  // NOSPEC: cir.call @dev_helper({{.*}}) : (!cir.ptr<!cir.float>, !s32i) -> !cir.float
+  cir.func dso_local @caller_spec(%i: !s32i) -> !f32 {
+    %s = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %sp = cir.cast array_to_ptrdecay %s : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %sg = cir.cast address_space %sp : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %off = cir.ptr_stride inbounds %sg, %i : (!cir.ptr<!f32>, !s32i) -> !cir.ptr<!f32>
+    %r1 = cir.call @dev_helper(%off, %i) : (!cir.ptr<!f32>, !s32i) -> !f32
+    %r2 = cir.call @preempt_helper(%sg) : (!cir.ptr<!f32>) -> !f32
+    %sum = cir.binop(add, %r1, %r2) : !f32
+    cir.return %sum : !f32
+  }
+
+  // 9. Regression (1) & (2): coupled slots where `slot_a` stores a multi-block
+  //    (unmaterializable) `cir.ternary` and `slot_b` loads `slot_a`. The
+  //    pre-creation `canMaterialize` fixpoint prunes both deterministically
+  //    with zero rollback and zero erase-with-live-uses.
+  // CHECK-LABEL: cir.func dso_local @coupled_unmaterializable_slots
+  // CHECK: cir.alloca !cir.ptr<!cir.float>, !cir.ptr<!cir.ptr<!cir.float>>, ["a", init]
+  // CHECK: cir.alloca !cir.ptr<!cir.float>, !cir.ptr<!cir.ptr<!cir.float>>, ["b", init]
+  // CHECK: cir.load align(4) {{.*}} : !cir.ptr<!cir.float>, !cir.float
+  cir.func dso_local @coupled_unmaterializable_slots(%c: !cir.bool) -> !f32 {
+    %slot_a = cir.alloca !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>, ["a", init] {alignment = 8 : i64}
+    %slot_b = cir.alloca !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>, ["b", init] {alignment = 8 : i64}
+    %s1 = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %s2 = cir.get_global @smem2 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %p1 = cir.cast array_to_ptrdecay %s1 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %p2 = cir.cast array_to_ptrdecay %s2 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %g1 = cir.cast address_space %p1 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %g2 = cir.cast address_space %p2 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %t = cir.ternary(%c, true {
+      cir.br ^bb1
+    ^bb1:
+      cir.yield %g1 : !cir.ptr<!f32>
+    }, false {
+      cir.yield %g2 : !cir.ptr<!f32>
+    }) : (!cir.bool) -> !cir.ptr<!f32>
+    cir.store align(8) %t, %slot_a : !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>
+    %la = cir.load align(8) %slot_a : !cir.ptr<!cir.ptr<!f32>>, !cir.ptr<!f32>
+    cir.store align(8) %la, %slot_b : !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>
+    %lb = cir.load align(8) %slot_b : !cir.ptr<!cir.ptr<!f32>>, !cir.ptr<!f32>
+    %v = cir.load align(4) %lb : !cir.ptr<!f32>, !f32
+    cir.return %v : !f32
+  }
+
+  // 9b. Wave 24: single-block `cir.ternary` stored through coupled slots
+  //     upgrades the ternary, both slots, and the final load cleanly to
+  //     `offload_local`.
+  // CHECK-LABEL: cir.func dso_local @coupled_ternary_slots_upgraded
+  // CHECK: cir.alloca !cir.ptr<!cir.float, lang_address_space(offload_local)>, !cir.ptr<!cir.ptr<!cir.float, lang_address_space(offload_local)>>, ["a", init]
+  // CHECK: cir.alloca !cir.ptr<!cir.float, lang_address_space(offload_local)>, !cir.ptr<!cir.ptr<!cir.float, lang_address_space(offload_local)>>, ["b", init]
+  // CHECK: cir.load align(4) {{.*}} : !cir.ptr<!cir.float, lang_address_space(offload_local)>, !cir.float
+  cir.func dso_local @coupled_ternary_slots_upgraded(%c: !cir.bool) -> !f32 {
+    %slot_a = cir.alloca !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>, ["a", init] {alignment = 8 : i64}
+    %slot_b = cir.alloca !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>, ["b", init] {alignment = 8 : i64}
+    %s1 = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %s2 = cir.get_global @smem2 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %p1 = cir.cast array_to_ptrdecay %s1 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %p2 = cir.cast array_to_ptrdecay %s2 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %g1 = cir.cast address_space %p1 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %g2 = cir.cast address_space %p2 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %t = cir.ternary(%c, true {
+      cir.yield %g1 : !cir.ptr<!f32>
+    }, false {
+      cir.yield %g2 : !cir.ptr<!f32>
+    }) : (!cir.bool) -> !cir.ptr<!f32>
+    cir.store align(8) %t, %slot_a : !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>
+    %la = cir.load align(8) %slot_a : !cir.ptr<!cir.ptr<!f32>>, !cir.ptr<!f32>
+    cir.store align(8) %la, %slot_b : !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>
+    %lb = cir.load align(8) %slot_b : !cir.ptr<!cir.ptr<!f32>>, !cir.ptr<!f32>
+    %v = cir.load align(4) %lb : !cir.ptr<!f32>, !f32
+    cir.return %v : !f32
+  }
+
+  // 10. Regression (3): non-converging fixed-point cap (`max-iterations=1`)
+  //     must bail out conservatively without rewriting partial/optimistic facts.
+  // CHECK-LABEL: cir.func dso_local @cap_bailout_chain
+  // CHECK: cir.load align(4) {{.*}} : !cir.ptr<!cir.float, lang_address_space(offload_local)>, !cir.float
+  // CAP-LABEL: cir.func dso_local @cap_bailout_chain
+  // CAP: cir.load align(4) {{.*}} : !cir.ptr<!cir.float>, !cir.float
+  cir.func dso_local @cap_bailout_chain() -> !f32 {
+    %s1 = cir.alloca !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>, ["s1", init] {alignment = 8 : i64}
+    %s2 = cir.alloca !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>, ["s2", init] {alignment = 8 : i64}
+    %g = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %sp = cir.cast array_to_ptrdecay %g : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %sg = cir.cast address_space %sp : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    cir.store align(8) %sg, %s1 : !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>
+    %l1 = cir.load align(8) %s1 : !cir.ptr<!cir.ptr<!f32>>, !cir.ptr<!f32>
+    cir.store align(8) %l1, %s2 : !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>
+    %l2 = cir.load align(8) %s2 : !cir.ptr<!cir.ptr<!f32>>, !cir.ptr<!f32>
+    %v = cir.load align(4) %l2 : !cir.ptr<!f32>, !f32
+    cir.return %v : !f32
+  }
+
+  // 11. Regression (4): `extern_weak` global may be null at runtime, so
+  //     `nvvm.isspacep.shared` MUST stay unfolded, while disjoint
+  //     `nvvm.isspacep.global` still folds to `#false`.
+  // CHECK-LABEL: cir.func dso_local @extern_weak_isspacep
+  // CHECK: cir.call_llvm_intrinsic "nvvm.isspacep.shared"
+  // CHECK-NOT: nvvm.isspacep.global
+  // CHECK: cir.const #false
+  cir.func dso_local @extern_weak_isspacep() -> !cir.bool {
+    %w = cir.get_global @weak_smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %wp = cir.cast array_to_ptrdecay %w : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %wg = cir.cast address_space %wp : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %b1 = cir.call_llvm_intrinsic "nvvm.isspacep.shared" %wg : (!cir.ptr<!f32>) -> !cir.bool
+    %b2 = cir.call_llvm_intrinsic "nvvm.isspacep.global" %wg : (!cir.ptr<!f32>) -> !cir.bool
+    %r = cir.binop(xor, %b1, %b2) : !cir.bool
+    cir.return %r : !cir.bool
+  }
+
+  // 12. Regression (5): block argument on a block with no standard entry
+  //     predecessor is seeded Generic even when a self-edge passes a
+  //     specific-AS pointer `%sg` into `^dead`.
+  // CHECK-LABEL: cir.func dso_local @nonstandard_pred_block_arg
+  // CHECK: cir.load align(4) %arg0 : !cir.ptr<!cir.float>, !cir.float
+  // CHECK: ^bb1(%[[P:.*]]: !cir.ptr<!cir.float>):
+  // CHECK: cir.load align(4) %[[P]] : !cir.ptr<!cir.float>, !cir.float
+  cir.func dso_local @nonstandard_pred_block_arg(%x: !cir.ptr<!f32>, %c: !cir.bool) -> !f32 {
+    %s = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %sp = cir.cast array_to_ptrdecay %s : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %sg = cir.cast address_space %sp : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %v0 = cir.load align(4) %x : !cir.ptr<!f32>, !f32
+    cir.return %v0 : !f32
+  ^dead(%p: !cir.ptr<!f32>):
+    %v1 = cir.load align(4) %p : !cir.ptr<!f32>, !f32
+    cir.brcond %c ^dead(%sg : !cir.ptr<!f32>), ^exit
+  ^exit:
+    cir.return %v1 : !f32
+  }
+
+  // 13. Regression V3 (2): NVPTX `target_address_space(6)` (p6) must treat
+  //     itself as Generic, never Bottom, so `select(c, cast(p6), cast(shared))`
+  //     stays Generic and `nvvm.isspacep.global` is NOT folded!
+  // CHECK-LABEL: cir.func dso_local @p6_select_shared
+  // CHECK: cir.load align(4) {{.*}} : !cir.ptr<!cir.float>, !cir.float
+  // CHECK: cir.call_llvm_intrinsic "nvvm.isspacep.global"
+  cir.func dso_local @p6_select_shared(%c: !cir.bool, %p6: !cir.ptr<!f32, target_address_space(6)>) -> !cir.bool {
+    %s = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %sp = cir.cast array_to_ptrdecay %s : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %sg = cir.cast address_space %sp : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %p6g = cir.cast address_space %p6 : !cir.ptr<!f32, target_address_space(6)> -> !cir.ptr<!f32>
+    %sel = cir.select if %c then %p6g else %sg : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %v = cir.load align(4) %sel : !cir.ptr<!f32>, !f32
+    %b = cir.call_llvm_intrinsic "nvvm.isspacep.global" %sel : (!cir.ptr<!f32>) -> !cir.bool
+    cir.return %b : !cir.bool
+  }
+
+  // 14. Regression V3 (3): upgraded private pointer slot preserves its
+  //     `cir.lifetime.start` and `cir.lifetime.end` markers on the new slot.
+  // CHECK-LABEL: cir.func dso_local @slot_preserves_lifetime
+  // CHECK: %[[NS:.*]] = cir.alloca !cir.ptr<!cir.float, lang_address_space(offload_local)>, !cir.ptr<!cir.ptr<!cir.float, lang_address_space(offload_local)>>
+  // CHECK: cir.lifetime.start %[[NS]] : !cir.ptr<!cir.ptr<!cir.float, lang_address_space(offload_local)>>
+  // CHECK: cir.load align(4) {{.*}} : !cir.ptr<!cir.float, lang_address_space(offload_local)>, !cir.float
+  // CHECK: cir.lifetime.end %[[NS]] : !cir.ptr<!cir.ptr<!cir.float, lang_address_space(offload_local)>>
+  cir.func dso_local @slot_preserves_lifetime() -> !f32 {
+    %slot = cir.alloca !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>, ["p", init] {alignment = 8 : i64}
+    cir.lifetime.start %slot : !cir.ptr<!cir.ptr<!f32>>
+    %s = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %sp = cir.cast array_to_ptrdecay %s : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %sg = cir.cast address_space %sp : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    cir.store align(8) %sg, %slot : !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>
+    %p = cir.load align(8) %slot : !cir.ptr<!cir.ptr<!f32>>, !cir.ptr<!f32>
+    %v = cir.load align(4) %p : !cir.ptr<!f32>, !f32
+    cir.lifetime.end %slot : !cir.ptr<!cir.ptr<!f32>>
+    cir.return %v : !f32
+  }
+
+  // 15. Regression V4 (1): `cir.copy` requires matching src and dst pointer
+  //     types — shared->generic MUST stay generic (no invalid IR!), while
+  //     shared->shared upgrades both operands to `offload_local`.
+  // CHECK-LABEL: cir.func dso_local @copy_mixed_and_same_as
+  // CHECK: cir.copy {{.*}} to %arg0 : !cir.ptr<!cir.float>
+  // CHECK: cir.copy {{.*}} to {{.*}} : !cir.ptr<!cir.float, lang_address_space(offload_local)>
+  cir.func dso_local @copy_mixed_and_same_as(%dst: !cir.ptr<!f32>) {
+    %s1 = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %s2 = cir.get_global @smem2 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %p1 = cir.cast array_to_ptrdecay %s1 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %p2 = cir.cast array_to_ptrdecay %s2 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %g1 = cir.cast address_space %p1 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %g2 = cir.cast address_space %p2 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    cir.copy %g1 to %dst : !cir.ptr<!f32>
+    cir.copy %g1 to %g2 : !cir.ptr<!f32>
+    cir.return
+  }
+
+  // 16. Regression V4 (2): `optnone` functions with dead `address_space` casts
+  //     MUST stay completely untouched by module-level cleanup.
+  // CHECK-LABEL: cir.func optnone dso_local @optnone_keeps_dead_cast
+  // CHECK: cir.cast address_space {{.*}} : !cir.ptr<!cir.float, lang_address_space(offload_local)> -> !cir.ptr<!cir.float>
+  cir.func optnone dso_local @optnone_keeps_dead_cast() {
+    %s = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %p = cir.cast array_to_ptrdecay %s : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %dead = cir.cast address_space %p : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    cir.return
+  }
+
+  // 17. Regression V5: ordered (acquire/release/seq_cst) and volatile loads/
+  //     stores through inferred-private or inferred-constant generic pointers
+  //     MUST stay generic (PTX allows ordered/volatile only on global/shared).
+  //     Global and shared ordered/volatile ops STILL rewrite.
+  // CHECK-LABEL: cir.func dso_local @atomic_and_volatile_private_kept
+  // CHECK: cir.load align(4) atomic(acquire) {{.*}} : !cir.ptr<!s32i>, !s32i
+  // CHECK: cir.store align(4) atomic(release) {{.*}} : !s32i, !cir.ptr<!s32i>
+  // CHECK: cir.load align(4) atomic(seq_cst) {{.*}} : !cir.ptr<!s32i>, !s32i
+  // CHECK: cir.store volatile align(4) {{.*}} : !s32i, !cir.ptr<!s32i>
+  // CHECK: cir.load volatile align(4) {{.*}} : !cir.ptr<!s32i>, !s32i
+  // CHECK: cir.load align(4) atomic(acquire) {{.*}} : !cir.ptr<!s32i, lang_address_space(offload_global)>, !s32i
+  // CHECK: cir.store volatile align(4) {{.*}} : !s32i, !cir.ptr<!s32i, lang_address_space(offload_local)>
+  cir.func dso_local @atomic_and_volatile_private_kept(
+      %priv: !cir.ptr<!s32i, lang_address_space(offload_private)>,
+      %cptr: !cir.ptr<!s32i, lang_address_space(offload_constant)>,
+      %gptr: !cir.ptr<!s32i, lang_address_space(offload_global)>,
+      %sptr: !cir.ptr<!s32i, lang_address_space(offload_local)>,
+      %v: !s32i) -> !s32i {
+    %gp = cir.cast address_space %priv : !cir.ptr<!s32i, lang_address_space(offload_private)> -> !cir.ptr<!s32i>
+    %gc = cir.cast address_space %cptr : !cir.ptr<!s32i, lang_address_space(offload_constant)> -> !cir.ptr<!s32i>
+    %gg = cir.cast address_space %gptr : !cir.ptr<!s32i, lang_address_space(offload_global)> -> !cir.ptr<!s32i>
+    %gs = cir.cast address_space %sptr : !cir.ptr<!s32i, lang_address_space(offload_local)> -> !cir.ptr<!s32i>
+    %a = cir.load align(4) atomic(acquire) %gp : !cir.ptr<!s32i>, !s32i
+    cir.store align(4) atomic(release) %v, %gp : !s32i, !cir.ptr<!s32i>
+    %b = cir.load align(4) atomic(seq_cst) %gp : !cir.ptr<!s32i>, !s32i
+    cir.store volatile align(4) %v, %gp : !s32i, !cir.ptr<!s32i>
+    %c = cir.load volatile align(4) %gc : !cir.ptr<!s32i>, !s32i
+    %d = cir.load align(4) atomic(acquire) %gg : !cir.ptr<!s32i>, !s32i
+    cir.store volatile align(4) %v, %gs : !s32i, !cir.ptr<!s32i>
+    %s0 = cir.binop(add, %a, %b) : !s32i
+    %s1 = cir.binop(add, %c, %d) : !s32i
+    %s2 = cir.binop(add, %s0, %s1) : !s32i
+    cir.return %s2 : !s32i
+  }
+
+  // 18. Regression (follow-up): a pointer parameter only forwarded to an
+  //     external call (no load/store/gep/isspacep) MUST NOT trigger a no-op
+  //     `.as.` clone.
+  // CHECK-NOT: @forward_only_helper.as.
+  cir.func private @ext_sink(!cir.ptr<!f32>) -> !f32
+  cir.func internal private dso_local @forward_only_helper(%p: !cir.ptr<!f32>) -> !f32 {
+    %r = cir.call @ext_sink(%p) : (!cir.ptr<!f32>) -> !f32
+    cir.return %r : !f32
+  }
+  // CHECK-LABEL: cir.func dso_local @call_forward_only_helper
+  // CHECK: cir.call @forward_only_helper(
+  cir.func dso_local @call_forward_only_helper() -> !f32 {
+    %s = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %p = cir.cast array_to_ptrdecay %s : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %g = cir.cast address_space %p : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %r = cir.call @forward_only_helper(%g) : (!cir.ptr<!f32>) -> !f32
+    cir.return %r : !f32
+  }
+
+  // 19. Regression (follow-up): upgrading a generic-pointer slot with a
+  //     `cir.debug.declare` drops the mismatched declare rather than
+  //     retargeting it onto a specific-AS slot.
+  // CHECK-LABEL: cir.func dso_local @debug_declare_dropped_on_upgrade
+  // CHECK-NOT: cir.debug.declare
+  // CHECK: cir.load align(4) {{.*}} : !cir.ptr<!cir.float, lang_address_space(offload_local)>, !cir.float
+  cir.func dso_local @debug_declare_dropped_on_upgrade() -> !f32 {
+    %slot = cir.alloca !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>, ["p", init] {alignment = 8 : i64}
+    cir.debug.declare %slot {varInfo = "p"} : !cir.ptr<!cir.ptr<!f32>>
+    %s = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %p = cir.cast array_to_ptrdecay %s : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %g = cir.cast address_space %p : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    cir.store align(8) %g, %slot : !cir.ptr<!f32>, !cir.ptr<!cir.ptr<!f32>>
+    %ld = cir.load align(8) %slot : !cir.ptr<!cir.ptr<!f32>>, !cir.ptr<!f32>
+    %v = cir.load align(4) %ld : !cir.ptr<!f32>, !f32
+    cir.return %v : !f32
+  }
+
+  // 20. Wave 24: ping-pong shared-memory `cir.ternary` (with side-effecting
+  //     arm — MUST NOT duplicate side effects!) + `cir.ptr_diff` upgrade in
+  //     place to `offload_local`, eliminating `address_space` casts on both
+  //     the `cir.load` and `cir.ptr_diff`.
+  cir.func private @side_log()
+  // CHECK-LABEL: cir.func dso_local @pingpong_ternary_shared_load_and_diff
+  // CHECK: cir.ternary(%arg0, true {
+  // CHECK: cir.call @side_log()
+  // CHECK: cir.yield {{.*}} : !cir.ptr<!cir.float, lang_address_space(offload_local)>
+  // CHECK: }, false {
+  // CHECK: cir.yield {{.*}} : !cir.ptr<!cir.float, lang_address_space(offload_local)>
+  // CHECK: }) : (!cir.bool) -> !cir.ptr<!cir.float, lang_address_space(offload_local)>
+  // CHECK-NOT: cir.call @side_log()
+  // CHECK: cir.load align(4) {{.*}} : !cir.ptr<!cir.float, lang_address_space(offload_local)>, !cir.float
+  // CHECK: cir.ptr_diff {{.*}} : !cir.ptr<!cir.float, lang_address_space(offload_local)> -> !s64i
+  cir.func dso_local @pingpong_ternary_shared_load_and_diff(%c: !cir.bool, %idx: !s64i) -> !s64i {
+    %s1 = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %s2 = cir.get_global @smem2 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %p1 = cir.cast array_to_ptrdecay %s1 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %p2 = cir.cast array_to_ptrdecay %s2 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %g1 = cir.cast address_space %p1 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %g2 = cir.cast address_space %p2 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %buf = cir.ternary(%c, true {
+      cir.call @side_log() : () -> ()
+      %q1 = cir.ptr_stride %g1, %idx : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+      cir.yield %q1 : !cir.ptr<!f32>
+    }, false {
+      cir.yield %g2 : !cir.ptr<!f32>
+    }) : (!cir.bool) -> !cir.ptr<!f32>
+    %v = cir.load align(4) %buf : !cir.ptr<!f32>, !f32
+    %d = cir.ptr_diff %buf, %g1 : !cir.ptr<!f32> -> !s64i
+    %vi = cir.cast float_to_int %v : !f32 -> !s64i
+    %out = cir.binop(add, %d, %vi) : !s64i
+    cir.return %out : !s64i
+  }
+
+  // 21. Wave 24 negative: mismatched address spaces (shared vs global) across
+  //     `cir.ternary` and `cir.ptr_diff` MUST stay generic!
+  // CHECK-LABEL: cir.func dso_local @mixed_ternary_and_diff_kept
+  // CHECK: }) : (!cir.bool) -> !cir.ptr<!cir.float>
+  // CHECK: cir.load align(4) {{.*}} : !cir.ptr<!cir.float>, !cir.float
+  // CHECK: cir.ptr_diff {{.*}} : !cir.ptr<!cir.float> -> !s64i
+  cir.func dso_local @mixed_ternary_and_diff_kept(
+      %c: !cir.bool,
+      %gptr: !cir.ptr<!f32, lang_address_space(offload_global)>) -> !s64i {
+    %s1 = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %p1 = cir.cast array_to_ptrdecay %s1 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %gs = cir.cast address_space %p1 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %gg = cir.cast address_space %gptr : !cir.ptr<!f32, lang_address_space(offload_global)> -> !cir.ptr<!f32>
+    %buf = cir.ternary(%c, true {
+      cir.yield %gs : !cir.ptr<!f32>
+    }, false {
+      cir.yield %gg : !cir.ptr<!f32>
+    }) : (!cir.bool) -> !cir.ptr<!f32>
+    %v = cir.load align(4) %buf : !cir.ptr<!f32>, !f32
+    %d = cir.ptr_diff %gs, %gg : !cir.ptr<!f32> -> !s64i
+    %vi = cir.cast float_to_int %v : !f32 -> !s64i
+    %out = cir.binop(add, %d, %vi) : !s64i
+    cir.return %out : !s64i
+  }
+
+  // 22. Wave 28: `paramHasAddressSpaceUse` refuses to clone a helper when a
+  //     ternary/select/ptr_diff joins the parameter with a generic-only sibling
+  //     arm (zero benefit, pure code-size cost), while still cloning when both
+  //     arms resolve to the same specific address space.
+  // CHECK-NOT: @helper_tern_generic_sibling.as.
+  cir.func internal private dso_local @helper_tern_generic_sibling(
+      %c: !cir.bool, %a: !cir.ptr<!f32>, %b: !cir.ptr<!f32>) -> !f32 {
+    %p = cir.ternary(%c, true {
+      cir.yield %a : !cir.ptr<!f32>
+    }, false {
+      cir.yield %b : !cir.ptr<!f32>
+    }) : (!cir.bool) -> !cir.ptr<!f32>
+    %v = cir.load align(4) %p : !cir.ptr<!f32>, !f32
+    cir.return %v : !f32
+  }
+  // CHECK-NOT: @helper_diff_generic_sibling.as.
+  cir.func internal private dso_local @helper_diff_generic_sibling(
+      %a: !cir.ptr<!f32>, %b: !cir.ptr<!f32>) -> !s64i {
+    %d = cir.ptr_diff %a, %b : !cir.ptr<!f32> -> !s64i
+    cir.return %d : !s64i
+  }
+  cir.func internal private dso_local @helper_tern_both_shared(
+      %c: !cir.bool, %a: !cir.ptr<!f32>, %b: !cir.ptr<!f32>) -> !f32 {
+    %p = cir.ternary(%c, true {
+      cir.yield %a : !cir.ptr<!f32>
+    }, false {
+      cir.yield %b : !cir.ptr<!f32>
+    }) : (!cir.bool) -> !cir.ptr<!f32>
+    %v = cir.load align(4) %p : !cir.ptr<!f32>, !f32
+    cir.return %v : !f32
+  }
+  // CHECK-LABEL: cir.func internal private dso_local @helper_tern_both_shared.as.p1_s.p2_s
+  // CHECK: cir.load align(4) {{.*}} : !cir.ptr<!cir.float, lang_address_space(offload_local)>, !cir.float
+  // CHECK-LABEL: cir.func dso_local @call_wave28_helpers
+  // CHECK: cir.call @helper_tern_generic_sibling(
+  // CHECK: cir.call @helper_diff_generic_sibling(
+  // CHECK: cir.call @helper_tern_both_shared.as.p1_s.p2_s(
+  cir.func dso_local @call_wave28_helpers(%c: !cir.bool, %gen: !cir.ptr<!f32>) -> !f32 {
+    %s1 = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %s2 = cir.get_global @smem2 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %p1 = cir.cast array_to_ptrdecay %s1 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %p2 = cir.cast array_to_ptrdecay %s2 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %g1 = cir.cast address_space %p1 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %g2 = cir.cast address_space %p2 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %r0 = cir.call @helper_tern_generic_sibling(%c, %g1, %gen) : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !f32
+    %d0 = cir.call @helper_diff_generic_sibling(%g1, %gen) : (!cir.ptr<!f32>, !cir.ptr<!f32>) -> !s64i
+    %r1 = cir.call @helper_tern_both_shared(%c, %g1, %g2) : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !f32
+    %df = cir.cast int_to_float %d0 : !s64i -> !f32
+    %s0 = cir.binop(add, %r0, %r1) : !f32
+    %out = cir.binop(add, %s0, %df) : !f32
+    cir.return %out : !f32
+  }
+
+  // 23. Wave 28: `isGuaranteedNonNull` traces through `cir.ternary` and
+  //     `cir.select`, folding `nvvm.isspacep.shared` on ping-pong shared
+  //     globals directly to `1`.
+  // CHECK-LABEL: cir.func dso_local @isspacep_pingpong_ternary_folds
+  // CHECK-NOT: nvvm.isspacep.shared
+  // CHECK: cir.const #cir.int<1> : !s32i
+  cir.func dso_local @isspacep_pingpong_ternary_folds(%c: !cir.bool) -> !s32i {
+    %s1 = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %s2 = cir.get_global @smem2 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %p1 = cir.cast array_to_ptrdecay %s1 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %p2 = cir.cast array_to_ptrdecay %s2 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %g1 = cir.cast address_space %p1 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %g2 = cir.cast address_space %p2 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %buf = cir.ternary(%c, true {
+      cir.yield %g1 : !cir.ptr<!f32>
+    }, false {
+      cir.yield %g2 : !cir.ptr<!f32>
+    }) : (!cir.bool) -> !cir.ptr<!f32>
+    %vp = cir.cast bitcast %buf : !cir.ptr<!f32> -> !cir.ptr<!cir.void>
+    %is = cir.call_llvm_intrinsic "nvvm.isspacep.shared" %vp : (!cir.ptr<!cir.void>) -> !s32i
+    cir.return %is : !s32i
+  }
+
+  // 24. Wave 28 V2: 40-level diamond `cir.select` chain (would take O(2^40)
+  //     without memoizing `valueCanMatchAS` per call site!). Finishes in
+  //     milliseconds and refuses cloning when a generic sibling joins at top
+  //     while cloning cleanly when both roots are shared.
+  // CHECK-NOT: @helper_diamond40_generic.as.
+  cir.func internal private dso_local @helper_diamond40_generic(
+      %c: !cir.bool, %a: !cir.ptr<!f32>, %gen: !cir.ptr<!f32>) -> !f32 {
+    %c1 = cir.const #cir.int<1> : !s64i
+    %s0 = cir.select if %c then %a else %gen : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p1 = cir.ptr_stride %s0, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s1 = cir.select if %c then %s0 else %p1 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p2 = cir.ptr_stride %s1, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s2 = cir.select if %c then %s1 else %p2 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p3 = cir.ptr_stride %s2, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s3 = cir.select if %c then %s2 else %p3 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p4 = cir.ptr_stride %s3, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s4 = cir.select if %c then %s3 else %p4 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p5 = cir.ptr_stride %s4, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s5 = cir.select if %c then %s4 else %p5 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p6 = cir.ptr_stride %s5, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s6 = cir.select if %c then %s5 else %p6 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p7 = cir.ptr_stride %s6, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s7 = cir.select if %c then %s6 else %p7 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p8 = cir.ptr_stride %s7, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s8 = cir.select if %c then %s7 else %p8 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p9 = cir.ptr_stride %s8, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s9 = cir.select if %c then %s8 else %p9 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p10 = cir.ptr_stride %s9, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s10 = cir.select if %c then %s9 else %p10 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p11 = cir.ptr_stride %s10, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s11 = cir.select if %c then %s10 else %p11 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p12 = cir.ptr_stride %s11, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s12 = cir.select if %c then %s11 else %p12 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p13 = cir.ptr_stride %s12, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s13 = cir.select if %c then %s12 else %p13 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p14 = cir.ptr_stride %s13, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s14 = cir.select if %c then %s13 else %p14 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p15 = cir.ptr_stride %s14, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s15 = cir.select if %c then %s14 else %p15 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p16 = cir.ptr_stride %s15, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s16 = cir.select if %c then %s15 else %p16 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p17 = cir.ptr_stride %s16, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s17 = cir.select if %c then %s16 else %p17 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p18 = cir.ptr_stride %s17, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s18 = cir.select if %c then %s17 else %p18 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p19 = cir.ptr_stride %s18, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s19 = cir.select if %c then %s18 else %p19 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p20 = cir.ptr_stride %s19, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s20 = cir.select if %c then %s19 else %p20 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p21 = cir.ptr_stride %s20, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s21 = cir.select if %c then %s20 else %p21 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p22 = cir.ptr_stride %s21, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s22 = cir.select if %c then %s21 else %p22 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p23 = cir.ptr_stride %s22, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s23 = cir.select if %c then %s22 else %p23 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p24 = cir.ptr_stride %s23, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s24 = cir.select if %c then %s23 else %p24 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p25 = cir.ptr_stride %s24, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s25 = cir.select if %c then %s24 else %p25 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p26 = cir.ptr_stride %s25, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s26 = cir.select if %c then %s25 else %p26 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p27 = cir.ptr_stride %s26, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s27 = cir.select if %c then %s26 else %p27 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p28 = cir.ptr_stride %s27, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s28 = cir.select if %c then %s27 else %p28 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p29 = cir.ptr_stride %s28, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s29 = cir.select if %c then %s28 else %p29 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p30 = cir.ptr_stride %s29, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s30 = cir.select if %c then %s29 else %p30 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p31 = cir.ptr_stride %s30, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s31 = cir.select if %c then %s30 else %p31 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p32 = cir.ptr_stride %s31, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s32 = cir.select if %c then %s31 else %p32 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p33 = cir.ptr_stride %s32, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s33 = cir.select if %c then %s32 else %p33 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p34 = cir.ptr_stride %s33, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s34 = cir.select if %c then %s33 else %p34 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p35 = cir.ptr_stride %s34, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s35 = cir.select if %c then %s34 else %p35 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p36 = cir.ptr_stride %s35, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s36 = cir.select if %c then %s35 else %p36 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p37 = cir.ptr_stride %s36, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s37 = cir.select if %c then %s36 else %p37 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p38 = cir.ptr_stride %s37, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s38 = cir.select if %c then %s37 else %p38 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p39 = cir.ptr_stride %s38, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s39 = cir.select if %c then %s38 else %p39 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p40 = cir.ptr_stride %s39, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s40 = cir.select if %c then %s39 else %p40 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %v = cir.load align(4) %s40 : !cir.ptr<!f32>, !f32
+    cir.return %v : !f32
+  }
+  cir.func internal private dso_local @helper_diamond40_shared(
+      %c: !cir.bool, %a: !cir.ptr<!f32>, %b: !cir.ptr<!f32>) -> !f32 {
+    %c1 = cir.const #cir.int<1> : !s64i
+    %s0 = cir.select if %c then %a else %b : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p1 = cir.ptr_stride %s0, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s1 = cir.select if %c then %s0 else %p1 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p2 = cir.ptr_stride %s1, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s2 = cir.select if %c then %s1 else %p2 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p3 = cir.ptr_stride %s2, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s3 = cir.select if %c then %s2 else %p3 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p4 = cir.ptr_stride %s3, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s4 = cir.select if %c then %s3 else %p4 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p5 = cir.ptr_stride %s4, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s5 = cir.select if %c then %s4 else %p5 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p6 = cir.ptr_stride %s5, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s6 = cir.select if %c then %s5 else %p6 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p7 = cir.ptr_stride %s6, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s7 = cir.select if %c then %s6 else %p7 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p8 = cir.ptr_stride %s7, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s8 = cir.select if %c then %s7 else %p8 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p9 = cir.ptr_stride %s8, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s9 = cir.select if %c then %s8 else %p9 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p10 = cir.ptr_stride %s9, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s10 = cir.select if %c then %s9 else %p10 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p11 = cir.ptr_stride %s10, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s11 = cir.select if %c then %s10 else %p11 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p12 = cir.ptr_stride %s11, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s12 = cir.select if %c then %s11 else %p12 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p13 = cir.ptr_stride %s12, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s13 = cir.select if %c then %s12 else %p13 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p14 = cir.ptr_stride %s13, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s14 = cir.select if %c then %s13 else %p14 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p15 = cir.ptr_stride %s14, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s15 = cir.select if %c then %s14 else %p15 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p16 = cir.ptr_stride %s15, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s16 = cir.select if %c then %s15 else %p16 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p17 = cir.ptr_stride %s16, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s17 = cir.select if %c then %s16 else %p17 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p18 = cir.ptr_stride %s17, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s18 = cir.select if %c then %s17 else %p18 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p19 = cir.ptr_stride %s18, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s19 = cir.select if %c then %s18 else %p19 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p20 = cir.ptr_stride %s19, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s20 = cir.select if %c then %s19 else %p20 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p21 = cir.ptr_stride %s20, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s21 = cir.select if %c then %s20 else %p21 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p22 = cir.ptr_stride %s21, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s22 = cir.select if %c then %s21 else %p22 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p23 = cir.ptr_stride %s22, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s23 = cir.select if %c then %s22 else %p23 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p24 = cir.ptr_stride %s23, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s24 = cir.select if %c then %s23 else %p24 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p25 = cir.ptr_stride %s24, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s25 = cir.select if %c then %s24 else %p25 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p26 = cir.ptr_stride %s25, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s26 = cir.select if %c then %s25 else %p26 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p27 = cir.ptr_stride %s26, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s27 = cir.select if %c then %s26 else %p27 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p28 = cir.ptr_stride %s27, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s28 = cir.select if %c then %s27 else %p28 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p29 = cir.ptr_stride %s28, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s29 = cir.select if %c then %s28 else %p29 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p30 = cir.ptr_stride %s29, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s30 = cir.select if %c then %s29 else %p30 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p31 = cir.ptr_stride %s30, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s31 = cir.select if %c then %s30 else %p31 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p32 = cir.ptr_stride %s31, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s32 = cir.select if %c then %s31 else %p32 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p33 = cir.ptr_stride %s32, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s33 = cir.select if %c then %s32 else %p33 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p34 = cir.ptr_stride %s33, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s34 = cir.select if %c then %s33 else %p34 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p35 = cir.ptr_stride %s34, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s35 = cir.select if %c then %s34 else %p35 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p36 = cir.ptr_stride %s35, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s36 = cir.select if %c then %s35 else %p36 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p37 = cir.ptr_stride %s36, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s37 = cir.select if %c then %s36 else %p37 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p38 = cir.ptr_stride %s37, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s38 = cir.select if %c then %s37 else %p38 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p39 = cir.ptr_stride %s38, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s39 = cir.select if %c then %s38 else %p39 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %p40 = cir.ptr_stride %s39, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %s40 = cir.select if %c then %s39 else %p40 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %v = cir.load align(4) %s40 : !cir.ptr<!f32>, !f32
+    cir.return %v : !f32
+  }
+  // CHECK-LABEL: cir.func dso_local @call_diamond40
+  // CHECK: cir.call @helper_diamond40_generic(
+  // CHECK: cir.call @helper_diamond40_shared.as.p1_s.p2_s(
+  cir.func dso_local @call_diamond40(%c: !cir.bool, %gen: !cir.ptr<!f32>) -> !f32 {
+    %s1 = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %s2 = cir.get_global @smem2 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %p1 = cir.cast array_to_ptrdecay %s1 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %p2 = cir.cast array_to_ptrdecay %s2 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %g1 = cir.cast address_space %p1 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %g2 = cir.cast address_space %p2 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %r0 = cir.call @helper_diamond40_generic(%c, %g1, %gen) : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !f32
+    %r1 = cir.call @helper_diamond40_shared(%c, %g1, %g2) : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !f32
+    %out = cir.binop(add, %r0, %r1) : !f32
+    cir.return %out : !f32
+  }
+
+  // 25. Wave 37: depth-cap cutoff MUST NOT poison `matchMemo` for a later
+  //     shallower query! `%shared_sel` is first reached at depth 15 through
+  //     15 `ptr_stride` hops (hitting `kMaxDepth = 16`), then reached at
+  //     depth 0 by a second `select` feeding a load — MUST clone cleanly!
+  cir.func internal private dso_local @helper_depth15_then_depth0(
+      %c: !cir.bool, %a: !cir.ptr<!f32>, %b: !cir.ptr<!f32>) -> !f32 {
+    %c1 = cir.const #cir.int<1> : !s64i
+    %b1 = cir.ptr_stride %b, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %b2 = cir.ptr_stride %b1, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %shared_sel = cir.select if %c then %b else %b2 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %h1 = cir.ptr_stride %shared_sel, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %h2 = cir.ptr_stride %h1, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %h3 = cir.ptr_stride %h2, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %h4 = cir.ptr_stride %h3, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %h5 = cir.ptr_stride %h4, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %h6 = cir.ptr_stride %h5, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %h7 = cir.ptr_stride %h6, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %h8 = cir.ptr_stride %h7, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %h9 = cir.ptr_stride %h8, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %h10 = cir.ptr_stride %h9, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %h11 = cir.ptr_stride %h10, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %h12 = cir.ptr_stride %h11, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %h13 = cir.ptr_stride %h12, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %h14 = cir.ptr_stride %h13, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    %h15 = cir.ptr_stride %h14, %c1 : (!cir.ptr<!f32>, !s64i) -> !cir.ptr<!f32>
+    // Put `%j_shallow` before `%j_deep` in IR so MLIR's LIFO use-list visits
+    // `%j_deep` FIRST (reaching `%shared_sel` at depth 15 -> `%b2` hits cap 16)
+    // and `%j_shallow` SECOND (reaching `%shared_sel` at depth 0 -> MUST clone!).
+    %j_shallow = cir.select if %c then %a else %shared_sel : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %j_deep = cir.select if %c then %a else %h15 : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !cir.ptr<!f32>
+    %v = cir.load align(4) %j_shallow : !cir.ptr<!f32>, !f32
+    cir.return %v : !f32
+  }
+  // CHECK-LABEL: cir.func dso_local @call_depth15_then_depth0
+  // CHECK: cir.call @helper_depth15_then_depth0.as.p1_s.p2_s(
+  cir.func dso_local @call_depth15_then_depth0(%c: !cir.bool) -> !f32 {
+    %s1 = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %s2 = cir.get_global @smem2 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %p1 = cir.cast array_to_ptrdecay %s1 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %p2 = cir.cast array_to_ptrdecay %s2 : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %g1 = cir.cast address_space %p1 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %g2 = cir.cast address_space %p2 : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %r = cir.call @helper_depth15_then_depth0(%c, %g1, %g2) : (!cir.bool, !cir.ptr<!f32>, !cir.ptr<!f32>) -> !f32
+    cir.return %r : !f32
+  }
+
+  // Wave 43 V2: strict PTX ISA 8.7 §6.4.1.1 / §9.7.9.20 folds ONLY for proven
+  // allocated objects (`alloca` / non-weak `get_global` / inbounds sub-objects):
+  // disjoint-window `cmp(eq/ne)` requires BOTH operands proven allocated, and
+  // nullable/parameter pointers (including `global(1)` and `{cir.nonnull}`
+  // specific-AS params) are NEVER narrowed or folded.
+
+  // CHECK-LABEL: cir.func dso_local @wave43_disjoint_and_nonnull_fold
+  // CHECK-NOT: cir.cmp(eq,
+  // CHECK-NOT: cir.cmp(ne,
+  // CHECK-NOT: cir.cast ptr_to_bool
+  // CHECK: cir.const #true
+  cir.func dso_local @wave43_disjoint_and_nonnull_fold() -> !cir.bool cc(ptx_kernel) {
+    %g = cir.get_global @gmem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_global)>
+    %s = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %loc = cir.alloca !f32, !cir.ptr<!f32>, ["x"] {alignment = 4 : i64}
+    %pg = cir.cast array_to_ptrdecay %g : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_global)> -> !cir.ptr<!f32, lang_address_space(offload_global)>
+    %ps = cir.cast array_to_ptrdecay %s : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %gg = cir.cast address_space %pg : !cir.ptr<!f32, lang_address_space(offload_global)> -> !cir.ptr<!f32>
+    %gs = cir.cast address_space %ps : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %null = cir.const #cir.ptr<null> : !cir.ptr<!f32>
+    // Both `@gmem` and `@smem` (and `%loc` in local) are allocated objects in
+    // pairwise-disjoint PTX windows -> `ne` folds to `#true`, `eq` to `#false`.
+    %c0 = cir.cmp(ne, %gg, %gs) : !cir.ptr<!f32>, !cir.bool
+    %c1 = cir.cmp(eq, %gs, %loc) : !cir.ptr<!f32>, !cir.bool
+    %c2 = cir.cmp(eq, %gg, %null) : !cir.ptr<!f32>, !cir.bool
+    %b0 = cir.cast ptr_to_bool %gg : !cir.ptr<!f32> -> !cir.bool
+    %nc1 = cir.unary(not, %c1) : !cir.bool, !cir.bool
+    %nc2 = cir.unary(not, %c2) : !cir.bool, !cir.bool
+    %r0 = cir.select if %c0 then %b0 else %nc1 : (!cir.bool, !cir.bool, !cir.bool) -> !cir.bool
+    %r1 = cir.select if %r0 then %nc2 else %b0 : (!cir.bool, !cir.bool, !cir.bool) -> !cir.bool
+    cir.return %r1 : !cir.bool
+  }
+
+  // Negative (Wave 43 V2): nullable `global(1)`, nullable `shared(3)`,
+  // specific-AS `{cir.nonnull}` param, and one-allocated/one-param disjoint AS
+  // `cmp(eq)` MUST ALL stay generic (PTX ISA §9.7.9.20 does not specify `cvta`
+  // of null or out-of-window addresses).
+  // CHECK-LABEL: cir.func dso_local @wave43_params_and_nullable_kept
+  // CHECK: cir.cast ptr_to_bool %{{.*}} : !cir.ptr<!s32i> -> !cir.bool
+  // CHECK: cir.cmp(ne, %{{.*}}, %{{.*}}) : !cir.ptr<!s32i>, !cir.bool
+  // CHECK: cir.cast ptr_to_bool %{{.*}} : !cir.ptr<!s32i> -> !cir.bool
+  // CHECK: cir.cmp(eq, %{{.*}}, %{{.*}}) : !cir.ptr<!s32i>, !cir.bool
+  // CHECK: cir.cmp(eq, %{{.*}}, %{{.*}}) : !cir.ptr<!cir.float>, !cir.bool
+  cir.func dso_local @wave43_params_and_nullable_kept(
+      %g: !cir.ptr<!s32i, target_address_space(1)> {cir.nonnull},
+      %s: !cir.ptr<!s32i, target_address_space(3)>,
+      %sf: !cir.ptr<!f32, target_address_space(3)>) -> !cir.bool cc(ptx_kernel) {
+    %gg = cir.cast address_space %g : !cir.ptr<!s32i, target_address_space(1)> -> !cir.ptr<!s32i>
+    %gs = cir.cast address_space %s : !cir.ptr<!s32i, target_address_space(3)> -> !cir.ptr<!s32i>
+    %gsf = cir.cast address_space %sf : !cir.ptr<!f32, target_address_space(3)> -> !cir.ptr<!f32>
+    %gmem = cir.get_global @gmem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_global)>
+    %pg = cir.cast array_to_ptrdecay %gmem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_global)> -> !cir.ptr<!f32, lang_address_space(offload_global)>
+    %ggf = cir.cast address_space %pg : !cir.ptr<!f32, lang_address_space(offload_global)> -> !cir.ptr<!f32>
+    %null = cir.const #cir.ptr<null> : !cir.ptr<!s32i>
+    %b0 = cir.cast ptr_to_bool %gg : !cir.ptr<!s32i> -> !cir.bool
+    %c0 = cir.cmp(ne, %gg, %null) : !cir.ptr<!s32i>, !cir.bool
+    %b1 = cir.cast ptr_to_bool %gs : !cir.ptr<!s32i> -> !cir.bool
+    %c1 = cir.cmp(eq, %gg, %gs) : !cir.ptr<!s32i>, !cir.bool
+    %c2 = cir.cmp(eq, %ggf, %gsf) : !cir.ptr<!f32>, !cir.bool
+    %r0 = cir.select if %b0 then %c0 else %b1 : (!cir.bool, !cir.bool, !cir.bool) -> !cir.bool
+    %r1 = cir.select if %r0 then %c1 else %c2 : (!cir.bool, !cir.bool, !cir.bool) -> !cir.bool
+    cir.return %r1 : !cir.bool
+  }
+
+  // Negative (Wave 43 V3, fail-first against V2!): one-past-the-end `inbounds`
+  // shared pointer (`&smem[64]`) compared to `@gmem` MUST NOT fold (a
+  // one-past-the-end address can sit at the window boundary and equal a global
+  // object); `ptr_to_bool` on that same one-past-the-end pointer still folds.
+  // CHECK-LABEL: cir.func dso_local @wave43_v3_one_past_end_shared_vs_global_kept
+  // CHECK: cir.cmp(eq, %{{.*}}, %{{.*}}) : !cir.ptr<!cir.float>, !cir.bool
+  // CHECK-NOT: cir.cast ptr_to_bool
+  cir.func dso_local @wave43_v3_one_past_end_shared_vs_global_kept() -> !cir.bool cc(ptx_kernel) {
+    %g = cir.get_global @gmem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_global)>
+    %s = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %pg = cir.cast array_to_ptrdecay %g : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_global)> -> !cir.ptr<!f32, lang_address_space(offload_global)>
+    %ps = cir.cast array_to_ptrdecay %s : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %c64 = cir.const #cir.int<64> : !s64i
+    %end_s = cir.ptr_stride inbounds %ps, %c64 : (!cir.ptr<!f32, lang_address_space(offload_local)>, !s64i) -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %gg = cir.cast address_space %pg : !cir.ptr<!f32, lang_address_space(offload_global)> -> !cir.ptr<!f32>
+    %gs_end = cir.cast address_space %end_s : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %eq = cir.cmp(eq, %gs_end, %gg) : !cir.ptr<!f32>, !cir.bool
+    %nn = cir.cast ptr_to_bool %gs_end : !cir.ptr<!f32> -> !cir.bool
+    %r = cir.select if %nn then %eq else %nn : (!cir.bool, !cir.bool, !cir.bool) -> !cir.bool
+    cir.return %r : !cir.bool
+  }
+
+  cir.global "private" external lang_address_space(offload_local) @smem_fam : !rec_fam
+  cir.global "private" external lang_address_space(offload_global) @gmem_incomp : !rec_incomp
+
+  // Negative (Wave 43 V4, fail-first against V3!): (1) zero-size / flexible
+  // array member `get_member` at end of struct, (2) incomplete record global,
+  // and (3) dynamic-size `cir.alloca` (VLA) MUST ALL stay unfolded in Case 2!
+  // CHECK-LABEL: cir.func dso_local @wave43_v4_fam_incomp_vla_kept
+  // CHECK: cir.cmp(eq, %{{.*}}, %{{.*}}) : !cir.ptr<!void>, !cir.bool
+  // CHECK: cir.cmp(eq, %{{.*}}, %{{.*}}) : !cir.ptr<!void>, !cir.bool
+  // CHECK: cir.cmp(eq, %{{.*}}, %{{.*}}) : !cir.ptr<!cir.float>, !cir.bool
+  cir.func dso_local @wave43_v4_fam_incomp_vla_kept(%n: !u64i) -> !cir.bool cc(ptx_kernel) {
+    %g = cir.get_global @gmem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_global)>
+    %s = cir.get_global @smem : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)>
+    %pg = cir.cast array_to_ptrdecay %g : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_global)> -> !cir.ptr<!f32, lang_address_space(offload_global)>
+    %ps = cir.cast array_to_ptrdecay %s : !cir.ptr<!cir.array<!f32 x 64>, lang_address_space(offload_local)> -> !cir.ptr<!f32, lang_address_space(offload_local)>
+    %gg = cir.cast address_space %pg : !cir.ptr<!f32, lang_address_space(offload_global)> -> !cir.ptr<!f32>
+    %gs = cir.cast address_space %ps : !cir.ptr<!f32, lang_address_space(offload_local)> -> !cir.ptr<!f32>
+    %gg_v = cir.cast bitcast %gg : !cir.ptr<!f32> -> !cir.ptr<!cir.void>
+    %gs_v = cir.cast bitcast %gs : !cir.ptr<!f32> -> !cir.ptr<!cir.void>
+    // (1) Flexible array member `[0 x f32]` at end of `@smem_fam`:
+    %sfam = cir.get_global @smem_fam : !cir.ptr<!rec_fam, lang_address_space(offload_local)>
+    %fam = cir.get_member %sfam[1] {name = "data"} : !cir.ptr<!rec_fam, lang_address_space(offload_local)> -> !cir.ptr<!cir.array<!f32 x 0>, lang_address_space(offload_local)>
+    %fam_g = cir.cast address_space %fam : !cir.ptr<!cir.array<!f32 x 0>, lang_address_space(offload_local)> -> !cir.ptr<!cir.array<!f32 x 0>>
+    %fam_v = cir.cast bitcast %fam_g : !cir.ptr<!cir.array<!f32 x 0>> -> !cir.ptr<!cir.void>
+    %c1 = cir.cmp(eq, %fam_v, %gg_v) : !cir.ptr<!cir.void>, !cir.bool
+    // (2) Incomplete global `@gmem_incomp`:
+    %inc = cir.get_global @gmem_incomp : !cir.ptr<!rec_incomp, lang_address_space(offload_global)>
+    %inc_g = cir.cast address_space %inc : !cir.ptr<!rec_incomp, lang_address_space(offload_global)> -> !cir.ptr<!rec_incomp>
+    %inc_v = cir.cast bitcast %inc_g : !cir.ptr<!rec_incomp> -> !cir.ptr<!cir.void>
+    %c2 = cir.cmp(eq, %inc_v, %gs_v) : !cir.ptr<!cir.void>, !cir.bool
+    // (3) Dynamic-size `cir.alloca` (VLA):
+    %vla = cir.alloca !f32, !cir.ptr<!f32, lang_address_space(offload_private)>, %n : !u64i, ["vla"] {alignment = 4 : i64}
+    %vla_g = cir.cast address_space %vla : !cir.ptr<!f32, lang_address_space(offload_private)> -> !cir.ptr<!f32>
+    %c3 = cir.cmp(eq, %vla_g, %gg) : !cir.ptr<!f32>, !cir.bool
+    %r0 = cir.select if %c1 then %c2 else %c3 : (!cir.bool, !cir.bool, !cir.bool) -> !cir.bool
+    cir.return %r0 : !cir.bool
+  }
+}

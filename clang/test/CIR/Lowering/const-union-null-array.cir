@@ -1,0 +1,25 @@
+// RUN: cir-translate -cir-to-llvmir --target aarch64-unknown-linux-android29 --disable-cc-lowering -o - %s | FileCheck %s
+
+// An array of unions whose elements are all zero bytes lowers as CIRGen
+// lowers it: a zero array of the union type. CIRGen's emitArrayConstant
+// returns #cir.zero of the array type when every element is null. The
+// CHECK lines are CIRGen's output for
+//   union U { unsigned char c; int *p; };
+//   union U arr[2] = {{.p = 0}};
+//   struct __attribute__((packed)) S { union U a[2]; int x; };
+//   struct S s = {{{.p = 0}}, 1};
+// When the elements become a packed record instead, the packed struct S
+// becomes an unpacked literal struct, and its symbol is aligned to 4, not 1.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!rec_U = !cir.record<union "U" {!u8i, !cir.ptr<!s32i>}>
+!rec_S = !cir.record<struct "S" packed {!cir.array<!rec_U x 2>, !s32i}>
+
+module attributes {cir.lang = #cir.lang<c>} {
+  // CHECK: @arr = global [2 x %union.U] zeroinitializer, align 8
+  cir.global external @arr = #cir.const_array<[#cir.const_union<1 = #cir.ptr<null> : !cir.ptr<!s32i>, zero_padding> : !rec_U, #cir.zero : !rec_U]> : !cir.array<!rec_U x 2> {alignment = 8 : i64}
+
+  // CHECK: @s = global %struct.S <{ [2 x %union.U] zeroinitializer, i32 1 }>, align 1
+  cir.global external @s = #cir.const_record<{#cir.const_array<[#cir.const_union<1 = #cir.ptr<null> : !cir.ptr<!s32i>, zero_padding> : !rec_U, #cir.zero : !rec_U]> : !cir.array<!rec_U x 2>, #cir.int<1> : !s32i}> : !rec_S {alignment = 1 : i64}
+}

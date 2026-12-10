@@ -1,0 +1,30 @@
+// CXXABILowering lowers a member pointer constant that is the value of a
+// union constant, as it lowers one in a record or an array. The union's
+// member type is lowered in place, so a value left as #cir.data_member no
+// longer has the member's type, and the module does not parse again.
+//
+// RUN: cir-opt --cir-cxxabi-lowering %s -o %t.cir
+// RUN: cir-opt %t.cir -o - | FileCheck %s
+
+!s32i = !cir.int<s, 32>
+!S = !cir.record<struct "S" {!s32i, !s32i}>
+!DM = !cir.data_member<!s32i in !S>
+!U = !cir.record<union "M" {!DM, !s32i}>
+!H = !cir.record<struct "H" {!s32i, !U}>
+
+module attributes {
+  cir.lang = #cir.lang<cxx>,
+  cir.triple = "x86_64-unknown-linux-gnu",
+  dlti.dl_spec = #dlti.dl_spec<i128 = dense<128> : vector<2xi64>, f80 = dense<128> : vector<2xi64>, !llvm.ptr<271> = dense<32> : vector<4xi64>, !llvm.ptr<272> = dense<64> : vector<4xi64>, i64 = dense<64> : vector<2xi64>, f16 = dense<16> : vector<2xi64>, i32 = dense<32> : vector<2xi64>, f128 = dense<128> : vector<2xi64>, !llvm.ptr<270> = dense<32> : vector<4xi64>, f64 = dense<64> : vector<2xi64>, !llvm.ptr = dense<64> : vector<4xi64>, i1 = dense<8> : vector<2xi64>, i8 = dense<8> : vector<2xi64>, i16 = dense<16> : vector<2xi64>, "dlti.stack_alignment" = 128 : i64, "dlti.endianness" = "little">
+} {
+  // The pointer to S::b is the Itanium offset 4.
+  // CHECK: cir.global external @m = #cir.const_union<0 = #cir.int<4> : !s64i> : !rec_M
+  cir.global external @m = #cir.const_union<0 = #cir.data_member<1> : !DM> : !U {alignment = 8 : i64}
+
+  // CHECK: cir.global external @h = #cir.const_record<{#cir.int<1> : !s32i, #cir.const_union<0 = #cir.int<4> : !s64i> : !rec_M}> : !rec_H
+  cir.global external @h = #cir.const_record<{#cir.int<1> : !s32i, #cir.const_union<0 = #cir.data_member<1> : !DM> : !U}> : !H {alignment = 8 : i64}
+
+  cir.func @use(%arg0: !cir.ptr<!U>, %arg1: !cir.ptr<!H>) {
+    cir.return
+  }
+}

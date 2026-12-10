@@ -1,0 +1,55 @@
+// RUN: cir-opt %s --pass-pipeline='builtin.module(cir.func( \
+// RUN:   cir-structured-mem2reg{forward-records=true}))' -o - | FileCheck %s
+
+// CallConvLowering loads a member function pointer again where a call or a
+// return uses it, and it does not store such a value at the use first (see
+// clang/CIR/Dialect/Transforms/MovedLoads.h). So `forward-records` treats a
+// member function pointer member like a record member: a stored value that
+// is a load forwards to such a read only if nothing between the load and the
+// read, and each use of the read, may write memory.
+
+!s32i = !cir.int<s, 32>
+!rec_C = !cir.record<struct "C" {!s32i}>
+!method = !cir.method<!cir.func<(!cir.ptr<!rec_C>) -> !s32i> in !rec_C>
+!rec_M = !cir.record<struct "M" {!method, !s32i}>
+module attributes {cir.triple = "aarch64-unknown-linux-android26",
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @clobber(!cir.ptr<!rec_M>)
+  cir.func private @take(!method)
+
+  // A member read of member function pointer type whose use comes after
+  // the write: the local stays.
+  // CHECK-LABEL: cir.func @methodMemberBeforeUse(
+  // CHECK:         cir.alloca !rec_M, !cir.ptr<!rec_M>, ["u"]
+  // CHECK:         %[[M:.*]] = cir.get_member %{{.*}}[0] {name = "fn"}
+  // CHECK:         %[[F:.*]] = cir.load %[[M]] : !cir.ptr<!cir.method<{{.*}}>>, !cir.method<
+  // CHECK:         cir.call @clobber
+  // CHECK:         cir.call @take(%[[F]])
+  cir.func @methodMemberBeforeUse(%p: !cir.ptr<!rec_M>) {
+    %u = cir.alloca !rec_M, !cir.ptr<!rec_M>, ["u"] {alignment = 8 : i64}
+    %v = cir.load %p : !cir.ptr<!rec_M>, !rec_M
+    cir.store %v, %u : !rec_M, !cir.ptr<!rec_M>
+    %m = cir.get_member %u[0] {name = "fn"} : !cir.ptr<!rec_M> -> !cir.ptr<!method>
+    %f = cir.load %m : !cir.ptr<!method>, !method
+    cir.call @clobber(%p) : (!cir.ptr<!rec_M>) -> ()
+    cir.call @take(%f) : (!method) -> ()
+    cir.return
+  }
+
+  // Nothing writes between the load and the use of the member read: the
+  // local goes.
+  // CHECK-LABEL: cir.func @methodNoWrite(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         %[[V:.*]] = cir.load %arg0 : !cir.ptr<!rec_M>, !rec_M
+  // CHECK:         %[[F:.*]] = cir.extract_member %[[V]][0]
+  // CHECK:         cir.call @take(%[[F]])
+  cir.func @methodNoWrite(%p: !cir.ptr<!rec_M>) {
+    %u = cir.alloca !rec_M, !cir.ptr<!rec_M>, ["u"] {alignment = 8 : i64}
+    %v = cir.load %p : !cir.ptr<!rec_M>, !rec_M
+    cir.store %v, %u : !rec_M, !cir.ptr<!rec_M>
+    %m = cir.get_member %u[0] {name = "fn"} : !cir.ptr<!rec_M> -> !cir.ptr<!method>
+    %f = cir.load %m : !cir.ptr<!method>, !method
+    cir.call @take(%f) : (!method) -> ()
+    cir.return
+  }
+}

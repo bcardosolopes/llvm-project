@@ -1,0 +1,252 @@
+// RUN: cir-opt %s -cir-flatten-cfg -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: sed -e '/cir.debug/d' -e '/#cir.poison/d' %t.g.cir | cir-opt -o %t.g.stripped
+// RUN: sed -e '/cir.debug/d' %s | cir-opt -cir-flatten-cfg -o %t.n.cir
+// RUN: diff %t.g.stripped %t.n.cir
+//
+// cir-flatten-cfg makes the same code with and without debug ops (-g). Its
+// checks of a block's shape step over them: a cleanup region, a step region
+// or a scope that holds only debug ops is empty, a merge block that holds
+// only debug ops and a branch on the phi is threaded, and debug ops do not
+// hide a label, a profile counter, a terminator after a scope, or the
+// unreachable after a throw.
+
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+!u64i = !cir.int<u, 64>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+module {
+  cir.global "private" constant external @_ZTIi : !cir.ptr<!u8i>
+  cir.func private @__gxx_personality_v0(...) -> i32 attributes {cir.no_proto_attrs}
+  cir.func private @__cir_instrprof_increment(!cir.ptr<!void>, !u64i, !u32i, !u32i)
+  cir.func private @f()
+  cir.func private @g(!s32i)
+  cir.func private @may_throw(!s32i)
+
+  // A cleanup that holds only a debug value runs no code: the landing pad
+  // gets no `cleanup` clause. The debug value stays in the landing pad.
+  // CHECK-LABEL: cir.func @try_cleanup(
+  // CHECK:         cir.eh.inflight_exception [@_ZTIi]
+  // CHECK-NEXT:    cir.debug.value %arg0 {varInfo = "x"} : !s32i
+  cir.func @try_cleanup(%arg0: !s32i) personality(@__gxx_personality_v0) {
+    cir.scope {
+      cir.try {
+        cir.call exception @may_throw(%arg0) : (!s32i) -> () cleanup {
+          cir.debug.value %arg0 {varInfo = "x"} : !s32i
+          cir.yield
+        }
+        cir.yield
+      } catch [type #cir.global_view<@_ZTIi> : !cir.ptr<!u8i>] {
+        %0 = cir.catch_param : !cir.ptr<!s32i> {cir.end_catch_nothrow}
+        cir.yield
+      } unwind {
+        cir.resume
+      }
+    }
+    cir.return
+  }
+
+  // `bool t = a && b; if (t)`: the merge block holds a debug value of the
+  // phi and the branch on it. It is threaded, and the debug value goes with
+  // it.
+  // CHECK-LABEL: cir.func @and_branch(
+  // CHECK-NEXT:    cir.brcond %arg0 ^bb1, ^[[EXIT:bb[0-9]+]]
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    cir.brcond %arg1 ^bb2, ^[[EXIT]]
+  // CHECK-NOT:     cir.debug.value
+  // CHECK:         cir.return
+  cir.func @and_branch(%a: !cir.bool, %b: !cir.bool) {
+    %0 = cir.ternary(%a, true {
+      cir.yield %b : !cir.bool
+    }, false {
+      %f = cir.const #cir.bool<false> : !cir.bool
+      cir.yield %f : !cir.bool
+    }) : (!cir.bool) -> !cir.bool
+    cir.debug.value %0 {varInfo = "t"} : !cir.bool
+    cir.if %0 {
+      cir.call @f() : () -> ()
+    }
+    cir.return
+  }
+
+  // The constant predecessor goes as a forwarding block with its debug
+  // value, and a debug value of the phi after the merge block takes poison.
+  // CHECK-LABEL: cir.func @and_const_pred(
+  // CHECK-NEXT:    %[[P:.*]] = cir.const #cir.poison : !cir.bool
+  // CHECK-NEXT:    cir.brcond %arg0 ^bb1, ^[[EXIT:bb[0-9]+]]
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    cir.brcond %arg1 ^bb2, ^[[EXIT]]
+  // CHECK-NEXT:  ^bb2:
+  // CHECK-NEXT:    cir.debug.value %[[P]] {varInfo = "t"} : !cir.bool
+  // CHECK-NEXT:    cir.call @f()
+  // CHECK-NOT:     cir.debug.value
+  // CHECK:         cir.return
+  cir.func @and_const_pred(%a: !cir.bool, %b: !cir.bool, %x: !s32i) {
+    %0 = cir.ternary(%a, true {
+      cir.yield %b : !cir.bool
+    }, false {
+      %f = cir.const #cir.bool<false> : !cir.bool
+      cir.debug.value %x {varInfo = "z"} : !s32i
+      cir.yield %f : !cir.bool
+    }) : (!cir.bool) -> !cir.bool
+    cir.if %0 {
+      cir.debug.value %0 {varInfo = "t"} : !cir.bool
+      cir.call @f() : () -> ()
+    }
+    cir.return
+  }
+
+  // A step that holds only a debug value is trivial: `continue` and the end
+  // of the body branch straight to the condition. The debug value goes with
+  // the step.
+  // CHECK-LABEL: cir.func @trivial_step(
+  // CHECK-NEXT:    cir.br ^[[COND:bb[0-9]+]]
+  // CHECK-NEXT:  ^[[COND]]:
+  // CHECK-NEXT:    cir.brcond %arg0 ^bb2, ^[[EXIT:bb[0-9]+]]
+  // CHECK-NEXT:  ^bb2:
+  // CHECK-NEXT:    cir.brcond %arg1 ^bb3, ^bb4
+  // CHECK-NEXT:  ^bb3:
+  // CHECK-NEXT:    cir.br ^[[COND]]
+  // CHECK-NEXT:  ^bb4:
+  // CHECK-NEXT:    cir.call @g(%arg2)
+  // CHECK-NEXT:    cir.br ^[[COND]]
+  // CHECK-NEXT:  ^[[EXIT]]:
+  // CHECK-NEXT:    cir.return
+  cir.func @trivial_step(%c: !cir.bool, %d: !cir.bool, %x: !s32i) {
+    cir.scope {
+      cir.for : cond {
+        cir.condition(%c)
+      } body {
+        cir.if %d {
+          cir.continue
+        }
+        cir.call @g(%x) : (!s32i) -> ()
+        cir.yield
+      } step {
+        cir.debug.value %x {varInfo = "i"} : !s32i
+        cir.yield
+      }
+    }
+    cir.return
+  }
+
+  // A scope that holds only a debug value goes. The debug value moves in
+  // front of it.
+  // CHECK-LABEL: cir.func @empty_scope(
+  // CHECK-NEXT:    cir.call @g(%arg0)
+  // CHECK-NEXT:    cir.debug.value %arg0 {varInfo = "y"} : !s32i
+  // CHECK-NEXT:    cir.call @g(%arg0)
+  // CHECK-NEXT:    cir.return
+  cir.func @empty_scope(%x: !s32i) {
+    cir.call @g(%x) : (!s32i) -> ()
+    cir.scope {
+      cir.debug.value %x {varInfo = "y"} : !s32i
+    }
+    cir.call @g(%x) : (!s32i) -> ()
+    cir.return
+  }
+
+  // A scope followed by a debug value and a return: the scope's yield
+  // becomes the return, with a copy of the debug value in front of it.
+  // CHECK-LABEL: cir.func @scope_then_return(
+  // CHECK-NEXT:    cir.brcond %arg1 ^bb1, ^bb2
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    cir.call @g(%arg0)
+  // CHECK-NEXT:    cir.br ^bb2
+  // CHECK-NEXT:  ^bb2:
+  // CHECK-NEXT:    cir.debug.value %arg0 {varInfo = "y"} : !s32i
+  // CHECK-NEXT:    cir.return
+  // CHECK-NEXT:  }
+  cir.func @scope_then_return(%x: !s32i, %c: !cir.bool) {
+    cir.scope {
+      cir.if %c {
+        cir.call @g(%x) : (!s32i) -> ()
+      }
+    }
+    cir.debug.value %x {varInfo = "y"} : !s32i
+    cir.return
+  }
+
+  // A debug value in front of a label at the start of a scope moves out of
+  // the label's block, which still begins with the label.
+  // CHECK-LABEL: cir.func @label_scope(
+  // CHECK-NEXT:    cir.call @g(%arg0)
+  // CHECK-NEXT:    cir.debug.value %arg0 {varInfo = "y"} : !s32i
+  // CHECK-NEXT:    cir.br ^bb1
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    cir.label "L"
+  cir.func @label_scope(%x: !s32i) {
+    cir.call @g(%x) : (!s32i) -> ()
+    cir.scope {
+      cir.debug.value %x {varInfo = "y"} : !s32i
+      cir.label "L"
+      cir.call @g(%x) : (!s32i) -> ()
+    }
+    cir.return
+  }
+
+  // A debug value in front of a case's profile counter: the counter still
+  // splits off, so that the fall-through from the case before does not run
+  // it. The debug value stays in front of the counter.
+  // CHECK-LABEL: cir.func @pgo_case(
+  // CHECK:       ^bb1:
+  // CHECK-NEXT:    cir.call @g(%arg0)
+  // CHECK-NEXT:    cir.br ^[[BODY:bb[0-9]+]]
+  // CHECK-NEXT:  ^bb2:
+  // CHECK-COUNT-4: cir.const
+  // CHECK-NEXT:    cir.debug.value %arg0 {varInfo = "y"} : !s32i
+  // CHECK-NEXT:    cir.call @__cir_instrprof_increment(
+  // CHECK-NEXT:    cir.br ^[[BODY]]
+  // CHECK-NEXT:  ^[[BODY]]:
+  // CHECK-NEXT:    cir.call @g(%arg0)
+  cir.func @pgo_case(%x: !s32i) {
+    cir.scope {
+      cir.switch(%x : !s32i) {
+        cir.case(equal, [#cir.int<1> : !s32i]) {
+          cir.call @g(%x) : (!s32i) -> ()
+          cir.yield
+        }
+        cir.case(equal, [#cir.int<2> : !s32i]) {
+          %n = cir.const #cir.ptr<null> : !cir.ptr<!void>
+          %h = cir.const #cir.int<1234> : !u64i
+          %k = cir.const #cir.int<3> : !u32i
+          %i = cir.const #cir.int<1> : !u32i
+          cir.debug.value %x {varInfo = "y"} : !s32i
+          cir.call @__cir_instrprof_increment(%n, %h, %k, %i) : (!cir.ptr<!void>, !u64i, !u32i, !u32i) -> ()
+          cir.call @g(%x) : (!s32i) -> ()
+          cir.break
+        }
+        cir.yield
+      }
+    }
+    cir.return
+  }
+
+  // A debug value between a throw and its unreachable is dead code and goes
+  // with them. Before, the old unreachable stayed after the new one, and the
+  // verifier rejected the function.
+  // CHECK-LABEL: cir.func @throw_in_try(
+  // CHECK:         cir.try_call @__cxa_throw({{.*}}) ^[[NORMAL:bb[0-9]+]], ^{{bb[0-9]+}}
+  // CHECK-NEXT:  ^[[NORMAL]]:
+  // CHECK-NEXT:    cir.unreachable
+  // CHECK-NOT:     cir.debug.value
+  // CHECK:         cir.return
+  cir.func @throw_in_try(%p: !cir.ptr<!s32i>, %x: !s32i, %c: !cir.bool) personality(@__gxx_personality_v0) {
+    cir.scope {
+      cir.try {
+        cir.brcond %c ^bb1, ^bb2
+      ^bb1:
+        cir.throw %p : !cir.ptr<!s32i>, @_ZTIi
+        cir.debug.value %x {varInfo = "y"} : !s32i
+        cir.unreachable
+      ^bb2:
+        cir.yield
+      } catch all {
+        %0 = cir.catch_param : !cir.ptr<!void> {cir.end_catch_nothrow}
+        cir.yield
+      }
+    }
+    cir.return
+  }
+}

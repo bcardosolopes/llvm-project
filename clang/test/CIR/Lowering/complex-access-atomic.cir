@@ -1,0 +1,23 @@
+// RUN: cir-opt %s -cir-to-llvm -split-input-file -verify-diagnostics
+
+// Two accesses of the parts of a complex value are not one atomic access,
+// so an atomic one is an error. CIRGen accesses an atomic complex value as
+// an integer of its size.
+
+!cf = !cir.complex<!cir.float>
+cir.func @load_atomic(%p: !cir.ptr<!cf>) -> !cf {
+  // expected-error @below {{'cir.load' op of a complex value cannot be atomic}}
+  // expected-error @below {{failed to legalize operation 'cir.load'}}
+  %0 = cir.load align(8) atomic(seq_cst) %p : !cir.ptr<!cf>, !cf
+  cir.return %0 : !cf
+}
+
+// -----
+
+!cf = !cir.complex<!cir.float>
+cir.func @store_atomic(%p: !cir.ptr<!cf>, %v: !cf) {
+  // expected-error @below {{'cir.store' op of a complex value cannot be atomic}}
+  // expected-error @below {{failed to legalize operation 'cir.store'}}
+  cir.store align(8) atomic(seq_cst) %v, %p : !cf, !cir.ptr<!cf>
+  cir.return
+}

@@ -722,11 +722,12 @@ CGCallee ItaniumCXXABI::EmitLoadOfMemberFunctionPointer(
   // TODO: Update this name not to be restricted to WPD only
   // as we now emit the vtable info info for speculative devirtualization as
   // well.
-  bool ShouldEmitWPDInfo =
-      (CGM.getCodeGenOpts().WholeProgramVTables &&
-       // Don't insert type tests if we are forcing public visibility.
-       !CGM.AlwaysHasLTOVisibilityPublic(RD)) ||
-      CGM.getCodeGenOpts().DevirtualizeSpeculatively;
+  bool ShouldEmitWPDInfo = (CGM.getCodeGenOpts().WholeProgramVTables &&
+                            // Don't insert type tests if we are forcing public
+                            // visibility, unless every call must keep its test.
+                            (!CGM.AlwaysHasLTOVisibilityPublic(RD) ||
+                             CGM.shouldTestAllVirtualCalls())) ||
+                           CGM.getCodeGenOpts().DevirtualizeSpeculatively;
   llvm::Value *VirtualFn = nullptr;
 
   {
@@ -771,6 +772,10 @@ CGCallee ItaniumCXXABI::EmitLoadOfMemberFunctionPointer(
 
         CheckResult =
             Builder.CreateCall(CGM.getIntrinsic(IID), {VFPAddr, TypeId});
+        // Nothing else uses the test without CFI; the assume keeps it.
+        if (!ShouldEmitCFICheck && CGM.shouldTestAllVirtualCalls())
+          Builder.CreateCall(CGM.getIntrinsic(llvm::Intrinsic::assume),
+                             CheckResult);
       }
 
       if (CGM.getItaniumVTableContext().isRelativeLayout()) {
@@ -1622,8 +1627,24 @@ llvm::Value *ItaniumCXXABI::EmitTypeid(CodeGenFunction &CGF,
   auto *ClassDecl = SrcRecordTy->castAsCXXRecordDecl();
   llvm::Value *Value = CGF.GetVTablePtr(ThisPtr, CGM.GlobalsInt8PtrTy,
                                         ClassDecl);
+  bool Relative = CGM.getItaniumVTableContext().isRelativeLayout();
 
-  if (CGM.getItaniumVTableContext().isRelativeLayout()) {
+  if (CGM.getCodeGenOpts().MarkPolymorphicTypeid) {
+    // The same read, as an intrinsic that names the static type, so that a
+    // whole-program pass can tell it from every other load of a vtable word.
+    // The name is the mangled type name even for a type with internal
+    // linkage.
+    SmallString<256> Name;
+    llvm::raw_svector_ostream Out(Name);
+    getMangleContext().mangleCXXRTTIName(SrcRecordTy.getUnqualifiedType(), Out);
+    llvm::LLVMContext &Ctx = CGM.getLLVMContext();
+    return CGF.Builder.CreateCall(
+        CGM.getIntrinsic(llvm::Intrinsic::typeid_load),
+        {Value, llvm::MetadataAsValue::get(Ctx, llvm::MDString::get(Ctx, Name)),
+         llvm::ConstantInt::getBool(Ctx, Relative)});
+  }
+
+  if (Relative) {
     // Load the type info.
     Value = CGF.Builder.CreateCall(
         CGM.getIntrinsic(llvm::Intrinsic::load_relative, {CGM.Int32Ty}),
@@ -2137,7 +2158,7 @@ void ItaniumCXXABI::emitVTableDefinitions(CodeGenVTables &CGVT,
 
   if (VTContext.isRelativeLayout()) {
     CGVT.RemoveHwasanMetadata(VTable);
-    if (!VTable->isDSOLocal())
+    if (!VTable->isDSOLocal() || VTable->hasComdat())
       CGVT.GenerateRelativeVTableAlias(VTable, VTable->getName());
   }
 

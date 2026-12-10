@@ -145,6 +145,21 @@ static bool isSupportedTypeForConversion(Type type) {
   return true;
 }
 
+/// Checks that the data layout size of `type` is the size LLVM gives it. The
+/// conversions bitcast through an integer of the data layout size, which for
+/// a vector rounds the element count up to a power of two and counts each
+/// element in whole bytes: `vector<3xf32>` is 128 bits there but 96 bits in
+/// LLVM, and `vector<8xi1>` is 64 bits there but 8 bits in LLVM.
+static bool hasLLVMSizeInDataLayout(Type type, const DataLayout &layout) {
+  auto vectorType = dyn_cast<VectorType>(type);
+  if (!vectorType)
+    return true;
+  Type elementType = vectorType.getElementType();
+  return elementType.isIntOrFloat() &&
+         layout.getTypeSizeInBits(type) ==
+             vectorType.getNumElements() * elementType.getIntOrFloatBitWidth();
+}
+
 /// Checks that `rhs` can be converted to `lhs` by a sequence of casts and
 /// truncations. Checks for narrowing or widening conversion compatibility
 /// depending on `narrowingConversion`.
@@ -157,8 +172,16 @@ static bool areConversionCompatible(const DataLayout &layout, Type targetType,
       !isSupportedTypeForConversion(srcType))
     return false;
 
-  uint64_t targetSize = layout.getTypeSize(targetType);
-  uint64_t srcSize = layout.getTypeSize(srcType);
+  if (!hasLLVMSizeInDataLayout(targetType, layout) ||
+      !hasLLVMSizeInDataLayout(srcType, layout))
+    return false;
+
+  llvm::TypeSize targetTypeSize = layout.getTypeSize(targetType);
+  llvm::TypeSize srcTypeSize = layout.getTypeSize(srcType);
+  if (targetTypeSize.isScalable() || srcTypeSize.isScalable())
+    return false;
+  uint64_t targetSize = targetTypeSize.getFixedValue();
+  uint64_t srcSize = srcTypeSize.getFixedValue();
 
   // Pointer casts will only be sane when the bitsize of both pointer types is
   // the same.
@@ -166,9 +189,13 @@ static bool areConversionCompatible(const DataLayout &layout, Type targetType,
       isa<LLVM::LLVMPointerType>(srcType))
     return targetSize == srcSize;
 
+  // The conversions truncate or extend integers of the bit sizes, which can
+  // differ in the same byte size: `i1` and `i8`, or `i9` and `i16`.
+  uint64_t targetBits = layout.getTypeSizeInBits(targetType);
+  uint64_t srcBits = layout.getTypeSizeInBits(srcType);
   if (narrowingConversion)
-    return targetSize <= srcSize;
-  return targetSize >= srcSize;
+    return targetSize <= srcSize && targetBits <= srcBits;
+  return targetSize >= srcSize && targetBits >= srcBits;
 }
 
 /// Checks if `dataLayout` describes a little endian layout.
@@ -250,6 +277,10 @@ static Value createExtractAndCast(OpBuilder &builder, Location loc,
                                  /*narrowingConversion=*/true) &&
          "expected that the compatibility was checked before");
 
+  // A scalable type has no fixed size to ask for.
+  if (srcType == targetType)
+    return srcValue;
+
   uint64_t srcTypeSize = dataLayout.getTypeSizeInBits(srcType);
   uint64_t targetTypeSize = dataLayout.getTypeSizeInBits(targetType);
   if (srcTypeSize == targetTypeSize)
@@ -285,6 +316,9 @@ static Value createInsertAndCast(OpBuilder &builder, Location loc,
                                  srcValue.getType(),
                                  /*narrowingConversion=*/false) &&
          "expected that the compatibility was checked before");
+  // A scalable type has no fixed size to ask for.
+  if (srcValue.getType() == reachingDef.getType())
+    return srcValue;
   uint64_t valueTypeSize = dataLayout.getTypeSizeInBits(srcValue.getType());
   uint64_t slotTypeSize = dataLayout.getTypeSizeInBits(reachingDef.getType());
   if (slotTypeSize == valueTypeSize)
@@ -400,11 +434,23 @@ DeletionKind LLVM::StoreOp::removeBlockingUses(
   return DeletionKind::Delete;
 }
 
+/// Returns the data layout size of `type`, or nothing when the size is
+/// scalable and so has no fixed value to compare.
+static std::optional<uint64_t> getFixedTypeSize(Type type,
+                                                const DataLayout &dataLayout) {
+  llvm::TypeSize size = dataLayout.getTypeSize(type);
+  if (size.isScalable())
+    return std::nullopt;
+  return size.getFixedValue();
+}
+
 /// Checks if `slot` can be accessed through the provided access type.
 static bool isValidAccessType(const MemorySlot &slot, Type accessType,
                               const DataLayout &dataLayout) {
-  return dataLayout.getTypeSize(accessType) <=
-         dataLayout.getTypeSize(slot.elemType);
+  std::optional<uint64_t> accessSize = getFixedTypeSize(accessType, dataLayout);
+  std::optional<uint64_t> slotSize =
+      getFixedTypeSize(slot.elemType, dataLayout);
+  return accessSize && slotSize && *accessSize <= *slotSize;
 }
 
 LogicalResult LLVM::LoadOp::ensureOnlySafeAccesses(
@@ -448,7 +494,10 @@ bool LLVM::LoadOp::canRewire(const DestructurableMemorySlot &slot,
     return false;
 
   // The access can only be replaced when the subslot is read within its bounds.
-  if (dataLayout.getTypeSize(getType()) > dataLayout.getTypeSize(subslotType))
+  std::optional<uint64_t> accessSize = getFixedTypeSize(getType(), dataLayout);
+  std::optional<uint64_t> subslotSize =
+      getFixedTypeSize(subslotType, dataLayout);
+  if (!accessSize || !subslotSize || *accessSize > *subslotSize)
     return false;
 
   usedIndices.insert(index);
@@ -485,8 +534,11 @@ bool LLVM::StoreOp::canRewire(const DestructurableMemorySlot &slot,
     return false;
 
   // The access can only be replaced when the subslot is read within its bounds.
-  if (dataLayout.getTypeSize(getValue().getType()) >
-      dataLayout.getTypeSize(subslotType))
+  std::optional<uint64_t> accessSize =
+      getFixedTypeSize(getValue().getType(), dataLayout);
+  std::optional<uint64_t> subslotSize =
+      getFixedTypeSize(subslotType, dataLayout);
+  if (!accessSize || !subslotSize || *accessSize > *subslotSize)
     return false;
 
   usedIndices.insert(index);
@@ -656,7 +708,16 @@ bool LLVM::DbgDeclareOp::requiresReplacedValues() { return true; }
 void LLVM::DbgDeclareOp::visitReplacedValues(
     ArrayRef<std::pair<Operation *, Value>> definitions, OpBuilder &builder) {
   for (auto [op, value] : definitions) {
-    builder.setInsertionPointAfter(op);
+    Operation *insertAfter = op;
+    if (Operation *defOp = value.getDefiningOp();
+        defOp && defOp->getBlock() == op->getBlock() &&
+        op->isBeforeInBlock(defOp))
+      insertAfter = defOp;
+
+    // Some promotion rewrites materialize a converted replacement value after
+    // the original store. Insert the dbg.value after that defining op so LLVM
+    // translation sees the operand mapping before it lowers the debug record.
+    builder.setInsertionPointAfter(insertAfter);
     LLVM::DbgValueOp::create(builder, getLoc(), value, getVarInfo(),
                              getLocationExpr());
   }
@@ -838,14 +899,15 @@ LogicalResult LLVM::GEPOp::ensureOnlySafeAccesses(
   std::optional<uint64_t> gepOffset = gepToByteOffset(dataLayout, *this);
   if (!gepOffset)
     return failure();
-  uint64_t slotSize = dataLayout.getTypeSize(slot.elemType);
+  std::optional<uint64_t> slotSize =
+      getFixedTypeSize(slot.elemType, dataLayout);
   // Check that the access is strictly inside the slot.
-  if (*gepOffset >= slotSize)
+  if (!slotSize || *gepOffset >= *slotSize)
     return failure();
   // Every access that remains in bounds of the remaining slot is considered
   // legal.
   mustBeSafelyUsed.emplace_back<MemorySlot>(
-      {getRes(), getByteArrayType(getContext(), slotSize - *gepOffset)});
+      {getRes(), getByteArrayType(getContext(), *slotSize - *gepOffset)});
   return success();
 }
 
@@ -870,9 +932,11 @@ bool LLVM::GEPOp::canRewire(const DestructurableMemorySlot &slot,
   // The remainder of the subslot should be accesses in-bounds. Thus, we create
   // a dummy slot with the size of the remainder.
   Type subslotType = slot.subelementTypes.lookup(indexAttr);
-  uint64_t slotSize = dataLayout.getTypeSize(subslotType);
+  std::optional<uint64_t> slotSize = getFixedTypeSize(subslotType, dataLayout);
+  if (!slotSize)
+    return false;
   LLVM::LLVMArrayType remainingSlotType =
-      getByteArrayType(getContext(), slotSize - accessInfo->subslotOffset);
+      getByteArrayType(getContext(), *slotSize - accessInfo->subslotOffset);
   mustBeSafelyUsed.emplace_back<MemorySlot>({getRes(), remainingSlotType});
 
   return true;
@@ -1008,7 +1072,11 @@ static bool definitelyWritesOnlyWithinSlot(MemIntr op, const MemorySlot &slot,
     return false;
 
   std::optional<uint64_t> memIntrLen = getStaticMemIntrLen(op);
-  return memIntrLen && *memIntrLen <= dataLayout.getTypeSize(slot.elemType);
+  if (!memIntrLen)
+    return false;
+  std::optional<uint64_t> slotSize =
+      getFixedTypeSize(slot.elemType, dataLayout);
+  return slotSize && *memIntrLen <= *slotSize;
 }
 
 /// Checks whether all indices are i32. This is used to check GEPs can index
@@ -1020,6 +1088,36 @@ static bool areAllIndicesI32(const DestructurableMemorySlot &slot) {
                         auto intIndex = dyn_cast<IntegerAttr>(index);
                         return intIndex && intIndex.getType() == i32;
                       });
+}
+
+/// Resolves \p ptr through the no-op pass-through pointer operations whose
+/// uses mem2reg forwards -- zero-index GEPs, bitcasts, address-space casts and
+/// the invariant-group intrinsics -- and returns the underlying root pointer.
+/// In CIR-lowered IR a memcpy, memmove or memset frequently references an
+/// alloca via such a pass-through op (e.g. an array-to-pointer decay lowered to
+/// a zero-index GEP) rather than the alloca directly. Resolving the chain lets
+/// `loadsFrom`/`storesTo` recognise these as accesses to the slot, which is
+/// required for the reaching value to be stored back when the op is removed --
+/// otherwise the copy's store side is silently dropped.
+static Value resolvePromotablePassThroughChain(Value ptr) {
+  while (Operation *def = ptr.getDefiningOp()) {
+    if (auto gep = dyn_cast<LLVM::GEPOp>(def)) {
+      if (!hasAllZeroIndices(gep))
+        break;
+      ptr = gep.getBase();
+    } else if (auto bitcast = dyn_cast<LLVM::BitcastOp>(def)) {
+      ptr = bitcast.getArg();
+    } else if (auto addrcast = dyn_cast<LLVM::AddrSpaceCastOp>(def)) {
+      ptr = addrcast.getArg();
+    } else if (auto launder = dyn_cast<LLVM::LaunderInvariantGroupOp>(def)) {
+      ptr = launder.getPtr();
+    } else if (auto strip = dyn_cast<LLVM::StripInvariantGroupOp>(def)) {
+      ptr = strip.getPtr();
+    } else {
+      break;
+    }
+  }
+  return ptr;
 }
 
 //===----------------------------------------------------------------------===//
@@ -1118,6 +1216,13 @@ memsetCanUsesBeRemoved(MemsetIntr op, const MemorySlot &slot,
   if (op.getIsVolatile())
     return false;
 
+  // The promotion deletes the memset and takes its value as a definition of
+  // the slot only if it writes the slot itself, through no-op pointer
+  // operations at most (`storesTo`). Reached through any other operation that
+  // forwards its uses, it would be deleted without defining the slot.
+  if (resolvePromotablePassThroughChain(op.getDst()) != slot.ptr)
+    return false;
+
   return getStaticMemIntrLen(op) == dataLayout.getTypeSize(slot.elemType);
 }
 
@@ -1169,7 +1274,7 @@ memsetRewire(MemsetIntr op, const DestructurableMemorySlot &slot,
 bool LLVM::MemsetOp::loadsFrom(const MemorySlot &slot) { return false; }
 
 bool LLVM::MemsetOp::storesTo(const MemorySlot &slot) {
-  return getDst() == slot.ptr;
+  return resolvePromotablePassThroughChain(getDst()) == slot.ptr;
 }
 
 Value LLVM::MemsetOp::getStored(const MemorySlot &slot, OpBuilder &builder,
@@ -1217,7 +1322,7 @@ DeletionKind LLVM::MemsetOp::rewire(const DestructurableMemorySlot &slot,
 bool LLVM::MemsetInlineOp::loadsFrom(const MemorySlot &slot) { return false; }
 
 bool LLVM::MemsetInlineOp::storesTo(const MemorySlot &slot) {
-  return getDst() == slot.ptr;
+  return resolvePromotablePassThroughChain(getDst()) == slot.ptr;
 }
 
 Value LLVM::MemsetInlineOp::getStored(const MemorySlot &slot,
@@ -1269,18 +1374,35 @@ LLVM::MemsetInlineOp::rewire(const DestructurableMemorySlot &slot,
 
 template <class MemcpyLike>
 static bool memcpyLoadsFrom(MemcpyLike op, const MemorySlot &slot) {
-  return op.getSrc() == slot.ptr;
+  return resolvePromotablePassThroughChain(op.getSrc()) == slot.ptr;
 }
 
 template <class MemcpyLike>
 static bool memcpyStoresTo(MemcpyLike op, const MemorySlot &slot) {
-  return op.getDst() == slot.ptr;
+  return resolvePromotablePassThroughChain(op.getDst()) == slot.ptr;
+}
+
+/// The alignment that the `align` attribute of argument `index` gives the
+/// memory intrinsic `op`, or 0 when it has none.
+template <class MemcpyLike>
+static unsigned getMemcpyArgAlign(MemcpyLike op, unsigned index) {
+  ArrayAttr argAttrs = op.getArgAttrsAttr();
+  if (!argAttrs || argAttrs.size() <= index)
+    return 0;
+  auto dict = dyn_cast<DictionaryAttr>(argAttrs[index]);
+  if (!dict)
+    return 0;
+  if (auto align =
+          dict.getAs<IntegerAttr>(LLVM::LLVMDialect::getAlignAttrName()))
+    return align.getInt();
+  return 0;
 }
 
 template <class MemcpyLike>
 static Value memcpyGetStored(MemcpyLike op, const MemorySlot &slot,
                              OpBuilder &builder) {
-  return LLVM::LoadOp::create(builder, op.getLoc(), slot.elemType, op.getSrc());
+  return LLVM::LoadOp::create(builder, op.getLoc(), slot.elemType, op.getSrc(),
+                              getMemcpyArgAlign(op, /*index=*/1));
 }
 
 template <class MemcpyLike>
@@ -1291,14 +1413,30 @@ memcpyCanUsesBeRemoved(MemcpyLike op, const MemorySlot &slot,
                        const DataLayout &dataLayout) {
   // If source and destination are the same, memcpy behavior is undefined and
   // memmove is a no-op. Because there is no memory change happening here,
-  // simplifying such operations is left to canonicalization.
-  if (op.getDst() == op.getSrc())
+  // simplifying such operations is left to canonicalization. They are the same
+  // also when both reach the slot through no-op pointer operations (a memmove
+  // from the slot into a zero-index GEP of it): the promotion would load the
+  // slot itself for the stored value.
+  Value dstRoot = resolvePromotablePassThroughChain(op.getDst());
+  if (dstRoot == resolvePromotablePassThroughChain(op.getSrc()))
     return false;
+
+  // The promotion takes the copy as a definition of the slot when it writes
+  // the slot (`storesTo`) and stores the reaching value back when it reads it
+  // (`loadsFrom`), each through no-op pointer operations at most. Reached
+  // through any other operation that forwards its uses, it would be deleted
+  // without either.
+  for (OpOperand *use : blockingUses)
+    if (use->get() == op.getDst() ? dstRoot != slot.ptr
+                                  : !memcpyLoadsFrom(op, slot))
+      return false;
 
   if (op.getIsVolatile())
     return false;
 
-  return getStaticMemIntrLen(op) == dataLayout.getTypeSize(slot.elemType);
+  std::optional<uint64_t> slotSize =
+      getFixedTypeSize(slot.elemType, dataLayout);
+  return slotSize && getStaticMemIntrLen(op) == *slotSize;
 }
 
 template <class MemcpyLike>
@@ -1307,8 +1445,8 @@ memcpyRemoveBlockingUses(MemcpyLike op, const MemorySlot &slot,
                          const SmallPtrSetImpl<OpOperand *> &blockingUses,
                          OpBuilder &builder, Value reachingDefinition) {
   if (op.loadsFrom(slot))
-    LLVM::StoreOp::create(builder, op.getLoc(), reachingDefinition,
-                          op.getDst());
+    LLVM::StoreOp::create(builder, op.getLoc(), reachingDefinition, op.getDst(),
+                          getMemcpyArgAlign(op, /*index=*/0));
   return DeletionKind::Delete;
 }
 
@@ -1338,7 +1476,9 @@ static bool memcpyCanRewire(MemcpyLike op, const DestructurableMemorySlot &slot,
     return false;
 
   // Only full copies are supported.
-  if (getStaticMemIntrLen(op) != dataLayout.getTypeSize(slot.elemType))
+  std::optional<uint64_t> slotSize =
+      getFixedTypeSize(slot.elemType, dataLayout);
+  if (!slotSize || getStaticMemIntrLen(op) != *slotSize)
     return false;
 
   if (op.getSrc() == slot.ptr)

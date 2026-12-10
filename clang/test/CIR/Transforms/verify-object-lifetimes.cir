@@ -1,0 +1,253 @@
+// RUN: cir-opt %s -cir-verify-object-lifetimes -verify-diagnostics
+
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+!s32i = !cir.int<s, 32>
+#false = #cir.bool<false> : !cir.bool
+#true = #cir.bool<true> : !cir.bool
+!rec_S = !cir.record<struct "S" padded {!u8i}>
+!rec_T = !cir.record<struct "T" padded {!u8i}>
+module {
+  cir.global "private" constant internal @pattern_S = #cir.zero : !rec_S
+  cir.func private @__gxx_personality_v0(...) -> i32 attributes {cir.no_proto_attrs}
+  cir.func private @_ZN1SC1Ev(!cir.ptr<!rec_S>) special_member<#cir.cxx_ctor<!rec_S, default, complete>>
+  cir.func private @_ZN1SD1Ev(!cir.ptr<!rec_S>) special_member<#cir.cxx_dtor<!rec_S, complete>>
+  cir.func private @_ZN1SC1EOS_(!cir.ptr<!rec_S>, !cir.ptr<!rec_S>) special_member<#cir.cxx_ctor<!rec_S, move, complete>>
+  cir.func private @_ZN1TC1E1S(!cir.ptr<!rec_T>, !rec_S) special_member<#cir.cxx_ctor<!rec_T, custom, complete>>
+  cir.func private @_Z1gv()
+  cir.func private @_Z3useRK1S(!cir.ptr<!rec_S>)
+
+  // Destroyed on the normal path and on the exception path: proved.
+  cir.func @ok() personality(@__gxx_personality_v0) {
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s", init] {alignment = 1 : i64}
+    cir.call @_ZN1SC1Ev(%0) : (!cir.ptr<!rec_S>) -> ()
+    cir.cleanup.scope {
+      cir.call exception @_Z1gv() : () -> ()
+      cir.yield
+    } cleanup {
+      cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+      cir.yield
+    }
+    cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+    cir.return
+  }
+
+  // The same, with the destructions as object operations.
+  cir.func @ok_ops() personality(@__gxx_personality_v0) {
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s", init] {alignment = 1 : i64}
+    cir.call @_ZN1SC1Ev(%0) : (!cir.ptr<!rec_S>) -> ()
+    cir.cleanup.scope {
+      cir.call exception @_Z1gv() : () -> ()
+      cir.yield
+    } cleanup {
+      cir.obj.destroy %0 : !cir.ptr<!rec_S> class(custom) dtor(@_ZN1SD1Ev) eh {
+        cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+        cir.yield
+      }
+      cir.yield
+    }
+    cir.obj.destroy %0 : !cir.ptr<!rec_S> class(custom) dtor(@_ZN1SD1Ev) {
+      cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // A temporary built under a condition, destroyed under the flag that says
+  // it was built: proved.
+  cir.func @flag_guarded(%arg0: !cir.bool) {
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["t"] {alignment = 1 : i64}
+    %1 = cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["cleanup.cond"] {alignment = 1 : i64}
+    %false = cir.const #false
+    cir.store %false, %1 : !cir.bool, !cir.ptr<!cir.bool>
+    cir.if %arg0 {
+      cir.call @_ZN1SC1Ev(%0) : (!cir.ptr<!rec_S>) -> ()
+      %true = cir.const #true
+      cir.store %true, %1 : !cir.bool, !cir.ptr<!cir.bool>
+    }
+    %2 = cir.load %1 : !cir.ptr<!cir.bool>, !cir.bool
+    cir.if %2 {
+      cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+    }
+    cir.return
+  }
+
+  // Destroyed on one path only: not destroyed before the return on the
+  // other. (A slot with no destroy at all is checked only inside the CIR
+  // pipeline, against what CIRGen destroyed.)
+  cir.func @leak(%arg0: !cir.bool) {
+    // expected-error-re@+1 {{object lifetime violation at 'pass': 's' not destroyed before the return {{.*}}}}
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s", init] {alignment = 1 : i64}
+    cir.call @_ZN1SC1Ev(%0) : (!cir.ptr<!rec_S>) -> ()
+    cir.if %arg0 {
+      cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+    }
+    cir.return
+  }
+
+  // The exception path does not destroy the object.
+  cir.func @leak_on_exception() personality(@__gxx_personality_v0) {
+    // expected-error-re@+1 {{object lifetime violation at 'pass': 's' not destroyed on an exception path {{.*}}}}
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s", init] {alignment = 1 : i64}
+    cir.call @_ZN1SC1Ev(%0) : (!cir.ptr<!rec_S>) -> ()
+    cir.cleanup.scope {
+      cir.call exception @_Z1gv() : () -> ()
+      cir.yield
+    } cleanup {
+      cir.yield
+    }
+    cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+    cir.return
+  }
+
+  // Destroyed twice.
+  cir.func @double_destroy() {
+    // expected-error-re@+1 {{object lifetime violation at 'pass': 's' destroyed twice {{.*}}}}
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s", init] {alignment = 1 : i64}
+    cir.call @_ZN1SC1Ev(%0) : (!cir.ptr<!rec_S>) -> ()
+    cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+    cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+    cir.return
+  }
+
+  // Used after it was destroyed.
+  cir.func @use_after_destroy() {
+    // expected-error-re@+1 {{object lifetime violation at 'pass': 's' used after it was destroyed {{.*}}}}
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s", init] {alignment = 1 : i64}
+    cir.call @_ZN1SC1Ev(%0) : (!cir.ptr<!rec_S>) -> ()
+    cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+    cir.call @_Z3useRK1S(%0) : (!cir.ptr<!rec_S>) -> ()
+    cir.return
+  }
+
+  // Destroyed on a path that never built it.
+  cir.func @destroy_unbuilt(%arg0: !cir.bool) {
+    // expected-error-re@+1 {{object lifetime violation at 'pass': 't' destroyed before it was initialized {{.*}}}}
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["t"] {alignment = 1 : i64}
+    cir.if %arg0 {
+      cir.call @_ZN1SC1Ev(%0) : (!cir.ptr<!rec_S>) -> ()
+    }
+    cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+    cir.return
+  }
+
+  // A scalar return value read on a path where nothing was stored.
+  cir.func @read_unstored_return_value(%arg0: !cir.bool) -> !s32i {
+    // expected-error-re@+1 {{object lifetime violation at 'pass': '__retval' return value read before it was stored {{.*}}}}
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["__retval"] {alignment = 4 : i64}
+    cir.if %arg0 {
+      %1 = cir.const #cir.int<1> : !s32i
+      cir.store %1, %0 : !s32i, !cir.ptr<!s32i>
+    }
+    %2 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %2 : !s32i
+  }
+
+  // A return-value slot in a function that returns nothing, as an inlined
+  // callee's slot that kept its name: target lowering takes it for the
+  // function's own and drops its stores.
+  cir.func @return_slot_in_void_function() {
+    // expected-error-re@+1 {{object lifetime violation at 'pass': '__retval' return-value slot in a function that returns nothing {{.*}}}}
+    %0 = cir.alloca !cir.bool, !cir.ptr<!cir.bool>, ["__retval"] {alignment = 1 : i64}
+    %1 = cir.const #true
+    cir.store %1, %0 : !cir.bool, !cir.ptr<!cir.bool>
+    %2 = cir.load %0 : !cir.ptr<!cir.bool>, !cir.bool
+    cir.if %2 {
+      cir.call @_Z1gv() : () -> ()
+    }
+    cir.return
+  }
+
+  // Construction operations whose constructor call was inlined: the
+  // operation still marks the start of the object, and a move leaves its
+  // source alive until it is destroyed.
+  cir.func @ok_init_ops() {
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["a", init] {alignment = 1 : i64}
+    %1 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["b", init] {alignment = 1 : i64}
+    cir.obj.init %0 : !cir.ptr<!rec_S> class(custom) kind(default) {
+      cir.yield
+    }
+    cir.obj.init %1 : !cir.ptr<!rec_S> class(custom) kind(move) from(%0 : !cir.ptr<!rec_S>) ctor(@_ZN1SC1EOS_) {
+      cir.call @_ZN1SC1EOS_(%1, %0) : (!cir.ptr<!rec_S>, !cir.ptr<!rec_S>) -> ()
+      cir.yield
+    }
+    cir.call @_ZN1SD1Ev(%1) nothrow : (!cir.ptr<!rec_S>) -> ()
+    cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+    cir.return
+  }
+
+  // Constructed twice without a destruction in between.
+  cir.func @init_twice() {
+    // expected-error-re@+1 {{object lifetime violation at 'pass': 'a' initialized while an object lives in the slot {{.*}}}}
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["a", init] {alignment = 1 : i64}
+    cir.obj.init %0 : !cir.ptr<!rec_S> class(custom) kind(default) ctor(@_ZN1SC1Ev) {
+      cir.call @_ZN1SC1Ev(%0) : (!cir.ptr<!rec_S>) -> ()
+      cir.yield
+    }
+    cir.obj.init %0 : !cir.ptr<!rec_S> class(custom) kind(default) ctor(@_ZN1SC1Ev) {
+      cir.call @_ZN1SC1Ev(%0) : (!cir.ptr<!rec_S>) -> ()
+      cir.yield
+    }
+    cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+    cir.return
+  }
+
+  // -fextend-variable-liveness reads a variable for a fake use after its
+  // destructor, as classic clang does; that read is not a use: proved.
+  cir.func @fake_use_after_destroy() {
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s", init] {alignment = 1 : i64}
+    cir.call @_ZN1SC1Ev(%0) : (!cir.ptr<!rec_S>) -> ()
+    cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+    %1 = cir.load %0 : !cir.ptr<!rec_S>, !rec_S
+    %2 = cir.call_llvm_intrinsic "fake.use" %1 : (!rec_S) -> !void
+    cir.return
+  }
+
+  // A by-value argument of a constructor that the callee destroys (a type
+  // with a trivial ABI) belongs to the constructor from the call on: proved.
+  cir.func @callee_destroyed_constructor_argument(%arg0: !cir.ptr<!rec_T>) personality(@__gxx_personality_v0) {
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["agg.tmp", init] {alignment = 1 : i64, cir.obj_callee_destroyed}
+    cir.call @_ZN1SC1Ev(%0) : (!cir.ptr<!rec_S>) -> ()
+    cir.cleanup.scope {
+      cir.call exception @_Z1gv() : () -> ()
+      cir.yield
+    } cleanup {
+      cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+      cir.yield
+    }
+    %1 = cir.load %0 : !cir.ptr<!rec_S>, !rec_S
+    cir.call @_ZN1TC1E1S(%arg0, %1) : (!cir.ptr<!rec_T>, !rec_S) -> ()
+    cir.return
+  }
+
+  // -ftrivial-auto-var-init fills the storage with a pattern before the
+  // constructor runs; the fill is not a use: proved.
+  cir.func @auto_init_pattern_fill() {
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["s", init] {alignment = 1 : i64}
+    %1 = cir.get_global @pattern_S : !cir.ptr<!rec_S>
+    cir.copy %1 to %0 {cir.auto_init} : !cir.ptr<!rec_S>
+    cir.call @_ZN1SC1Ev(%0) : (!cir.ptr<!rec_S>) -> ()
+    cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+    cir.return
+  }
+
+  // A slot whose object a callee took over is free storage again: building
+  // a new object in it is not a violation: proved.
+  cir.func @callee_destroyed_slot_reused(%arg0: !cir.ptr<!rec_T>) personality(@__gxx_personality_v0) {
+    %0 = cir.alloca !rec_S, !cir.ptr<!rec_S>, ["agg.tmp", init] {alignment = 1 : i64, cir.obj_callee_destroyed}
+    cir.call @_ZN1SC1Ev(%0) : (!cir.ptr<!rec_S>) -> ()
+    cir.cleanup.scope {
+      cir.call exception @_Z1gv() : () -> ()
+      cir.yield
+    } cleanup {
+      cir.call @_ZN1SD1Ev(%0) nothrow : (!cir.ptr<!rec_S>) -> ()
+      cir.yield
+    }
+    %1 = cir.load %0 : !cir.ptr<!rec_S>, !rec_S
+    cir.call @_ZN1TC1E1S(%arg0, %1) : (!cir.ptr<!rec_T>, !rec_S) -> ()
+    cir.call @_ZN1SC1Ev(%0) : (!cir.ptr<!rec_S>) -> ()
+    %2 = cir.load %0 : !cir.ptr<!rec_S>, !rec_S
+    cir.call @_ZN1TC1E1S(%arg0, %2) : (!cir.ptr<!rec_T>, !rec_S) -> ()
+    cir.return
+  }
+}

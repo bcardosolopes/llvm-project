@@ -1,0 +1,61 @@
+// RUN: cir-opt %s -cir-make-shared-stack-promo -o %t.cir 2>&1 | FileCheck %s
+// RUN: FileCheck --check-prefix=CIR %s < %t.cir
+//
+// The escape analysis has to look at WHICH side of a store the shared_ptr slot
+// is on. Storing something INTO the slot is a local write; storing the SLOT
+// ITSELF into another object hands its address to that object, which can
+// outlive the frame.
+//
+// `folly::collectAll` is the shape that made this matter:
+//
+//     auto ctx = std::make_shared<Context>();
+//     futures::detail::foreach([&](auto i, auto&& f) {
+//       f.setCallback_([i, ctx](auto&&, auto&& t) { ... });   // copies ctx
+//     }, ...);
+//
+// The by-reference outer lambda lowers to exactly one store of the slot's
+// address into the closure record, and `foreach` reaches through it so the
+// inner lambda can copy the shared_ptr into the future's callback. The callback
+// runs on the event-base thread after collectAll has returned. Promoting the
+// Context to collectAll's frame therefore made the eventual release decrement a
+// refcount in a dead frame -- a SIGSEGV in __shared_count::__release_shared on
+// an app's debugging-client thread. Before the fix every `cir.store` was waved through
+// as a "safe local access".
+//
+// Without the AST on its functions, this CIR names neither T (make_shared's
+// template argument) nor the shared_ptr destructor and accessors, so the pass
+// refuses it before its escape analysis. The transform and the escape
+// analysis are tested from C++ in make-shared-stack-promo-construction.cpp.
+
+!s32i = !cir.int<s, 32>
+!u8i = !cir.int<u, 8>
+!void = !cir.void
+!shared_ptr_int = !cir.record<struct "std::shared_ptr<int>" {!cir.ptr<!s32i>, !cir.ptr<!u8i>}>
+!closure = !cir.record<struct "anon.0" {!cir.ptr<!shared_ptr_int>}>
+
+module {
+  cir.func private @_ZSt11make_sharedIiJiEESt10shared_ptrIT_EDpOT0_(
+    !cir.ptr<!shared_ptr_int>, !s32i) -> !void
+  cir.func private @run_closure(!cir.ptr<!closure>) -> !void
+
+  cir.func @capture_slot_by_reference() {
+    %0 = cir.alloca !shared_ptr_int, !cir.ptr<!shared_ptr_int>, ["ctx"] {alignment = 8 : i64}
+    %1 = cir.const #cir.int<42> : !s32i
+    cir.call @_ZSt11make_sharedIiJiEESt10shared_ptrIT_EDpOT0_(%0, %1) : (!cir.ptr<!shared_ptr_int>, !s32i) -> ()
+
+    // The closure captures the slot BY REFERENCE: the slot is the stored
+    // VALUE, not the destination.
+    %2 = cir.alloca !closure, !cir.ptr<!closure>, ["ref.tmp0"] {alignment = 8 : i64}
+    %3 = cir.get_member %2[0] {name = "ctx"} : !cir.ptr<!closure> -> !cir.ptr<!cir.ptr<!shared_ptr_int>>
+    cir.store %0, %3 : !cir.ptr<!shared_ptr_int>, !cir.ptr<!cir.ptr<!shared_ptr_int>>
+    cir.call @run_closure(%2) : (!cir.ptr<!closure>) -> ()
+    cir.return
+  }
+}
+
+// CHECK: [CIR-PASS-MISSED:cir-make-shared-stack-promo] cannot promote, constructing the managed object needs its constructor or allocator
+
+// The make_shared call must survive: no stack alloca stands in for the control
+// block here.
+// CIR: cir.func{{.*}}@capture_slot_by_reference
+// CIR: cir.call @_ZSt11make_sharedIiJiEESt10shared_ptrIT_EDpOT0_

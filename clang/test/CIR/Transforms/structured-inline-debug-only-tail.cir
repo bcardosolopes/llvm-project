@@ -1,0 +1,85 @@
+// RUN: cir-opt %s -cir-structured-inline='policy=slot-a' -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: sed -e '/cir.debug/d' -e '/#cir.poison/d' %t.g.cir > %t.g.stripped
+// RUN: sed -e '/cir.debug/d' %s | cir-opt -cir-structured-inline='policy=slot-a' -o %t.n.cir
+// RUN: diff %t.g.stripped %t.n.cir
+//
+// After a `cir.if` that holds a return, the inlined body needs the rest of
+// the body guarded only when code follows. A read whose value only debug
+// values use is code: `T y = x;` with `y` unused leaves the same load
+// without `-g`, unused, and both get the same guard. Only what exists with
+// `-g` alone is not code (debug ops, mem2reg's debug-only copies, released
+// poison). With the guard, `if (!p) return; int y = *p;` does not load `*p`
+// when `p` is null.
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func always_inline linkonce_odr @_Z4readPi(%arg0: !cir.ptr<!s32i>) {
+    %0 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+    %1 = cir.const #cir.int<0> : !s32i
+    %2 = cir.cmp(lt, %0, %1) : !s32i, !cir.bool
+    cir.if %2 {
+      cir.store %1, %arg0 : !s32i, !cir.ptr<!s32i>
+      cir.return
+    }
+    %3 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+    cir.debug.value %3 {varInfo = "y"} : !s32i
+    cir.return
+  }
+
+  cir.func always_inline linkonce_odr @_Z8volatilePi(%arg0: !cir.ptr<!s32i>) {
+    %0 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+    %1 = cir.const #cir.int<0> : !s32i
+    %2 = cir.cmp(lt, %0, %1) : !s32i, !cir.bool
+    cir.if %2 {
+      cir.store %1, %arg0 : !s32i, !cir.ptr<!s32i>
+      cir.return
+    }
+    %3 = cir.load volatile %arg0 : !cir.ptr<!s32i>, !s32i
+    cir.debug.value %3 {varInfo = "y"} : !s32i
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @useRead(
+  // CHECK-NOT: cir.call
+  // CHECK: cir.unary(not
+  // CHECK-NEXT: cir.if
+  // CHECK-NEXT: %[[Y:.*]] = cir.load %arg0
+  // CHECK-NEXT: cir.debug.value %[[Y]] {varInfo = "y"}
+  cir.func @useRead(%arg0: !cir.ptr<!s32i>) {
+    cir.call @_Z4readPi(%arg0) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+
+  cir.func always_inline linkonce_odr @_Z8nullreadPi(%arg0: !cir.ptr<!s32i>) {
+    %0 = cir.const #cir.ptr<null> : !cir.ptr<!s32i>
+    %1 = cir.cmp(eq, %arg0, %0) : !cir.ptr<!s32i>, !cir.bool
+    cir.if %1 {
+      cir.return
+    }
+    %2 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+    cir.debug.value %2 {varInfo = "y"} : !s32i
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @useNullRead(
+  // CHECK-NOT: cir.call
+  // CHECK: cir.cmp(eq
+  // CHECK: cir.unary(not
+  // CHECK-NEXT: cir.if
+  // CHECK-NEXT: cir.load %arg0
+  // CHECK: cir.return
+  cir.func @useNullRead(%arg0: !cir.ptr<!s32i>) {
+    cir.call @_Z8nullreadPi(%arg0) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @useVolatile(
+  // CHECK-NOT: cir.call
+  // CHECK: cir.unary(not
+  // CHECK: cir.load volatile
+  cir.func @useVolatile(%arg0: !cir.ptr<!s32i>) {
+    cir.call @_Z8volatilePi(%arg0) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+}

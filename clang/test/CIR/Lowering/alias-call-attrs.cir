@@ -1,0 +1,26 @@
+// A call through a cir.func with an aliasee takes the attributes of that
+// cir.func, each on its own argument: an argument without attributes keeps
+// its position, and nonnull, align and dereferenceable go only on pointers.
+// The alias comes before the caller, so its cir.func is lowered first; the
+// call still reads the cir.func, which stays in the symbol cache until the
+// conversion ends.
+//
+// RUN: cir-translate %s -cir-to-llvmir --target aarch64-none-linux-android24 --disable-cc-lowering -o - | FileCheck %s
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func @impl(%arg0: !s32i, %arg1: !cir.ptr<!s32i>, %arg2: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.load %arg2 : !cir.ptr<!s32i>, !s32i
+    cir.return %0 : !s32i
+  }
+  cir.func private @fa(!s32i {cir.noundef, cir.callsite_nonnull}, !cir.ptr<!s32i>, !cir.ptr<!s32i> {cir.callsite_nonnull, cir.align = 4 : i64, cir.dereferenceable = 4 : i64, cir.noundef}) -> !s32i alias(@impl)
+  cir.func @use(%arg0: !cir.ptr<!s32i>, %arg1: !cir.ptr<!s32i>) -> !s32i {
+    %0 = cir.const #cir.int<1> : !s32i
+    %1 = cir.call @fa(%0, %arg0, %arg1) : (!s32i, !cir.ptr<!s32i>, !cir.ptr<!s32i>) -> !s32i
+    cir.return %1 : !s32i
+  }
+}
+
+// CHECK: @fa = alias i32 (i32, ptr, ptr), ptr @impl
+// CHECK-LABEL: define i32 @use(
+// CHECK: call i32 @fa(i32 noundef 1, ptr %{{.*}}, ptr noundef nonnull align 4 dereferenceable(4) %{{.*}})

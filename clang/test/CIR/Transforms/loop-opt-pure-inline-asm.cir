@@ -1,0 +1,197 @@
+// RUN: cir-opt %s --cir-loop-opt="transforms=all remarks=true" \
+// RUN:   -o %t.cir 2>&1 | FileCheck %s --check-prefix=REMARK
+// RUN: FileCheck --input-file=%t.cir %s
+//
+// Verifies `LoopAnalysis::effectsOf` recognizes non-side-effect `cir.asm`
+// carrying `cir.asm_readnone` (e.g., CUDA PTX bf16/fp16 conversions and pure
+// register CPU instructions) as memory-free while setting `mayThrow = true`:
+// - Positive: disjoint-memory loops with `cir.asm {cir.asm_readnone}` (both
+//   convergent CUDA PTX and non-convergent CPU) are marked parallel.
+// - Safety: loop fusion stays blocked (`mayThrow = true`) even with
+//   `cir.asm_readnone`; `cir.asm side_effects`, `cir.asm {cir.asm_readonly}`,
+//   and plain unannotated `cir.asm` keep `unknownCall = true` (not parallel).
+
+!s32i = !cir.int<s, 32>
+!u16i = !cir.int<u, 16>
+!f32 = !cir.float
+
+module {
+  // 1. Positive (CUDA PTX convergent readnone asm): marked parallel!
+  // REMARK: remark: [CIR-PASS:cir-loop-opt] iterations touch disjoint memory: marked parallel
+  // CHECK-LABEL: cir.func dso_local @pos_cuda_bf16_readnone
+  // CHECK: cir.for
+  // CHECK: loopHint = {parallel = true}
+  cir.func dso_local @pos_cuda_bf16_readnone(%x: !cir.ptr<!u16i>, %n: !s32i) {
+    %i_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    cir.store %c0, %i_slot : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %i = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %i, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %i = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %px = cir.ptr_stride %x, %i : (!cir.ptr<!u16i>, !s32i) -> !cir.ptr<!u16i>
+      %raw = cir.load %px : !cir.ptr<!u16i>, !u16i
+      %flt = cir.asm(x86_att, out = [], in = [%raw : !u16i], in_out = [],
+          {"{ cvt.f32.bf16 $0, $1;}\0A" "=f,h"}) {cir.asm_readnone, convergent = #cir.convergent} -> !f32
+      %out = cir.asm(x86_att, out = [], in = [%flt : !f32], in_out = [],
+          {"{ cvt.rn.bf16.f32 $0, $1;}\0A" "=h,f"}) {cir.asm_readnone, convergent = #cir.convergent} -> !u16i
+      cir.store %out, %px : !u16i, !cir.ptr<!u16i>
+      cir.yield
+    } step {
+      %i = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %c1 = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %i, %c1) nsw : !s32i
+      cir.store %nxt, %i_slot : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 2. Positive (CPU non-convergent readnone asm): marked parallel!
+  // REMARK: remark: [CIR-PASS:cir-loop-opt] iterations touch disjoint memory: marked parallel
+  // CHECK-LABEL: cir.func dso_local @pos_cpu_readnone
+  // CHECK: cir.for
+  // CHECK: loopHint = {parallel = true}
+  cir.func dso_local @pos_cpu_readnone(%x: !cir.ptr<!s32i>, %n: !s32i) {
+    %i_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    cir.store %c0, %i_slot : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %i = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %i, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %i = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %px = cir.ptr_stride %x, %i : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      %v = cir.load %px : !cir.ptr<!s32i>, !s32i
+      %r = cir.asm(x86_att, out = [], in = [%v : !s32i], in_out = [],
+          {"bswapl $0" "=r,0"}) {cir.asm_readnone} -> !s32i
+      cir.store %r, %px : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %i = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %c1 = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %i, %c1) nsw : !s32i
+      cir.store %nxt, %i_slot : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 3. Negative: `side_effects` (even with `cir.asm_readnone`) stays unknown!
+  // REMARK: remark: [CIR-PASS-MISSED:cir-loop-opt] not marked parallel: a call the analysis cannot see into
+  // CHECK-LABEL: cir.func dso_local @neg_side_effects_asm
+  // CHECK-NOT: parallel = true
+  // CHECK: cir.return
+  cir.func dso_local @neg_side_effects_asm(%x: !cir.ptr<!s32i>, %n: !s32i) {
+    %i_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    cir.store %c0, %i_slot : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %i = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %i, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %i = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %px = cir.ptr_stride %x, %i : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      %v = cir.load %px : !cir.ptr<!s32i>, !s32i
+      %r = cir.asm(x86_att, out = [], in = [%v : !s32i], in_out = [],
+          {"bswapl $0" "=r,0"}) side_effects {cir.asm_readnone} -> !s32i
+      cir.store %r, %px : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %i = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %c1 = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %i, %c1) nsw : !s32i
+      cir.store %nxt, %i_slot : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 4. Negative: `cir.asm_readonly` (reads arbitrary memory) stays unknown!
+  // REMARK: remark: [CIR-PASS-MISSED:cir-loop-opt] not marked parallel: a call the analysis cannot see into
+  // CHECK-LABEL: cir.func dso_local @neg_readonly_asm
+  // CHECK-NOT: parallel = true
+  // CHECK: cir.return
+  cir.func dso_local @neg_readonly_asm(%x: !cir.ptr<!s32i>, %n: !s32i) {
+    %i_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    cir.store %c0, %i_slot : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %i = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %i, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %i = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %px = cir.ptr_stride %x, %i : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      %v = cir.load %px : !cir.ptr<!s32i>, !s32i
+      %r = cir.asm(x86_att, out = [], in = [%v : !s32i], in_out = [],
+          {"movl $1, $0" "=r,r"}) {cir.asm_readonly} -> !s32i
+      cir.store %r, %px : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %i = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %c1 = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %i, %c1) nsw : !s32i
+      cir.store %nxt, %i_slot : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+
+  // 5. Negative: fusion MUST remain blocked (`mayThrow = true`) even with
+  //    `cir.asm_readnone`! Two loops stay two loops!
+  // CHECK-LABEL: cir.func dso_local @neg_no_fusion_readnone_asm
+  // CHECK: cir.for
+  // CHECK: cir.for
+  // CHECK: cir.return
+  cir.func dso_local @neg_no_fusion_readnone_asm(%x: !cir.ptr<!s32i>, %n: !s32i) {
+    %i_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["i", init] {alignment = 4 : i64}
+    %c0 = cir.const #cir.int<0> : !s32i
+    cir.store %c0, %i_slot : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %i = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %i, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %i = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %px = cir.ptr_stride %x, %i : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      %v = cir.load %px : !cir.ptr<!s32i>, !s32i
+      %r = cir.asm(x86_att, out = [], in = [%v : !s32i], in_out = [],
+          {"bswapl $0" "=r,0"}) {cir.asm_readnone} -> !s32i
+      cir.store %r, %px : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %i = cir.load %i_slot : !cir.ptr<!s32i>, !s32i
+      %c1 = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %i, %c1) nsw : !s32i
+      cir.store %nxt, %i_slot : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    %j_slot = cir.alloca !s32i, !cir.ptr<!s32i>, ["j", init] {alignment = 4 : i64}
+    cir.store %c0, %j_slot : !s32i, !cir.ptr<!s32i>
+    cir.for : cond {
+      %j = cir.load %j_slot : !cir.ptr<!s32i>, !s32i
+      %cmp = cir.cmp(lt, %j, %n) : !s32i, !cir.bool
+      cir.condition(%cmp)
+    } body {
+      %j = cir.load %j_slot : !cir.ptr<!s32i>, !s32i
+      %px = cir.ptr_stride %x, %j : (!cir.ptr<!s32i>, !s32i) -> !cir.ptr<!s32i>
+      %v = cir.load %px : !cir.ptr<!s32i>, !s32i
+      %c1 = cir.const #cir.int<1> : !s32i
+      %s = cir.binop(add, %v, %c1) nsw : !s32i
+      cir.store %s, %px : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    } step {
+      %j = cir.load %j_slot : !cir.ptr<!s32i>, !s32i
+      %c1 = cir.const #cir.int<1> : !s32i
+      %nxt = cir.binop(add, %j, %c1) nsw : !s32i
+      cir.store %nxt, %j_slot : !s32i, !cir.ptr<!s32i>
+      cir.yield
+    }
+    cir.return
+  }
+}

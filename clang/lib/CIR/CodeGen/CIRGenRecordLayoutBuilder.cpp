@@ -72,7 +72,7 @@ struct CIRRecordLowering final {
                        mlir::Type storageType);
 
   void lower(bool NonVirtualBaseType);
-  void lowerUnion();
+  void lowerUnion(bool isNonVirtualBaseType);
 
   /// Determines if we need a packed llvm struct.
   void determinePacked(bool nvBaseType);
@@ -83,10 +83,13 @@ struct CIRRecordLowering final {
   void accumulateBases();
   void accumulateVPtrs();
   void accumulateVBases();
-  void accumulateFields();
+  void accumulateFields(bool isNonVirtualBaseType);
   RecordDecl::field_iterator
-  accumulateBitFields(RecordDecl::field_iterator field,
+  accumulateBitFields(bool isNonVirtualBaseType,
+                      RecordDecl::field_iterator field,
                       RecordDecl::field_iterator fieldEnd);
+  CharUnits calculateTailClippingOffset(bool isNonVirtualBaseType) const;
+  void checkBitfieldClipping(bool isNonVirtualBaseType) const;
 
   mlir::Type getVFPtrType();
 
@@ -101,12 +104,13 @@ struct CIRRecordLowering final {
   // other bases, which complicates layout in specific ways.
   //
   // Note specifically that the ms_struct attribute doesn't change this.
-  bool isOverlappingVBaseABI() {
+  bool isOverlappingVBaseABI() const {
     return !astContext.getTargetInfo().getCXXABI().isMicrosoft();
   }
   // Recursively searches all of the bases to find out if a vbase is
   // not the primary vbase of some base class.
-  bool hasOwnStorage(const CXXRecordDecl *decl, const CXXRecordDecl *query);
+  bool hasOwnStorage(const CXXRecordDecl *decl,
+                     const CXXRecordDecl *query) const;
 
   /// The Microsoft bitfield layout rule allocates discrete storage
   /// units of the field's formal type and only combines adjacent
@@ -124,14 +128,184 @@ struct CIRRecordLowering final {
 
   void calculateZeroInit();
 
-  CharUnits getSize(mlir::Type Ty) {
-    return CharUnits::fromQuantity(dataLayout.layout.getTypeSize(Ty));
+  /// Get the clang LangAS for a CIR pointer's address space.
+  /// Returns LangAS::Default for pointers without an explicit address space.
+  clang::LangAS getLangASForPointer(cir::PointerType ptrTy) const {
+    auto addrSpace = ptrTy.getAddrSpace();
+    if (!addrSpace)
+      return clang::LangAS::Default;
+    if (auto langAS = mlir::dyn_cast<cir::LangAddressSpaceAttr>(addrSpace)) {
+      switch (langAS.getValue()) {
+      case cir::LangAddressSpace::Default:
+        return clang::LangAS::Default;
+      case cir::LangAddressSpace::OffloadPrivate:
+        return clang::LangAS::opencl_private;
+      case cir::LangAddressSpace::OffloadLocal:
+        return clang::LangAS::opencl_local;
+      case cir::LangAddressSpace::OffloadGlobal:
+        return clang::LangAS::opencl_global;
+      case cir::LangAddressSpace::OffloadConstant:
+        return clang::LangAS::opencl_constant;
+      case cir::LangAddressSpace::OffloadGeneric:
+        return clang::LangAS::opencl_generic;
+      }
+    }
+    if (auto targetAS =
+            mlir::dyn_cast<cir::TargetAddressSpaceAttr>(addrSpace)) {
+      return clang::getLangASFromTargetAS(targetAS.getValue());
+    }
+    return clang::LangAS::Default;
+  }
+
+  CharUnits getSize(mlir::Type Ty) const {
+    // VPtrType and PointerType hardcode 64-bit size in their
+    // DataLayoutTypeInterface implementations. On targets with different
+    // pointer widths (e.g. i386), use the target's actual pointer size. For
+    // PointerType, use the address-space-aware pointer width so that targets
+    // like AMDGCN (where private AS pointers are 32-bit but flat AS pointers
+    // are 64-bit) get correct sizes.
+    if (mlir::isa<cir::VPtrType>(Ty))
+      return astContext.toCharUnitsFromBits(
+          astContext.getTargetInfo().getPointerWidth(clang::LangAS::Default));
+    if (auto ptrTy = mlir::dyn_cast<cir::PointerType>(Ty))
+      return astContext.toCharUnitsFromBits(
+          astContext.getTargetInfo().getPointerWidth(
+              getLangASForPointer(ptrTy)));
+    // MethodType is { fnptr_t, ptrdiff_t } — both pointer-width.
+    if (mlir::isa<cir::MethodType>(Ty)) {
+      auto ptrWidth =
+          astContext.getTargetInfo().getPointerWidth(clang::LangAS::Default);
+      return astContext.toCharUnitsFromBits(ptrWidth * 2);
+    }
+    // DataMemberType is ptrdiff_t — pointer-width.
+    if (mlir::isa<cir::DataMemberType>(Ty))
+      return astContext.toCharUnitsFromBits(
+          astContext.getTargetInfo().getPointerWidth(clang::LangAS::Default));
+    // RecordTypes compute their size by iterating members via
+    // mlir::DataLayout, which hits the hardcoded VPtrType/PointerType sizes.
+    // Re-compute struct/union sizes here to get correct results on all targets.
+    if (auto recordTy = mlir::dyn_cast<cir::RecordType>(Ty)) {
+      if (!recordTy.isComplete())
+        return CharUnits::Zero();
+      if (auto it = cirGenTypes.completeRecordSizeCache.find(Ty);
+          it != cirGenTypes.completeRecordSizeCache.end())
+        return it->second;
+      if (recordTy.isUnion()) {
+        llvm::ArrayRef<mlir::Type> unionMembers = recordTy.getMembers();
+        if (recordTy.getPadded() && !unionMembers.empty()) {
+          // For padded unions, the last member is explicit padding that
+          // extends the union to its full AST layout size. The padding was
+          // computed during lowerUnion as: layoutSize - getSize(storageType).
+          // To recover layoutSize, we must identify the same storageType
+          // member and add its size to the padding.
+          //
+          // Using max(non-padding) + padding is WRONG when a lower-alignment
+          // member is larger than storageType (e.g. aligned_storage<48,16>
+          // has CIR alignment 1 but size 48, while storageType might be a
+          // 24-byte struct with alignment 8). In that case max(non-padding)
+          // would exceed storageType and the sum would exceed layoutSize.
+          //
+          // The storage member is the one computeUnionSize() and the
+          // lowering to LLVM use, so that every size agrees.
+          mlir::Type bestMember = recordTy.getStorageMember(dataLayout.layout);
+          uint64_t bestSize =
+              bestMember ? (uint64_t)getSize(bestMember).getQuantity() : 0;
+          uint64_t padSize =
+              (uint64_t)getSize(unionMembers.back()).getQuantity();
+          return (cirGenTypes.completeRecordSizeCache[Ty] =
+                      CharUnits::fromQuantity(llvm::alignTo(
+                          bestSize + padSize, getAlignment(Ty).getQuantity())));
+        }
+        uint64_t maxSize = 0;
+        for (mlir::Type memberTy : unionMembers)
+          maxSize =
+              std::max(maxSize, (uint64_t)getSize(memberTy).getQuantity());
+        return (
+            cirGenTypes.completeRecordSizeCache[Ty] = CharUnits::fromQuantity(
+                llvm::alignTo(maxSize, getAlignment(Ty).getQuantity())));
+      }
+      uint64_t size = 0;
+      uint64_t maxAlign = 1;
+      for (mlir::Type memberTy : recordTy.getMembers()) {
+        uint64_t align =
+            recordTy.getPacked() ? 1 : getAlignment(memberTy).getQuantity();
+        size = llvm::alignTo(size, align);
+        size += getSize(memberTy).getQuantity();
+        maxAlign = std::max(maxAlign, align);
+      }
+      size = llvm::alignTo(size, maxAlign);
+      return (cirGenTypes.completeRecordSizeCache[Ty] =
+                  CharUnits::fromQuantity(size));
+    }
+    if (auto arrayTy = mlir::dyn_cast<cir::ArrayType>(Ty))
+      return CharUnits::fromQuantity(
+          getSize(arrayTy.getElementType()).getQuantity() * arrayTy.getSize());
+    // Use alloc size (store size padded to ABI alignment), matching
+    // OGCG's CGRecordLowering::getSize which uses DataLayout::getTypeAllocSize.
+    // This is important for non-power-of-2 vector types like <3 x float>
+    // where store size (12) differs from alloc size (16).
+    return CharUnits::fromQuantity(dataLayout.getTypeAllocSize(Ty));
   }
   CharUnits getSizeInBits(mlir::Type ty) {
-    return CharUnits::fromQuantity(dataLayout.layout.getTypeSizeInBits(ty));
+    return CharUnits::fromQuantity(astContext.toBits(getSize(ty)));
   }
-  CharUnits getAlignment(mlir::Type Ty) {
+  CharUnits getAlignment(mlir::Type Ty) const {
+    if (mlir::isa<cir::VPtrType>(Ty))
+      return astContext.toCharUnitsFromBits(
+          astContext.getTargetInfo().getPointerAlign(clang::LangAS::Default));
+    if (auto ptrTy = mlir::dyn_cast<cir::PointerType>(Ty))
+      return astContext.toCharUnitsFromBits(
+          astContext.getTargetInfo().getPointerAlign(
+              getLangASForPointer(ptrTy)));
+    // MethodType is { fnptr_t, ptrdiff_t } — aligned to pointer alignment.
+    // DataMemberType is ptrdiff_t — aligned to pointer alignment.
+    if (mlir::isa<cir::MethodType, cir::DataMemberType>(Ty))
+      return astContext.toCharUnitsFromBits(
+          astContext.getTargetInfo().getPointerAlign(clang::LangAS::Default));
+    if (auto recordTy = mlir::dyn_cast<cir::RecordType>(Ty)) {
+      if (!recordTy.isComplete())
+        return CharUnits::One();
+      if (auto it = cirGenTypes.completeRecordAlignCache.find(Ty);
+          it != cirGenTypes.completeRecordAlignCache.end())
+        return it->second;
+      if (recordTy.getPacked())
+        return (cirGenTypes.completeRecordAlignCache[Ty] = CharUnits::One());
+      uint64_t maxAlign = 1;
+      for (mlir::Type memberTy : recordTy.getMembers())
+        maxAlign =
+            std::max(maxAlign, (uint64_t)getAlignment(memberTy).getQuantity());
+      return (cirGenTypes.completeRecordAlignCache[Ty] =
+                  CharUnits::fromQuantity(maxAlign));
+    }
+    if (auto arrayTy = mlir::dyn_cast<cir::ArrayType>(Ty))
+      return getAlignment(arrayTy.getElementType());
     return CharUnits::fromQuantity(dataLayout.layout.getTypeABIAlignment(Ty));
+  }
+
+  /// The alignment that decides whether a record must be packed: a vector's
+  /// natural alignment (the next power of two of its size) even where the
+  /// data layout aligns it less (armv7: 8 for a 128-bit vector), as before
+  /// CIR's vector layout read the data layout. A record the source aligns
+  /// below that stays packed, so ABI lowering without the AST (cir-link)
+  /// still sees its alignment; padding follows the data layout.
+  CharUnits getPackingAlignment(mlir::Type ty) const {
+    if (auto vecTy = mlir::dyn_cast<cir::VectorType>(ty)) {
+      uint64_t bytes =
+          llvm::divideCeil(dataLayout.layout.getTypeSizeInBits(vecTy), 8);
+      return std::max(getAlignment(ty),
+                      CharUnits::fromQuantity(llvm::PowerOf2Ceil(bytes)));
+    }
+    if (auto arrayTy = mlir::dyn_cast<cir::ArrayType>(ty))
+      return getPackingAlignment(arrayTy.getElementType());
+    if (auto recordTy = mlir::dyn_cast<cir::RecordType>(ty)) {
+      if (!recordTy.isComplete() || recordTy.getPacked())
+        return getAlignment(ty);
+      CharUnits align = CharUnits::One();
+      for (mlir::Type memberTy : recordTy.getMembers())
+        align = std::max(align, getPackingAlignment(memberTy));
+      return align;
+    }
+    return getAlignment(ty);
   }
 
   bool isZeroInitializable(const FieldDecl *fd) {
@@ -180,12 +354,15 @@ struct CIRRecordLowering final {
   }
 
   mlir::Type getStorageType(const FieldDecl *fieldDecl) {
-    mlir::Type type = cirGenTypes.convertTypeForMem(fieldDecl->getType());
-    if (fieldDecl->isBitField()) {
-      cirGenTypes.getCGModule().errorNYI(recordDecl->getSourceRange(),
-                                         "getStorageType for bitfields");
-    }
-    return type;
+    mlir::Type type =
+        cirGenTypes.convertTypeForMemForField(fieldDecl->getType());
+    if (!fieldDecl->isBitField())
+      return type;
+    if (isDiscreteBitFieldABI())
+      return type;
+    return getBitfieldStorageType(
+        std::min(fieldDecl->getBitWidthValue(),
+                 (unsigned)astContext.toBits(getSize(type))));
   }
 
   uint64_t getFieldBitOffset(const FieldDecl *fieldDecl) {
@@ -217,6 +394,8 @@ struct CIRRecordLowering final {
   llvm::DenseMap<const CXXRecordDecl *, unsigned> nonVirtualBases;
   llvm::DenseMap<const CXXRecordDecl *, unsigned> virtualBases;
   cir::CIRDataLayout dataLayout;
+  // The member lowerUnion chose as the storage of a union.
+  mlir::Type unionStorageType;
 
   LLVM_PREFERRED_TYPE(bool)
   unsigned zeroInitializable : 1;
@@ -273,7 +452,7 @@ void CIRRecordLowering::setBitFieldInfo(const FieldDecl *fd,
 
 void CIRRecordLowering::lower(bool nonVirtualBaseType) {
   if (recordDecl->isUnion()) {
-    lowerUnion();
+    lowerUnion(nonVirtualBaseType);
     computeVolatileBitfields();
     return;
   }
@@ -281,7 +460,7 @@ void CIRRecordLowering::lower(bool nonVirtualBaseType) {
   CharUnits size = nonVirtualBaseType ? astRecordLayout.getNonVirtualSize()
                                       : astRecordLayout.getSize();
 
-  accumulateFields();
+  accumulateFields(nonVirtualBaseType);
 
   if (cxxRecordDecl) {
     accumulateVPtrs();
@@ -296,8 +475,7 @@ void CIRRecordLowering::lower(bool nonVirtualBaseType) {
   }
 
   llvm::stable_sort(members);
-  // TODO: Verify bitfield clipping
-  assert(!cir::MissingFeatures::checkBitfieldClipping());
+  checkBitfieldClipping(nonVirtualBaseType);
 
   members.push_back(makeStorageInfo(size, getUIntNType(8)));
   determinePacked(nonVirtualBaseType);
@@ -332,7 +510,8 @@ void CIRRecordLowering::fillOutputFields() {
 }
 
 RecordDecl::field_iterator
-CIRRecordLowering::accumulateBitFields(RecordDecl::field_iterator field,
+CIRRecordLowering::accumulateBitFields(bool isNonVirtualBaseType,
+                                       RecordDecl::field_iterator field,
                                        RecordDecl::field_iterator fieldEnd) {
   if (isDiscreteBitFieldABI()) {
     // run stores the first element of the current run of bitfields. fieldEnd is
@@ -352,7 +531,7 @@ CIRRecordLowering::accumulateBitFields(RecordDecl::field_iterator field,
         continue;
       }
       uint64_t bitOffset = getFieldBitOffset(*field);
-      mlir::Type type = cirGenTypes.convertTypeForMem(field->getType());
+      mlir::Type type = cirGenTypes.convertTypeForMemForField(field->getType());
       // If we don't have a run yet, or don't live within the previous run's
       // allocated storage then we allocate some storage and start a new run.
       if (run == fieldEnd || bitOffset >= tail) {
@@ -474,9 +653,28 @@ CIRRecordLowering::accumulateBitFields(RecordDecl::field_iterator field,
         // Determine if accumulating the just-seen span will create an expensive
         // access unit or not.
         mlir::Type type = getUIntNType(astContext.toBits(accessSize));
-        if (!astContext.getTargetInfo().hasCheapUnalignedBitFieldAccess())
-          cirGenTypes.getCGModule().errorNYI(
-              field->getSourceRange(), "NYI CheapUnalignedBitFieldAccess");
+        if (!astContext.getTargetInfo().hasCheapUnalignedBitFieldAccess()) {
+          // Unaligned accesses are expensive. Only accumulate if the new unit
+          // is naturally aligned. Otherwise install the best we have, which is
+          // either the initial access unit (can't do better), or a naturally
+          // aligned accumulation (since we would have already installed it if
+          // it wasn't naturally aligned).
+          CharUnits align = getAlignment(type);
+          if (align > astRecordLayout.getAlignment())
+            // The alignment required is greater than the containing structure
+            // itself.
+            installBest = true;
+          else if (!beginOffset.isMultipleOf(align))
+            // The access unit is not at a naturally aligned offset within the
+            // structure.
+            installBest = true;
+
+          if (installBest && bestEnd == field)
+            // We're installing the first span, whose clipping was presumed
+            // above. Compute it correctly.
+            if (getSize(type) == accessSize)
+              bestClipped = false;
+        }
 
         if (!installBest) {
           // Find the next used storage offset to determine what the limit of
@@ -492,8 +690,7 @@ CIRRecordLowering::accumulateBitFields(RecordDecl::field_iterator field,
               limitOffset = bitsToCharUnits(getFieldBitOffset(*probe));
               goto FoundLimit;
             }
-          limitOffset = cxxRecordDecl ? astRecordLayout.getNonVirtualSize()
-                                      : astRecordLayout.getDataSize();
+          limitOffset = calculateTailClippingOffset(isNonVirtualBaseType);
 
         FoundLimit:
           CharUnits typeSize = getSize(type);
@@ -563,22 +760,27 @@ CIRRecordLowering::accumulateBitFields(RecordDecl::field_iterator field,
   return field;
 }
 
-void CIRRecordLowering::accumulateFields() {
+void CIRRecordLowering::accumulateFields(bool isNonVirtualBaseType) {
   for (RecordDecl::field_iterator field = recordDecl->field_begin(),
                                   fieldEnd = recordDecl->field_end();
        field != fieldEnd;) {
     if (field->isBitField()) {
-      field = accumulateBitFields(field, fieldEnd);
+      field = accumulateBitFields(isNonVirtualBaseType, field, fieldEnd);
       assert((field == fieldEnd || !field->isBitField()) &&
              "Failed to accumulate all the bitfields");
-    } else if (!field->isZeroSize(astContext)) {
-      members.push_back(MemberInfo(bitsToCharUnits(getFieldBitOffset(*field)),
-                                   MemberInfo::InfoKind::Field,
-                                   getStorageType(*field), *field));
+    } else if (isEmptyFieldForLayout(astContext, *field)) {
+      // Empty fields have no storage.
       ++field;
     } else {
-      // TODO(cir): do we want to do anything special about zero size members?
-      assert(!cir::MissingFeatures::zeroSizeRecordMembers());
+      // Use base subobject layout for the potentially-overlapping field,
+      // as it is done in RecordLayoutBuilder.
+      members.push_back(MemberInfo(
+          bitsToCharUnits(getFieldBitOffset(*field)),
+          MemberInfo::InfoKind::Field,
+          field->isPotentiallyOverlapping()
+              ? getStorageType(field->getType()->getAsCXXRecordDecl())
+              : getStorageType(*field),
+          *field));
       ++field;
     }
   }
@@ -606,30 +808,34 @@ void CIRRecordLowering::determinePacked(bool nvBaseType) {
   if (packed)
     return;
   CharUnits alignment = CharUnits::One();
-  CharUnits nvAlignment = CharUnits::One();
   CharUnits nvSize = !nvBaseType && cxxRecordDecl
                          ? astRecordLayout.getNonVirtualSize()
                          : CharUnits::Zero();
 
+  // The decision uses getPackingAlignment; the sentinel, the data layout's.
+  CharUnits packAlignment = CharUnits::One();
+  CharUnits nvPackAlignment = CharUnits::One();
   for (const MemberInfo &member : members) {
     if (!member.data)
       continue;
     // If any member falls at an offset that it not a multiple of its alignment,
     // then the entire record must be packed.
-    if (!member.offset.isMultipleOf(getAlignment(member.data)))
+    CharUnits memberPackAlignment = getPackingAlignment(member.data);
+    if (!member.offset.isMultipleOf(memberPackAlignment))
       packed = true;
     if (member.offset < nvSize)
-      nvAlignment = std::max(nvAlignment, getAlignment(member.data));
+      nvPackAlignment = std::max(nvPackAlignment, memberPackAlignment);
     alignment = std::max(alignment, getAlignment(member.data));
+    packAlignment = std::max(packAlignment, memberPackAlignment);
   }
   // If the size of the record (the capstone's offset) is not a multiple of the
   // record's alignment, it must be packed.
-  if (!members.back().offset.isMultipleOf(alignment))
+  if (!members.back().offset.isMultipleOf(packAlignment))
     packed = true;
   // If the non-virtual sub-object is not a multiple of the non-virtual
   // sub-object's alignment, it must be packed.  We cannot have a packed
   // non-virtual sub-object and an unpacked complete object or vise versa.
-  if (!nvSize.isMultipleOf(nvAlignment))
+  if (!nvSize.isMultipleOf(nvPackAlignment))
     packed = true;
   // Update the alignment of the sentinel.
   if (!packed)
@@ -666,10 +872,11 @@ CIRGenTypes::computeRecordLayout(const RecordDecl *rd, cir::RecordType *ty) {
   assert(ty->isIncomplete() && "recomputing record layout?");
   lowering.lower(/*nonVirtualBaseType=*/false);
 
-  // If we're in C++, compute the base subobject type.
-  cir::RecordType baseTy;
-  if (llvm::isa<CXXRecordDecl>(rd) && !rd->isUnion() &&
-      !rd->hasAttr<FinalAttr>()) {
+  // If we're in C++, compute the base subobject type. A final class is never
+  // a base, but a [[no_unique_address]] member of its type is laid out as a
+  // base subobject, so it needs the base subobject type too.
+  cir::RecordType baseTy = *ty;
+  if (llvm::isa<CXXRecordDecl>(rd)) {
     baseTy = *ty;
     if (lowering.astRecordLayout.getNonVirtualSize() !=
         lowering.astRecordLayout.getSize()) {
@@ -678,7 +885,8 @@ CIRGenTypes::computeRecordLayout(const RecordDecl *rd, cir::RecordType *ty) {
       std::string baseIdentifier = getRecordTypeName(rd, ".base");
       baseTy = builder.getCompleteNamedRecordType(
           baseLowering.fieldTypes, baseLowering.packed, baseLowering.padded,
-          baseIdentifier);
+          baseIdentifier, builder.getRecordKind(rd->getTagKind()));
+      setRecordMangledName(baseTy, rd, ".base");
       // TODO(cir): add something like addRecordTypeName
 
       // BaseTy and Ty must agree on their packedness for getCIRFieldNo to work
@@ -691,8 +899,23 @@ CIRGenTypes::computeRecordLayout(const RecordDecl *rd, cir::RecordType *ty) {
   // Fill in the record *after* computing the base type.  Filling in the body
   // signifies that the type is no longer opaque and record layout is complete,
   // but we may need to recursively layout rd while laying D out as a base type.
-  assert(!cir::MissingFeatures::astRecordDeclAttr());
-  ty->complete(lowering.fieldTypes, lowering.packed, lowering.padded);
+  auto astAttr = cir::ASTRecordDeclAttr::get(ty->getContext(), rd);
+  ty->complete(lowering.fieldTypes, lowering.packed, lowering.padded, astAttr);
+
+  // The CIR type of a padded union does not say which member is its storage,
+  // and getStorageMember derives it from the padding. Record the member when
+  // that would pick another one, so that every later size query and the
+  // lowering to LLVM give the union its AST size.
+  if (rd->isUnion() && lowering.padded && lowering.unionStorageType &&
+      ty->getStorageMember(lowering.dataLayout.layout) !=
+          lowering.unionStorageType) {
+    auto *storageIt =
+        llvm::find(lowering.fieldTypes, lowering.unionStorageType);
+    assert(storageIt != lowering.fieldTypes.end() &&
+           "union storage type is not one of its members");
+    ty->setUnionStorageIndex(
+        std::distance(lowering.fieldTypes.begin(), storageIt));
+  }
 
   auto rl = std::make_unique<CIRGenRecordLayout>(
       ty ? *ty : cir::RecordType{}, baseTy ? baseTy : cir::RecordType{},
@@ -716,6 +939,10 @@ CIRGenTypes::computeRecordLayout(const RecordDecl *rd, cir::RecordType *ty) {
   }
 
   // TODO: implement verification
+  // OGCG verifies that the computed LLVM struct size matches the AST layout
+  // size, that the base subobject type size matches, and that all field
+  // offsets agree between LLVM and AST layouts. CIR intentionally skips this
+  // verification.
   return rl;
 }
 
@@ -757,9 +984,11 @@ void CIRGenRecordLayout::dump() const { print(llvm::errs()); }
 
 void CIRGenBitFieldInfo::dump() const { print(llvm::errs()); }
 
-void CIRRecordLowering::lowerUnion() {
-  CharUnits layoutSize = astRecordLayout.getSize();
+void CIRRecordLowering::lowerUnion(bool isNonVirtualBaseType) {
+  CharUnits layoutSize = isNonVirtualBaseType ? astRecordLayout.getDataSize()
+                                              : astRecordLayout.getSize();
   mlir::Type storageType = nullptr;
+  mlir::Type packingStorageType = nullptr;
   bool seenNamedMember = false;
 
   // Iterate through the fields setting bitFieldInfo and the Fields array. Also
@@ -769,8 +998,11 @@ void CIRRecordLowering::lowerUnion() {
     if (field->isBitField()) {
       if (field->isZeroLengthBitField())
         continue;
-      fieldType = getBitfieldStorageType(field->getBitWidthValue());
-      setBitFieldInfo(field, CharUnits::Zero(), fieldType);
+      fieldType = getStorageType(field);
+      mlir::Type bfType = fieldType;
+      if (layoutSize < getSize(bfType))
+        bfType = getByteArrayType(layoutSize);
+      setBitFieldInfo(field, CharUnits::Zero(), bfType);
     } else {
       fieldType = getStorageType(field);
     }
@@ -792,23 +1024,46 @@ void CIRRecordLowering::lowerUnion() {
       if (seenNamedMember && !isZeroInitializable(field)) {
         zeroInitializable = zeroInitializableAsBase = false;
         storageType = fieldType;
+        packingStorageType = fieldType;
       }
     }
 
     // Because our union isn't zero initializable, we won't be getting a better
     // storage type.
-    if (!zeroInitializable)
+    if (!zeroInitializable) {
+      // NOTE(cir): Track all union member's types even when non-zero-
+      // initializable. CIR retains all member types unlike OGCG which only
+      // tracks the storage type. Clip to layoutSize for base subobject types.
+      fieldTypes.push_back(
+          (isNonVirtualBaseType && getSize(fieldType) > layoutSize)
+              ? getByteArrayType(layoutSize)
+              : fieldType);
       continue;
+    }
 
     // Conditionally update our storage type if we've got a new "better" one.
     if (!storageType || getAlignment(fieldType) > getAlignment(storageType) ||
         (getAlignment(fieldType) == getAlignment(storageType) &&
          getSize(fieldType) > getSize(storageType)))
       storageType = fieldType;
+    // The member the same choice makes by getPackingAlignment decides, as for
+    // structs, whether the union must be packed. The storage itself follows
+    // the data layout, as RecordType's own choice of its largest member does.
+    if (!packingStorageType ||
+        getPackingAlignment(fieldType) >
+            getPackingAlignment(packingStorageType) ||
+        (getPackingAlignment(fieldType) ==
+             getPackingAlignment(packingStorageType) &&
+         getSize(fieldType) > getSize(packingStorageType)))
+      packingStorageType = fieldType;
 
     // NOTE(cir): Track all union member's types, not just the largest one. It
     // allows for proper type-checking and retain more info for analisys.
-    fieldTypes.push_back(fieldType);
+    // Clip to layoutSize for base subobject types.
+    fieldTypes.push_back(
+        (isNonVirtualBaseType && getSize(fieldType) > layoutSize)
+            ? getByteArrayType(layoutSize)
+            : fieldType);
   }
 
   if (!storageType) {
@@ -816,18 +1071,26 @@ void CIRRecordLowering::lowerUnion() {
     return;
   }
 
+  unionStorageType = storageType;
   if (layoutSize < getSize(storageType))
     storageType = getByteArrayType(layoutSize);
   else
     appendPaddingBytes(layoutSize - getSize(storageType));
 
   // Set packed if we need it.
-  if (!layoutSize.isMultipleOf(getAlignment(storageType)))
+  const auto storageAlignment = layoutSize < getSize(packingStorageType)
+                                    ? CharUnits::One()
+                                    : getPackingAlignment(packingStorageType);
+  assert((astRecordLayout.getSize().isMultipleOf(storageAlignment) ||
+          !astRecordLayout.getDataSize().isMultipleOf(storageAlignment)) &&
+         "Union's standard layout and no_unique_address layout must agree on "
+         "packedness");
+  if (!astRecordLayout.getDataSize().isMultipleOf(storageAlignment))
     packed = true;
 }
 
 bool CIRRecordLowering::hasOwnStorage(const CXXRecordDecl *decl,
-                                      const CXXRecordDecl *query) {
+                                      const CXXRecordDecl *query) const {
   const ASTRecordLayout &declLayout = astContext.getASTRecordLayout(decl);
   if (declLayout.isPrimaryBaseVirtual() && declLayout.getPrimaryBase() == query)
     return false;
@@ -971,13 +1234,58 @@ void CIRRecordLowering::accumulateBases() {
     // Bases can be zero-sized even if not technically empty if they
     // contain only a trailing array member.
     const CXXRecordDecl *baseDecl = base.getType()->getAsCXXRecordDecl();
-    if (!baseDecl->isEmpty() &&
+    if (!isEmptyRecordForLayout(astContext, base.getType()) &&
         !astContext.getASTRecordLayout(baseDecl).getNonVirtualSize().isZero()) {
       members.push_back(MemberInfo(astRecordLayout.getBaseClassOffset(baseDecl),
                                    MemberInfo::InfoKind::Base,
                                    getStorageType(baseDecl), baseDecl));
     }
   }
+}
+
+CharUnits CIRRecordLowering::calculateTailClippingOffset(
+    bool isNonVirtualBaseType) const {
+  if (!cxxRecordDecl)
+    return astRecordLayout.getDataSize();
+
+  CharUnits scissorOffset = astRecordLayout.getNonVirtualSize();
+  // In the Itanium ABI, it's possible to place a vbase at a dsize that is
+  // smaller than the nvsize. Here we check to see if such a base is placed
+  // before the nvsize and set the scissor offset to that, instead of the
+  // nvsize.
+  if (!isNonVirtualBaseType && isOverlappingVBaseABI())
+    for (const auto &base : cxxRecordDecl->vbases()) {
+      const CXXRecordDecl *baseDecl = base.getType()->getAsCXXRecordDecl();
+      if (isEmptyRecordForLayout(astContext, base.getType()))
+        continue;
+      // If the vbase is a primary virtual base of some base, then it doesn't
+      // get its own storage location but instead lives inside of that base.
+      if (astContext.isNearlyEmpty(baseDecl) &&
+          !hasOwnStorage(cxxRecordDecl, baseDecl))
+        continue;
+      scissorOffset = std::min(scissorOffset,
+                               astRecordLayout.getVBaseClassOffset(baseDecl));
+    }
+
+  return scissorOffset;
+}
+
+// Verify accumulateBitfields computed the correct storage representations.
+void CIRRecordLowering::checkBitfieldClipping(bool isNonVirtualBaseType) const {
+#ifndef NDEBUG
+  auto scissorOffset = calculateTailClippingOffset(isNonVirtualBaseType);
+  auto tail = CharUnits::Zero();
+  for (const auto &m : members) {
+    // Only members with data could possibly overlap.
+    if (!m.data)
+      continue;
+
+    assert(m.offset >= tail && "Bitfield access unit is not clipped");
+    tail = m.offset + getSize(m.data);
+    assert((tail <= scissorOffset || m.offset >= scissorOffset) &&
+           "Bitfield straddles scissor offset");
+  }
+#endif
 }
 
 void CIRRecordLowering::accumulateVBases() {
@@ -1010,9 +1318,11 @@ void CIRRecordLowering::accumulateVPtrs() {
     members.push_back(MemberInfo(CharUnits::Zero(), MemberInfo::InfoKind::VFPtr,
                                  getVFPtrType()));
 
-  if (astRecordLayout.hasOwnVBPtr())
+  if (astRecordLayout.hasOwnVBPtr()) {
     cirGenTypes.getCGModule().errorNYI(recordDecl->getSourceRange(),
                                        "accumulateVPtrs: hasOwnVBPtr");
+    return;
+  }
 }
 
 mlir::Type CIRRecordLowering::getVFPtrType() {

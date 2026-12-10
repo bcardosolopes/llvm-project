@@ -1,4 +1,10 @@
-; RUN: mlir-translate --import-llvm %s -split-input-file | FileCheck %s
+; Without -pass-import an indirectbr's irr_loop and branch weights are
+; dropped, as upstream; the pass import keeps them.
+; RUN: mlir-translate --import-llvm %s -split-input-file \
+; RUN:   | FileCheck %s --implicit-check-not=irr_loop \
+; RUN:       --implicit-check-not=branch_weights
+; RUN: mlir-translate --import-llvm -pass-import %s -split-input-file \
+; RUN:   | FileCheck %s --check-prefix=PASS
 
 ; CHECK: llvm.func @basic(%[[arg0:.*]]: !llvm.ptr)
 define i32 @basic(ptr %dst) {
@@ -84,3 +90,24 @@ end:
   ; CHECK: }
   ret i32 %v
 }
+
+; // -----
+
+; The profile's branch weights and an irreducible loop header's weight on an
+; indirectbr.
+
+; CHECK-LABEL: llvm.func @weighted(
+; PASS-LABEL: llvm.func @weighted(
+define i32 @weighted(ptr %dst) {
+  ; CHECK: llvm.indirectbr %{{.*}} : !llvm.ptr, [
+  ; PASS: llvm.indirectbr %{{.*}} : !llvm.ptr, [
+  ; PASS: ] {branch_weights = array<i32: 3, 5>, irr_loop_header_weight = 7 : i64}
+  indirectbr ptr %dst, [label %bb1, label %bb2], !prof !0, !irr_loop !1
+bb1:
+  ret i32 0
+bb2:
+  ret i32 1
+}
+
+!0 = !{!"branch_weights", i32 3, i32 5}
+!1 = !{!"loop_header_weight", i64 7}

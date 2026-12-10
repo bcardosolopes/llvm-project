@@ -1,0 +1,283 @@
+// RUN: cir-opt -cir-flat-cfg-cleanup %s -o - | FileCheck %s
+
+// cir-flat-cfg-cleanup removes the blocks flattening leaves in flat ClangIR,
+// the ones LLVM's SimplifyCFG would otherwise remove after the conversion.
+
+!s32i = !cir.int<s, 32>
+#true = #cir.bool<true> : !cir.bool
+
+module {
+  cir.func private @__gxx_personality_v0(...) -> !s32i
+  cir.func private @f()
+  cir.func private @g()
+  cir.func private @use(!s32i)
+
+  // A scope's body and its continuation each have one predecessor that
+  // branches to them: they join it.
+  cir.func @chain() {
+    cir.call @f() : () -> ()
+    cir.br ^bb1
+  ^bb1:
+    cir.call @g() : () -> ()
+    cir.br ^bb2
+  ^bb2:
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @chain()
+  // CHECK-NEXT:    cir.call @f()
+  // CHECK-NEXT:    cir.call @g()
+  // CHECK-NEXT:    cir.return
+  // CHECK-NEXT:  }
+
+  // The joined block's arguments become the values the branch passed.
+  cir.func @arguments(%arg0: !s32i) {
+    cir.br ^bb1(%arg0 : !s32i)
+  ^bb1(%0: !s32i):
+    cir.call @use(%0) : (!s32i) -> ()
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @arguments(
+  // CHECK-NEXT:    cir.call @use(%arg0)
+  // CHECK-NEXT:    cir.return
+
+  // A nested construct's continuation that only branches on to the
+  // enclosing one is bypassed; the shared continuation stays.
+  cir.func @forwarder(%arg0: !cir.bool, %arg1: !cir.bool) {
+    cir.brcond %arg0 ^bb1, ^bb4
+  ^bb1:
+    cir.call @f() : () -> ()
+    cir.brcond %arg1 ^bb2, ^bb3
+  ^bb2:
+    cir.return
+  ^bb3:
+    cir.br ^bb4
+  ^bb4:
+    cir.call @g() : () -> ()
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @forwarder(
+  // CHECK-NEXT:    cir.brcond %arg0 ^bb1, ^[[JOIN:bb[0-9]+]]
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    cir.call @f()
+  // CHECK-NEXT:    cir.brcond %arg1 ^bb2, ^[[JOIN]]
+  // CHECK-NEXT:  ^bb2:
+  // CHECK-NEXT:    cir.return
+  // CHECK-NEXT:  ^[[JOIN]]:
+  // CHECK-NEXT:    cir.call @g()
+  // CHECK-NEXT:    cir.return
+  // CHECK-NEXT:  }
+
+  // A block with arguments takes one set of values per predecessor, so a
+  // terminator may reach it only once: the first forwarder goes, the second
+  // stays.
+  cir.func @one_edge_per_terminator(%arg0: !cir.bool, %arg1: !s32i,
+                                    %arg2: !s32i) {
+    cir.brcond %arg0 ^bb1, ^bb2
+  ^bb1:
+    cir.br ^bb3(%arg1 : !s32i)
+  ^bb2:
+    cir.br ^bb3(%arg2 : !s32i)
+  ^bb3(%0: !s32i):
+    cir.call @use(%0) : (!s32i) -> ()
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @one_edge_per_terminator(
+  // CHECK-NEXT:    cir.brcond %arg0 ^[[USE:bb[0-9]+]](%arg1 : !s32i), ^[[FWD:bb[0-9]+]]
+  // CHECK-NEXT:  ^[[FWD]]:
+  // CHECK-NEXT:    cir.br ^[[USE]](%arg2 : !s32i)
+  // CHECK-NEXT:  ^[[USE]](%[[V:.*]]: !s32i):
+  // CHECK-NEXT:    cir.call @use(%[[V]])
+
+  // A switch's edges are bypassed too.
+  cir.func @switch_edge(%arg0: !s32i) {
+    cir.switch.flat %arg0 : !s32i, ^bb1 [
+      1: ^bb2
+    ]
+  ^bb1:
+    cir.br ^bb3
+  ^bb2:
+    cir.call @f() : () -> ()
+    cir.br ^bb3
+  ^bb3:
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @switch_edge(
+  // CHECK-NEXT:    cir.switch.flat %arg0 : !s32i, ^[[RET:bb[0-9]+]] [
+  // CHECK-NEXT:      1: ^[[CALL:bb[0-9]+]]
+  // CHECK-NEXT:    ]
+  // CHECK-NEXT:  ^[[CALL]]:
+  // CHECK-NEXT:    cir.call @f()
+  // CHECK-NEXT:    cir.br ^[[RET]]
+  // CHECK-NEXT:  ^[[RET]]:
+  // CHECK-NEXT:    cir.return
+
+  // `do { f(); } while (0)`: the branch on the constant goes, with the loop
+  // hint, the loop and the blocks it leaves.
+  cir.func @do_while_zero() {
+    %0 = cir.const #cir.int<0> : !s32i
+    cir.br ^bb1
+  ^bb1:
+    cir.call @f() : () -> ()
+    cir.br ^bb2
+  ^bb2:
+    %1 = cir.cast int_to_bool %0 : !s32i -> !cir.bool
+    cir.brcond %1 ^bb1, ^bb3 {loopHint = {mustprogress = true}}
+  ^bb3:
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @do_while_zero()
+  // CHECK-NEXT:    cir.const #cir.int<0>
+  // CHECK-NEXT:    cir.call @f()
+  // CHECK-NEXT:    cir.cast int_to_bool
+  // CHECK-NEXT:    cir.return
+  // CHECK-NEXT:  }
+
+  // A branch on a constant true that stays a back edge keeps its loop hint;
+  // the exit no edge reaches goes.
+  cir.func @forever() {
+    cir.br ^bb1
+  ^bb1:
+    cir.call @f() : () -> ()
+    %0 = cir.const #true
+    cir.brcond %0 ^bb1, ^bb2 {loopHint = {mustprogress = true}}
+  ^bb2:
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @forever()
+  // CHECK-NEXT:    cir.br ^bb1
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    cir.call @f()
+  // CHECK-NEXT:    cir.const #true
+  // CHECK-NEXT:    cir.br ^bb1 {loopHint = {mustprogress = true}}
+  // CHECK-NEXT:  }
+
+  // A branch with a loop hint stays where it is.
+  cir.func @hinted_branch() {
+    cir.br ^bb1 {loopHint = {mustprogress = true}}
+  ^bb1:
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @hinted_branch()
+  // CHECK-NEXT:    cir.br ^bb1 {loopHint = {mustprogress = true}}
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    cir.return
+
+  // A block holding a label may have its address taken: it neither moves
+  // nor goes, even when no edge reaches it.
+  cir.func @labels() {
+    cir.br ^bb1
+  ^bb1:
+    cir.label "L"
+    cir.return
+  ^bb2:
+    cir.label "M"
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @labels()
+  // CHECK-NEXT:    cir.br ^bb1
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    cir.label "L"
+  // CHECK-NEXT:    cir.return
+  // CHECK-NEXT:  ^bb2:
+  // CHECK-NEXT:    cir.label "M"
+
+  // A block no edge reaches goes.
+  cir.func @unreachable() {
+    cir.return
+  ^bb1:
+    cir.call @f() : () -> ()
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @unreachable()
+  // CHECK-NEXT:    cir.return
+  // CHECK-NEXT:  }
+
+  // The edges of a cir.try_call stay; the blocks behind them may still join.
+  cir.func @try_call_edges() personality(@__gxx_personality_v0) {
+    cir.try_call @f() ^bb1, ^bb2 : () -> ()
+  ^bb1:
+    cir.br ^bb3
+  ^bb2:
+    %e, %t = cir.eh.inflight_exception cleanup
+    cir.resume.flat %e, %t
+  ^bb3:
+    cir.call @g() : () -> ()
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @try_call_edges()
+  // CHECK-NEXT:    cir.try_call @f() ^bb1, ^bb2
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    cir.call @g()
+  // CHECK-NEXT:    cir.return
+  // CHECK-NEXT:  ^bb2:
+  // CHECK-NEXT:    cir.eh.inflight_exception cleanup
+  // CHECK-NEXT:    cir.resume.flat
+
+  // The blocks the entry block does not reach do not obey dominance: here
+  // ^bb1 defines a value that the label block's successor uses. A label block
+  // among them may be entered through its address, so they all stay.
+  cir.func @dead_label_region(%arg0: !cir.bool) -> !s32i {
+    %0 = cir.const #cir.int<0> : !s32i
+    cir.br ^bb4
+  ^bb1:
+    %1 = cir.const #cir.int<1> : !s32i
+    cir.br ^bb2
+  ^bb2:
+    cir.label "A"
+    cir.brcond %arg0 ^bb3, ^bb4
+  ^bb3:
+    cir.call @use(%1) : (!s32i) -> ()
+    cir.br ^bb2
+  ^bb4:
+    cir.return %0 : !s32i
+  }
+  // CHECK-LABEL: cir.func @dead_label_region(
+  // CHECK:         cir.br ^bb4
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    %[[ONE:.*]] = cir.const #cir.int<1>
+  // CHECK-NEXT:    cir.br ^bb2
+  // CHECK-NEXT:  ^bb2:
+  // CHECK-NEXT:    cir.label "A"
+  // CHECK:       ^bb3:
+  // CHECK-NEXT:    cir.call @use(%[[ONE]])
+  // CHECK-NEXT:    cir.br ^bb2
+  // CHECK-NEXT:  ^bb4:
+  // CHECK-NEXT:    cir.return
+
+  // A block that only branches back to a loop header stays, as in LLVM's
+  // SimplifyCFG: bypassing it would give the loop two latches.
+  cir.func @loop_latch(%arg0: !cir.bool, %arg1: !cir.bool) {
+    cir.br ^bb1
+  ^bb1:
+    cir.brcond %arg0 ^bb2, ^bb5
+  ^bb2:
+    cir.brcond %arg1 ^bb3, ^bb4
+  ^bb3:
+    cir.call @f() : () -> ()
+    cir.br ^bb4
+  ^bb4:
+    cir.br ^bb1
+  ^bb5:
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @loop_latch(
+  // CHECK:         cir.brcond %arg1 ^bb3, ^[[LATCH:bb[0-9]+]]
+  // CHECK:         cir.call @f()
+  // CHECK-NEXT:    cir.br ^[[LATCH]]
+  // CHECK-NEXT:  ^[[LATCH]]:
+  // CHECK-NEXT:    cir.br ^bb1
+
+  // A function GotoSolver has not seen yet is left as it is.
+  cir.func @unresolved_goto() {
+    cir.br ^bb1
+  ^bb1:
+    cir.goto "L"
+  ^bb2:
+    cir.label "L"
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @unresolved_goto()
+  // CHECK-NEXT:    cir.br ^bb1
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    cir.goto "L"
+}

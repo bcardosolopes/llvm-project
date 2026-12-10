@@ -11,3 +11,55 @@ module {
   }
 }
 
+// -----
+
+!s32i = !cir.int<s, 32>
+
+module {
+  cir.global "private" external @"ns::glob" : !s32i
+
+  cir.func @ok_scoped_get_global() {
+    // Keep this quoted `::` symbol path valid under verifier fast-path changes.
+    %0 = cir.get_global @"ns::glob" : !cir.ptr<!s32i>
+    cir.return
+  }
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+
+module {
+  cir.global external @plain = #cir.int<0> : !s32i
+  cir.func @tls_init_without_thread_local() {
+    // expected-error@+1 {{tls_init needs a thread_local access}}
+    %0 = cir.get_global tls_init @plain : !cir.ptr<!s32i>
+    cir.return
+  }
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+
+module {
+  cir.func private @callee()
+  cir.func @tls_init_on_function() {
+    // expected-error@+1 {{tls_init needs a thread_local access}}
+    %0 = cir.get_global tls_init @callee : !cir.ptr<!cir.func<()>>
+    cir.return
+  }
+}
+
+// -----
+
+!s32i = !cir.int<s, 32>
+
+module {
+  cir.func private @callee()
+  cir.func @tls_init_thread_local_on_function() {
+    // expected-error@+1 {{thread local access is not valid for function symbol}}
+    %0 = cir.get_global thread_local tls_init @callee : !cir.ptr<!cir.func<()>>
+    cir.return
+  }
+}

@@ -1,0 +1,39 @@
+// RUN: cir-opt %s -cir-call-conv-lowering -o - \
+// RUN:   | cir-translate --cir-to-llvmir -o %t.ll
+// RUN: opt -passes=verify -disable-output %t.ll
+// RUN: FileCheck %s < %t.ll
+
+// An over-aligned record larger than 64 bytes on armv7 goes `byval` at
+// 4-byte alignment, and the prolog copies it to a local of its own
+// (IndirectRealign). With no local taking that over, each use copies from
+// the realigned local, which nothing writes after the prolog: the two
+// stores into members of `this`, and the call, which gets a copy of its own.
+
+!s32i = !cir.int<s, 32>
+!rec_B80 = !cir.record<struct "B80" {!cir.array<!s32i x 20>}>
+!rec_HB = !cir.record<struct "HB" {!rec_B80, !rec_B80}>
+module attributes {cir.triple = "armv7-unknown-linux-android29",
+                   cir.record_layout = {B80 = array<i64: 640, 128, 32, 2, 0>},
+                   dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
+  cir.func private @sinkB(!rec_B80)
+
+  // CHECK-LABEL: define ptr @hb(ptr {{.*}}%0, ptr noundef byval(%struct.B80) align 4 %1)
+  // CHECK-NEXT: %[[R:[0-9]+]] = alloca %struct.B80
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i{{32|64}}(ptr align {{[0-9]+}} %[[R]], ptr align 4 %1, i{{32|64}} 80, i1 false)
+  // CHECK-NOT: load %struct.B80
+  // CHECK: %[[A:.*]] = getelementptr inbounds nuw %struct.HB, ptr %0, i32 0, i32 0
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i{{32|64}}(ptr align 16 %[[A]], ptr align {{[0-9]+}} %[[R]], i{{32|64}} 80, i1 false)
+  // CHECK: %[[B:.*]] = getelementptr inbounds nuw %struct.HB, ptr %0, i32 0, i32 1
+  // CHECK-NEXT: call void @llvm.memcpy.p0.p0.i{{32|64}}(ptr align 16 %[[B]], ptr align {{[0-9]+}} %[[R]], i{{32|64}} 80, i1 false)
+  // CHECK: call void @llvm.memcpy.p0.p0.i{{32|64}}(ptr align {{[0-9]+}} %[[C:[0-9]+]], ptr align {{[0-9]+}} %[[R]], i{{32|64}} 80, i1 false)
+  // CHECK-NEXT: call void @sinkB(ptr noundef byval(%struct.B80) align {{[0-9]+}} %[[C]])
+  // CHECK-NOT: load %struct.B80
+  cir.func @hb(%arg0: !cir.ptr<!rec_HB>, %arg1: !rec_B80) -> !cir.ptr<!rec_HB> {
+    %0 = cir.get_member %arg0[0] {name = "a"} : !cir.ptr<!rec_HB> -> !cir.ptr<!rec_B80>
+    cir.store align(16) %arg1, %0 : !rec_B80, !cir.ptr<!rec_B80>
+    %1 = cir.get_member %arg0[1] {name = "b"} : !cir.ptr<!rec_HB> -> !cir.ptr<!rec_B80>
+    cir.store align(16) %arg1, %1 : !rec_B80, !cir.ptr<!rec_B80>
+    cir.call @sinkB(%arg1) : (!rec_B80) -> ()
+    cir.return %arg0 : !cir.ptr<!rec_HB>
+  }
+}

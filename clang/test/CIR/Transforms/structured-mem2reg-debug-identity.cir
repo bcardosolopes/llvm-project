@@ -1,0 +1,57 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg))' -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: sed -e '/cir.debug/d' -e '/#cir.poison/d' %t.g.cir > %t.g.stripped
+// RUN: sed -e '/cir.debug/d' %s \
+// RUN:   | cir-opt -pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg))' -o %t.n.cir
+// RUN: diff %t.g.stripped %t.n.cir
+//
+// cir-structured-mem2reg makes the same code with and without debug ops
+// (-g): its decisions skip debug users, and a debug value of the slot's own
+// address takes poison at the start of the function, not where it was, so
+// that no new op lands among the code.
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func private @use(!s32i)
+
+  // CHECK-LABEL: cir.func @branch_store_never_read(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.debug.value %{{.*}} {varInfo = "v"} : !s32i
+  cir.func @branch_store_never_read(%arg0: !cir.bool, %arg1: !s32i) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["v"] {alignment = 4 : i64}
+    cir.debug.declare %0 {varInfo = "v"} : !cir.ptr<!s32i>
+    cir.if %arg0 {
+      %1 = cir.const #cir.int<1> : !s32i
+      cir.store %1, %0 : !s32i, !cir.ptr<!s32i>
+    }
+    cir.call @use(%arg1) : (!s32i) -> ()
+    cir.return
+  }
+
+  // CHECK-LABEL: cir.func @read_after_branch(
+  // CHECK-NOT:     cir.alloca
+  cir.func @read_after_branch(%arg0: !cir.bool, %arg1: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["v"] {alignment = 4 : i64}
+    cir.debug.declare %0 {varInfo = "v"} : !cir.ptr<!s32i>
+    cir.if %arg0 {
+      cir.store %arg1, %0 : !s32i, !cir.ptr<!s32i>
+    }
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  }
+
+  // The poison of a variable that held the slot's address goes first.
+  // CHECK-LABEL: cir.func @address_variable(
+  // CHECK-NEXT:    %[[P:.*]] = cir.const #cir.poison : !cir.ptr<!s32i>
+  // CHECK-NEXT:    cir.call @use(%arg0)
+  // CHECK-NEXT:    cir.debug.value %[[P]] {varInfo = "p"} : !cir.ptr<!s32i>
+  // CHECK-NEXT:    cir.return %arg0 : !s32i
+  cir.func @address_variable(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["v"] {alignment = 4 : i64}
+    cir.call @use(%arg0) : (!s32i) -> ()
+    cir.debug.value %0 {varInfo = "p"} : !cir.ptr<!s32i>
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  }
+}

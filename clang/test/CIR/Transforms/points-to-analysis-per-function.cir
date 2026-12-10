@@ -1,0 +1,94 @@
+// The PerFunction knob solves every function on its own. For one function the
+// answers must be those of a module holding only that function: the whole
+// incubator fixture, rerun with the knob on, still checks out remark for
+// remark (its functions reuse local names, so the escape set's cross-function
+// members never showed in it).
+//
+// RUN: sed 's/^module {/module attributes {cir.opt_knobs = {"cir-points-to-analysis" = {PerFunction = 1 : i64}}} {/' \
+// RUN:   %S/../IncubatorTests/Transforms/points-to-analysis.cir \
+// RUN:   | cir-opt --cir-points-to-diagnostics --verify-diagnostics -o /dev/null
+//
+// RUN: cir-opt --cir-points-to-diagnostics --verify-diagnostics \
+// RUN:   -split-input-file %s -o /dev/null
+//
+// cir-move-opt streams under the knob, one function's analyses at a time; its
+// IR-level fixtures must transform exactly as before.
+// RUN: sed 's/^module {/module attributes {cir.opt_knobs = {"cir-points-to-analysis" = {PerFunction = 1 : i64}}} {/' \
+// RUN:   %S/move-opt-ast-attr-dependency.cir \
+// RUN:   | cir-opt --cir-move-opt='copy-to-move=true' -cir-move-opt-require-equivalence=false -o - \
+// RUN:   | FileCheck %S/move-opt-ast-attr-dependency.cir
+
+!s32i = !cir.int<s, 32>
+
+// What the knob drops. In one shared solve, a load through an unknown pointer
+// receives the escaped objects of every function, so @reads sees @escapes'
+// local...
+module {
+  cir.func dso_local @reads(%arg0: !cir.ptr<!cir.ptr<!s32i>>) {
+    %0 = cir.load align(8) %arg0 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i> // expected-remark {{load { :unknown: }}}
+    %1 = cir.const #cir.int<1> : !s32i
+    cir.store align(4) %1, %0 : !s32i, !cir.ptr<!s32i> // expected-remark {{store { :unknown:, escaper }}}
+    cir.return
+  }
+  cir.func private @sink(!cir.ptr<!s32i>)
+  cir.func dso_local @escapes() {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["escaper"] {alignment = 4 : i64}
+    cir.call @sink(%0) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+}
+
+// -----
+
+// ...and solved per function it does not: the answer @reads gets in any TU
+// that does not also hold @escapes.
+!s32i = !cir.int<s, 32>
+module attributes {cir.opt_knobs = {"cir-points-to-analysis" = {PerFunction = 1 : i64}}} {
+  cir.func dso_local @reads(%arg0: !cir.ptr<!cir.ptr<!s32i>>) {
+    %0 = cir.load align(8) %arg0 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i> // expected-remark {{load { :unknown: }}}
+    %1 = cir.const #cir.int<1> : !s32i
+    cir.store align(4) %1, %0 : !s32i, !cir.ptr<!s32i> // expected-remark {{store {  }}}
+    cir.return
+  }
+  cir.func private @sink(!cir.ptr<!s32i>)
+  cir.func dso_local @escapes() {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["escaper"] {alignment = 4 : i64}
+    cir.call @sink(%0) : (!cir.ptr<!s32i>) -> ()
+    cir.return
+  }
+}
+
+// -----
+
+// The solver budget is per function under the knob. Two seeds each give a
+// budget of 8 work units: @busy spends more than that on its first pop and is
+// given up on, so it reports no evidence at all; @quiet stays within it and
+// keeps its answers. In a shared solve the same overrun would have cost both.
+!s32i = !cir.int<s, 32>
+module attributes {cir.opt_knobs = {"cir-points-to-analysis" = {PerFunction = 1 : i64, MinSolverWork = 0 : i64, SolverWorkPerValue = 4 : i64}}} {
+  cir.func dso_local @busy() {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["obj"] {alignment = 4 : i64}
+    %1 = cir.alloca !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, ["ptr"] {alignment = 8 : i64}
+    cir.store align(8) %0, %1 : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>> // expected-remark {{store {  }}}
+    %2 = cir.load align(8) %1 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i> // expected-remark {{load {  }}}
+    %3 = cir.load align(8) %1 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i> // expected-remark {{load {  }}}
+    %4 = cir.load align(8) %1 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i> // expected-remark {{load {  }}}
+    %5 = cir.load align(8) %1 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i> // expected-remark {{load {  }}}
+    %6 = cir.load align(8) %1 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i> // expected-remark {{load {  }}}
+    %7 = cir.load align(8) %1 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i> // expected-remark {{load {  }}}
+    %8 = cir.load align(8) %1 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i> // expected-remark {{load {  }}}
+    %9 = cir.load align(8) %1 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i> // expected-remark {{load {  }}}
+    %10 = cir.const #cir.int<1> : !s32i
+    cir.store align(4) %10, %2 : !s32i, !cir.ptr<!s32i> // expected-remark {{store {  }}}
+    cir.return
+  }
+  cir.func dso_local @quiet() {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["obj"] {alignment = 4 : i64}
+    %1 = cir.alloca !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>>, ["ptr"] {alignment = 8 : i64}
+    cir.store align(8) %0, %1 : !cir.ptr<!s32i>, !cir.ptr<!cir.ptr<!s32i>> // expected-remark {{store { ptr }}}
+    %2 = cir.load align(8) %1 : !cir.ptr<!cir.ptr<!s32i>>, !cir.ptr<!s32i> // expected-remark {{load { ptr }}}
+    %3 = cir.const #cir.int<1> : !s32i
+    cir.store align(4) %3, %2 : !s32i, !cir.ptr<!s32i> // expected-remark {{store { obj }}}
+    cir.return
+  }
+}

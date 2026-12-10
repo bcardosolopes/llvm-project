@@ -1,0 +1,130 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-dead-slots))' --verify-each -o - | FileCheck %s
+//
+// cir-dead-slots erases a slot that nothing reads whatever debug information
+// it has. The variables the slot describes, recorded on it
+// (`cir.debug_local`) or declared on it (`cir.debug.declare`), get the value
+// of each store with a `cir.debug.value` after it, as mem2reg gives them when
+// it promotes a slot, and poison after a write that is not a store of the
+// whole slot.
+
+!s8i = !cir.int<s, 8>
+!s32i = !cir.int<s, 32>
+!u64i = !cir.int<u, 64>
+!void = !cir.void
+!rec_L = !cir.record<struct "L" {!cir.ptr<!void>}>
+!rec_P = !cir.record<struct "P" {!s32i, !s32i}>
+!rec_E = !cir.record<struct "E" padded {!s8i}>
+#file = #llvm.di_file<"t.cpp" in "">
+#cu = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_C_plus_plus_14, file = #file, isOptimized = true, emissionKind = Full>
+#sp = #llvm.di_subprogram<id = distinct[1]<>, compileUnit = #cu, scope = #file, name = "f", file = #file, line = 1, scopeLine = 1, subprogramFlags = Definition>
+#int = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "int", sizeInBits = 32, encoding = DW_ATE_signed>
+#L = #llvm.di_composite_type<tag = DW_TAG_structure_type, name = "L", file = #file, line = 1, sizeInBits = 64>
+#P = #llvm.di_composite_type<tag = DW_TAG_structure_type, name = "P", file = #file, line = 1, sizeInBits = 64>
+#loc_var = #llvm.di_local_variable<scope = #sp, name = "loc", file = #file, line = 1, arg = 1, type = #L>
+#p_var = #llvm.di_local_variable<scope = #sp, name = "p", file = #file, line = 2, type = #P>
+#n_var = #llvm.di_local_variable<scope = #sp, name = "n", file = #file, line = 3, type = #int>
+module {
+  // A parameter stored into the slot through a bitcast, as CallConvLowering's
+  // prolog does: the variable recorded on the slot gets the parameter. The
+  // same variable recorded and declared is described once.
+  // CHECK-LABEL: cir.func @recorded(
+  // CHECK-NOT:     cir.alloca
+  // CHECK-NOT:     cir.store
+  // CHECK:         cir.debug.value %arg0 {varInfo = #di_local_variable} : !cir.ptr<!void>
+  // CHECK-NOT:     cir.debug
+  // CHECK:         cir.return
+  cir.func @recorded(%arg0: !cir.ptr<!void>) {
+    %0 = cir.alloca !rec_L, !cir.ptr<!rec_L>, [""] {alignment = 8 : i64, cir.debug_local = #loc_var, cir.debug_local_loc = loc("t.cpp":1:10)}
+    cir.debug.declare %0 {varInfo = #loc_var} : !cir.ptr<!rec_L>
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_L> -> !cir.ptr<!cir.ptr<!void>>
+    cir.store align(8) %arg0, %1 : !cir.ptr<!void>, !cir.ptr<!cir.ptr<!void>>
+    cir.return
+  }
+
+  // A declaration with an empty expression is the recorded variable with
+  // none: described once.
+  // CHECK-LABEL: cir.func @empty_expression(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.debug.value %arg0 {varInfo = #di_local_variable} : !cir.ptr<!void>
+  // CHECK-NOT:     cir.debug
+  // CHECK:         cir.return
+  cir.func @empty_expression(%arg0: !cir.ptr<!void>) {
+    %0 = cir.alloca !rec_L, !cir.ptr<!rec_L>, [""] {alignment = 8 : i64, cir.debug_local = #loc_var, cir.debug_local_loc = loc("t.cpp":1:10)}
+    cir.debug.declare %0 {locationExpr = #llvm.di_expression<>, varInfo = #loc_var} : !cir.ptr<!rec_L>
+    %1 = cir.cast bitcast %0 : !cir.ptr<!rec_L> -> !cir.ptr<!cir.ptr<!void>>
+    cir.store align(8) %arg0, %1 : !cir.ptr<!void>, !cir.ptr<!cir.ptr<!void>>
+    cir.return
+  }
+
+  // A source variable written member by member: no store writes the whole
+  // slot, so each gets poison.
+  // CHECK-LABEL: cir.func @members(
+  // CHECK:         %[[POISON:.*]] = cir.const #cir.poison : !rec_P
+  // CHECK-NOT:     cir.alloca
+  // CHECK-NOT:     cir.store
+  // CHECK:         cir.debug.value %[[POISON]] {varInfo = #di_local_variable1} : !rec_P
+  // CHECK-NEXT:    cir.debug.value %[[POISON]] {varInfo = #di_local_variable1} : !rec_P
+  // CHECK-NEXT:    cir.return
+  cir.func @members(%arg0: !s32i, %arg1: !s32i) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init] {alignment = 4 : i64}
+    cir.debug.declare %0 {varInfo = #p_var} : !cir.ptr<!rec_P>
+    %1 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %arg0, %1 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.get_member %0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %arg1, %2 : !s32i, !cir.ptr<!s32i>
+    cir.return
+  }
+
+  // A whole store gives the variable its value, a copy gives it poison, and a
+  // lifetime marker gives it nothing.
+  // CHECK-LABEL: cir.func @stores(
+  // CHECK:         %[[POISON:.*]] = cir.const #cir.poison : !s32i
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.debug.value %arg0 {varInfo = #di_local_variable2} : !s32i
+  // CHECK-NEXT:    cir.debug.value %[[POISON]] {varInfo = #di_local_variable2} : !s32i
+  // CHECK-NEXT:    cir.return
+  cir.func @stores(%arg0: !s32i, %arg1: !cir.ptr<!s32i>) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["n", init] {alignment = 4 : i64}
+    cir.debug.declare %0 {varInfo = #n_var} : !cir.ptr<!s32i>
+    cir.lifetime.start %0 : !cir.ptr<!s32i>
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    cir.copy %arg1 to %0 : !cir.ptr<!s32i>
+    cir.lifetime.end %0 : !cir.ptr<!s32i>
+    cir.return
+  }
+
+  // A value of a variable that is the slot's address gets poison; a
+  // declaration on a member's address gets poison after each write.
+  // CHECK-LABEL: cir.func @addresses(
+  // CHECK-DAG:     %[[PP:.*]] = cir.const #cir.poison : !cir.ptr<!s32i>
+  // CHECK-DAG:     %[[PR:.*]] = cir.const #cir.poison : !rec_P
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.debug.value %[[PP]] {varInfo = #di_local_variable2} : !cir.ptr<!s32i>
+  // CHECK:         cir.debug.value %[[PR]] {varInfo = #di_local_variable1} : !rec_P
+  // CHECK-NEXT:    cir.return
+  cir.func @addresses(%arg0: !s32i) {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init] {alignment = 4 : i64}
+    %1 = cir.get_member %0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.debug.value %1 {varInfo = #n_var} : !cir.ptr<!s32i>
+    cir.debug.declare %1 {varInfo = #p_var} : !cir.ptr<!s32i>
+    %2 = cir.cast bitcast %0 : !cir.ptr<!rec_P> -> !cir.ptr<!u64i>
+    %3 = cir.const #cir.int<0> : !u64i
+    cir.store %3, %2 : !u64i, !cir.ptr<!u64i>
+    cir.return
+  }
+
+  // An empty record CallConvLowering passes as an i64 is stored truncated:
+  // the variable gets the truncated value.
+  // CHECK-LABEL: cir.func @empty(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         %[[T:.*]] = cir.cast integral %arg0 : !u64i -> !s8i
+  // CHECK-NEXT:    cir.debug.value %[[T]] {varInfo = #di_local_variable2} : !s8i
+  // CHECK-NEXT:    cir.return
+  cir.func @empty(%arg0: !u64i) {
+    %0 = cir.alloca !rec_E, !cir.ptr<!rec_E>, [""] {alignment = 1 : i64, cir.debug_local = #n_var, cir.debug_local_loc = loc("t.cpp":3:1)}
+    %1 = cir.cast integral %arg0 : !u64i -> !s8i
+    %2 = cir.cast bitcast %0 : !cir.ptr<!rec_E> -> !cir.ptr<!s8i>
+    cir.store %1, %2 : !s8i, !cir.ptr<!s8i>
+    cir.return
+  }
+}

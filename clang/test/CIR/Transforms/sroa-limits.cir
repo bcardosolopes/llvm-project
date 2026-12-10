@@ -1,0 +1,69 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-sroa))' -o - | FileCheck %s
+//
+// cir-sroa limits: the number of pieces a whole-slot use splits into, debug
+// descriptions of whole members and of computed locations, and markers on
+// one member.
+
+!s32i = !cir.int<s, 32>
+!rec_P = !cir.record<struct "P" {!s32i, !s32i}>
+!rec_W = !cir.record<struct "W" {!s32i}>
+!rec_T = !cir.record<struct "T" {!cir.array<!cir.array<!s32i x 16> x 16>}>
+module {
+  // A whole copy of a slot that would split into more than 16 pieces keeps
+  // it whole: nested arrays are split level by level.
+  // CHECK-LABEL: cir.func @big_copy(
+  // CHECK-NEXT:    cir.alloca !rec_T
+  cir.func @big_copy(%d: !cir.ptr<!rec_T>, %s: !cir.ptr<!rec_T>, %i: !s32i) {
+    %0 = cir.alloca !rec_T, !cir.ptr<!rec_T>, ["a"] {alignment = 4 : i64}
+    cir.copy %s to %0 : !cir.ptr<!rec_T>
+    cir.copy %0 to %d : !cir.ptr<!rec_T>
+    cir.return
+  }
+  // A member that is the whole variable keeps its description: no fragment,
+  // which would cover the whole variable.
+  // CHECK-LABEL: cir.func @one_member(
+  // CHECK-NEXT:    cir.alloca !s32i, !cir.ptr<!s32i>, ["w.v"] {alignment = 4 : i64, cir.debug_local = #di_basic_type}
+  // CHECK-NEXT:    %[[V:.*]] = cir.alloca !s32i, !cir.ptr<!s32i>, ["v.v"]
+  // CHECK-NEXT:    cir.debug.declare %[[V]] {varInfo = "v"} : !cir.ptr<!s32i>
+  cir.func @one_member(%k: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_W, !cir.ptr<!rec_W>, ["w"] {alignment = 4 : i64, cir.debug_local = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "int", sizeInBits = 32, encoding = DW_ATE_signed>}
+    %1 = cir.alloca !rec_W, !cir.ptr<!rec_W>, ["v"] {alignment = 4 : i64}
+    cir.debug.declare %1 {varInfo = "v"} : !cir.ptr<!rec_W>
+    %2 = cir.get_member %0[0] {name = "v"} : !cir.ptr<!rec_W> -> !cir.ptr<!s32i>
+    cir.store %k, %2 : !s32i, !cir.ptr<!s32i>
+    %3 = cir.get_member %1[0] {name = "v"} : !cir.ptr<!rec_W> -> !cir.ptr<!s32i>
+    cir.store %k, %3 : !s32i, !cir.ptr<!s32i>
+    %4 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    %5 = cir.load %3 : !cir.ptr<!s32i>, !s32i
+    %6 = cir.binop(add, %4, %5) : !s32i
+    cir.return %6 : !s32i
+  }
+  // A variable whose expression computes a location is optimized out when
+  // its slot splits.
+  // CHECK-LABEL: cir.func @offset_expr(
+  // CHECK-NEXT:    cir.alloca !s32i, !cir.ptr<!s32i>, ["b.y"]
+  // CHECK-NOT:     cir.debug.declare
+  // CHECK:         cir.return
+  cir.func @offset_expr(%k: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["b"] {alignment = 4 : i64}
+    cir.debug.declare %0 {locationExpr = #llvm.di_expression<[DW_OP_plus_uconst(4)]>, varInfo = "b"} : !cir.ptr<!rec_P>
+    %1 = cir.get_member %0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %k, %1 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    cir.return %2 : !s32i
+  }
+  // A marker on one member's address goes with the slot; it does not mark
+  // the other members.
+  // CHECK-LABEL: cir.func @member_marker(
+  // CHECK-NOT:     cir.lifetime.end
+  // CHECK:         cir.return
+  cir.func @member_marker(%k: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p"] {alignment = 4 : i64}
+    %1 = cir.get_member %0[0] {name = "x"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %k, %1 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.get_member %0[1] {name = "y"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.lifetime.end %2 : !cir.ptr<!s32i>
+    %3 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    cir.return %3 : !s32i
+  }
+}

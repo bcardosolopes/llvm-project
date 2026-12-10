@@ -9,6 +9,7 @@
 #include "DebugTranslation.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/FileSystem.h"
@@ -17,6 +18,43 @@
 using namespace mlir;
 using namespace mlir::LLVM;
 using namespace mlir::LLVM::detail;
+
+namespace {
+constexpr StringLiteral kDILocationAtomGroupKey = "llvm.di_atom_group";
+constexpr StringLiteral kDILocationAtomRankKey = "llvm.di_atom_rank";
+
+static std::pair<uint64_t, uint8_t>
+extractSourceAtomMetadata(DictionaryAttr dict) {
+  uint64_t atomGroup = 0;
+  uint8_t atomRank = 0;
+
+  if (auto atomGroupAttr = dict.getAs<IntegerAttr>(kDILocationAtomGroupKey)) {
+    APInt value = atomGroupAttr.getValue();
+    if (value.isNonNegative())
+      atomGroup = value.getZExtValue();
+  }
+
+  if (auto atomRankAttr = dict.getAs<IntegerAttr>(kDILocationAtomRankKey)) {
+    APInt value = atomRankAttr.getValue();
+    if (value.isNonNegative() && value.ule(7))
+      atomRank = static_cast<uint8_t>(value.getZExtValue());
+  }
+
+  return {atomGroup, atomRank};
+}
+
+static llvm::DILocation *applySourceAtomMetadata(llvm::LLVMContext &llvmCtx,
+                                                 llvm::DILocation *loc,
+                                                 uint64_t atomGroup,
+                                                 uint8_t atomRank) {
+  if (!loc || (!atomGroup && !atomRank))
+    return loc;
+
+  return llvm::DILocation::get(llvmCtx, loc->getLine(), loc->getColumn(),
+                               loc->getScope(), loc->getInlinedAt(),
+                               loc->isImplicitCode(), atomGroup, atomRank);
+}
+} // namespace
 
 /// A utility walker that interrupts if the operation has valid debug
 /// information.
@@ -28,6 +66,14 @@ static WalkResult interruptIfValidLocation(Operation *op) {
 DebugTranslation::DebugTranslation(Operation *module, llvm::Module &llvmModule)
     : debugEmissionIsEnabled(false), llvmModule(llvmModule),
       llvmCtx(llvmModule.getContext()) {
+  if (auto types = module->getAttrOfType<ArrayAttr>(
+          LLVM::LLVMDialect::getDebugCompositeTypesAttrName()))
+    for (auto type : types.getAsRange<DICompositeTypeAttr>())
+      compositeTypes.try_emplace(type.getRecId(), type);
+  if (auto dropped = module->getAttrOfType<ArrayAttr>(
+          LLVM::LLVMDialect::getDbgDroppedTemplateValueGlobalsAttrName()))
+    for (auto name : dropped.getAsRange<StringAttr>())
+      droppedTemplateValueGlobals.insert(name);
   // If the module has no location information, there is nothing to do.
   if (!module->walk(interruptIfValidLocation).wasInterrupted())
     return;
@@ -72,6 +118,19 @@ void DebugTranslation::translate(LLVMFuncOp func, llvm::Function &llvmFunc) {
 // Attributes
 //===----------------------------------------------------------------------===//
 
+llvm::DIAssignID *DebugTranslation::translate(DIAssignIDAttr attr) {
+  if (!attr)
+    return nullptr;
+  // Cached, and always distinct. The node has no content, so uniquing would
+  // collapse every assignment in the module onto one identity; and without the
+  // cache a store and its `#dbg_assign` would each get a fresh one, which is
+  // the same breakage from the other direction.
+  llvm::DIAssignID *&node = assignIDToNode[attr];
+  if (!node)
+    node = llvm::DIAssignID::getDistinct(llvmCtx);
+  return node;
+}
+
 llvm::DIType *DebugTranslation::translateImpl(DINullTypeAttr attr) {
   // A DINullTypeAttr at the beginning of the subroutine types list models
   // a void result type. If it is at the end, it models a variadic function.
@@ -101,9 +160,16 @@ DebugTranslation::getMDTupleOrNull(ArrayRef<DINodeAttr> elements) {
   SmallVector<llvm::Metadata *> llvmElements = llvm::to_vector(
       llvm::map_range(elements, [&](DINodeAttr attr) -> llvm::Metadata * {
         if (DIAnnotationAttr annAttr = dyn_cast<DIAnnotationAttr>(attr)) {
+          // DIAnnotationAttr::verify restricts the value to these two kinds,
+          // which are also the two DwarfUnit::addAnnotation can emit.
+          llvm::Metadata *value;
+          if (auto strAttr = dyn_cast<StringAttr>(annAttr.getValue()))
+            value = llvm::MDString::get(llvmCtx, strAttr.getValue());
+          else
+            value = llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+                llvmCtx, cast<IntegerAttr>(annAttr.getValue()).getValue()));
           llvm::Metadata *ops[2] = {
-              llvm::MDString::get(llvmCtx, annAttr.getName()),
-              llvm::MDString::get(llvmCtx, annAttr.getValue())};
+              llvm::MDString::get(llvmCtx, annAttr.getName()), value};
           return llvm::MDNode::get(llvmCtx, ops);
         }
         return translate(attr);
@@ -120,18 +186,21 @@ llvm::DIBasicType *DebugTranslation::translateImpl(DIBasicTypeAttr attr) {
 
 llvm::DICompileUnit *DebugTranslation::translateImpl(DICompileUnitAttr attr) {
   llvm::DIBuilder builder(llvmModule);
+  auto value = [](StringAttr string) {
+    return string ? string.getValue() : StringRef();
+  };
   return builder.createCompileUnit(
       attr.getSourceLanguage(), translate(attr.getFile()),
-      attr.getProducer() ? attr.getProducer().getValue() : "",
-      attr.getIsOptimized(),
-      /*Flags=*/"", /*RV=*/0,
-      attr.getSplitDebugFilename() ? attr.getSplitDebugFilename().getValue()
-                                   : "",
+      value(attr.getProducer()), attr.getIsOptimized(), value(attr.getFlags()),
+      attr.getRuntimeVersion(), value(attr.getSplitDebugFilename()),
       static_cast<llvm::DICompileUnit::DebugEmissionKind>(
           attr.getEmissionKind()),
-      0, true, false,
+      attr.getDwoId(), attr.getSplitDebugInlining(),
+      attr.getDebugInfoForProfiling(),
       static_cast<llvm::DICompileUnit::DebugNameTableKind>(
-          attr.getNameTableKind()));
+          attr.getNameTableKind()),
+      attr.getRangesBaseAddress(), value(attr.getSysroot()),
+      value(attr.getSdk()));
 }
 
 /// Returns a new `DINodeT` that is either distinct or not, depending on
@@ -145,14 +214,21 @@ static DINodeT *getDistinctOrUnique(bool isDistinct, Ts &&...args) {
 
 llvm::TempDICompositeType
 DebugTranslation::translateTemporaryImpl(DICompositeTypeAttr attr) {
+  auto *sizeInBits = llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+      llvm::Type::getInt64Ty(llvmCtx), attr.getSizeInBits()));
+  auto *offsetInBits = llvm::ConstantAsMetadata::get(
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(llvmCtx), 0));
   return llvm::DICompositeType::getTemporary(
       llvmCtx, attr.getTag(), getMDStringOrNull(attr.getName()), nullptr,
-      attr.getLine(), nullptr, nullptr, attr.getSizeInBits(),
-      attr.getAlignInBits(),
-      /*OffsetInBits=*/0,
+      attr.getLine(), nullptr, nullptr, sizeInBits, attr.getAlignInBits(),
+      offsetInBits,
       /*Flags=*/static_cast<llvm::DINode::DIFlags>(attr.getFlags()),
       /*Elements=*/nullptr, /*RuntimeLang=*/0, /*EnumKind=*/std::nullopt,
-      /*VTableHolder=*/nullptr);
+      /*VTableHolder=*/nullptr, /*TemplateParams=*/nullptr,
+      /*Identifier=*/nullptr, /*Discriminator=*/nullptr,
+      /*DataLocation=*/nullptr, /*Associated=*/nullptr, /*Allocated=*/nullptr,
+      /*Rank=*/nullptr, /*Annotations=*/nullptr, /*Specification=*/nullptr,
+      /*NumExtraInhabitants=*/0, /*BitStride=*/nullptr);
 }
 
 llvm::TempDISubprogram
@@ -161,13 +237,51 @@ DebugTranslation::translateTemporaryImpl(DISubprogramAttr attr) {
       llvmCtx, /*Scope=*/nullptr, /*Name=*/{}, /*LinkageName=*/{},
       /*File=*/nullptr, attr.getLine(), /*Type=*/nullptr,
       /*ScopeLine=*/0, /*ContainingType=*/nullptr, /*VirtualIndex=*/0,
-      /*ThisAdjustment=*/0, llvm::DINode::FlagZero,
+      /*ThisAdjustment=*/0, static_cast<llvm::DINode::DIFlags>(attr.getFlags()),
       static_cast<llvm::DISubprogram::DISPFlags>(attr.getSubprogramFlags()),
-      /*Unit=*/nullptr);
+      /*Unit=*/nullptr,
+      /*TemplateParams=*/nullptr, /*Declaration=*/nullptr,
+      /*RetainedNodes=*/nullptr, /*ThrownTypes=*/nullptr,
+      /*Annotations=*/nullptr, /*TargetFuncName=*/"",
+      attr.getKeyInstructions());
 }
 
 llvm::DICompositeType *
 DebugTranslation::translateImpl(DICompositeTypeAttr attr) {
+  // Every form of an imported type carries its id; the first one translated
+  // stands for all of them. A node of another kind under the same id is not
+  // one of them.
+  DistinctAttr id = attr.getId();
+  auto lookup = [&]() -> llvm::DICompositeType * {
+    if (!id)
+      return nullptr;
+    auto it = distinctAttrToNode.find(id);
+    return it == distinctAttrToNode.end()
+               ? nullptr
+               : dyn_cast<llvm::DICompositeType>(it->second);
+  };
+  if (llvm::DICompositeType *node = lookup())
+    return node;
+  auto remember = [&](llvm::DICompositeType *node) {
+    if (id)
+      distinctAttrToNode.try_emplace(id, node);
+    return node;
+  };
+
+  // When the LLVM context unifies ODR types, a type with an ODR identifier is
+  // one type, as when LTO links the modules of the translation units that
+  // each emitted a copy: the first definition wins over the other copies and
+  // over declarations.
+  llvm::MDString *identifier = getMDStringOrNull(attr.getIdentifier());
+  bool odrType = identifier && llvmCtx.isODRUniquingDebugTypes();
+  if (odrType)
+    if (llvm::DICompositeType *existing =
+            llvm::DICompositeType::getODRTypeIfExists(llvmCtx, *identifier);
+        existing && existing->getTag() == attr.getTag() &&
+        (!existing->isForwardDecl() ||
+         bitEnumContainsAny(attr.getFlags(), DIFlags::FwdDecl)))
+      return remember(existing);
+
   // TODO: Use distinct attributes to model this, once they have landed.
   // Depending on the tag, composite types must be distinct.
   bool isDistinct = false;
@@ -176,34 +290,168 @@ DebugTranslation::translateImpl(DICompositeTypeAttr attr) {
   case llvm::dwarf::DW_TAG_enumeration_type:
   case llvm::dwarf::DW_TAG_structure_type:
   case llvm::dwarf::DW_TAG_union_type:
-    isDistinct = true;
+    isDistinct = !attr.getUniqued();
   }
 
-  return getDistinctOrUnique<llvm::DICompositeType>(
+  auto *sizeInBits = llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+      llvm::Type::getInt64Ty(llvmCtx), attr.getSizeInBits()));
+  auto *offsetInBits = llvm::ConstantAsMetadata::get(
+      llvm::ConstantInt::get(llvm::Type::getInt64Ty(llvmCtx), 0));
+  llvm::DIFile *file = translate(attr.getFile());
+  llvm::DIScope *scope = translate(attr.getScope());
+  llvm::DIType *baseType = translate(attr.getBaseType());
+  llvm::MDTuple *elements = getMDTupleOrNull(attr.getElements());
+  llvm::DIType *vtableHolder = translate(attr.getVtableHolder());
+  llvm::MDTuple *templateParams = getMDTupleOrNull(attr.getTemplateParams());
+  auto *discriminator =
+      cast_or_null<llvm::DIDerivedType>(translate(attr.getDiscriminator()));
+  llvm::MDTuple *annotations = getMDTupleOrNull(attr.getAnnotations());
+
+  // Translating the operands can reach another form of this type.
+  if (llvm::DICompositeType *node = lookup())
+    return node;
+
+  // `buildODRType` returns null for a copy whose tag differs from the
+  // identifier's type (a class one unit declares as a struct, say); as in LTO,
+  // that copy is a type of its own.
+  if (odrType)
+    if (llvm::DICompositeType *type = llvm::DICompositeType::buildODRType(
+            llvmCtx, *identifier, attr.getTag(),
+            getMDStringOrNull(attr.getName()), file, attr.getLine(), scope,
+            baseType, sizeInBits, attr.getAlignInBits(), offsetInBits,
+            /*Specification=*/nullptr, /*NumExtraInhabitants=*/0,
+            static_cast<llvm::DINode::DIFlags>(attr.getFlags()), elements,
+            /*RuntimeLang=*/0, attr.getEnumKind(), vtableHolder, templateParams,
+            discriminator, getExpressionAttrOrNull(attr.getDataLocation()),
+            getExpressionAttrOrNull(attr.getAssociated()),
+            getExpressionAttrOrNull(attr.getAllocated()),
+            getExpressionAttrOrNull(attr.getRank()), annotations,
+            /*BitStride=*/nullptr))
+      return remember(type);
+
+  return remember(getDistinctOrUnique<llvm::DICompositeType>(
       isDistinct, llvmCtx, attr.getTag(), getMDStringOrNull(attr.getName()),
-      translate(attr.getFile()), attr.getLine(), translate(attr.getScope()),
-      translate(attr.getBaseType()), attr.getSizeInBits(),
-      attr.getAlignInBits(),
-      /*OffsetInBits=*/0,
-      /*Flags=*/static_cast<llvm::DINode::DIFlags>(attr.getFlags()),
-      getMDTupleOrNull(attr.getElements()),
-      /*RuntimeLang=*/0, /*EnumKind*/ std::nullopt, /*VTableHolder=*/nullptr,
-      /*TemplateParams=*/nullptr, /*Identifier=*/nullptr,
-      /*Discriminator=*/nullptr,
+      file, attr.getLine(), scope, baseType, sizeInBits, attr.getAlignInBits(),
+      offsetInBits,
+      /*Flags=*/static_cast<llvm::DINode::DIFlags>(attr.getFlags()), elements,
+      /*RuntimeLang=*/0, attr.getEnumKind(), vtableHolder, templateParams,
+      getMDStringOrNull(attr.getIdentifier()), discriminator,
       getExpressionAttrOrNull(attr.getDataLocation()),
       getExpressionAttrOrNull(attr.getAssociated()),
       getExpressionAttrOrNull(attr.getAllocated()),
-      getExpressionAttrOrNull(attr.getRank()));
+      getExpressionAttrOrNull(attr.getRank()), annotations,
+      /*Specification=*/nullptr,
+      /*NumExtraInhabitants=*/0, /*BitStride=*/nullptr));
+}
+
+/// The constant metadata for an integer or float attribute, or null for any
+/// other attribute.
+static llvm::Metadata *translateConstant(llvm::LLVMContext &llvmCtx,
+                                         Attribute attr) {
+  if (auto integer = dyn_cast_or_null<IntegerAttr>(attr))
+    return llvm::ConstantAsMetadata::get(
+        llvm::ConstantInt::get(llvmCtx, integer.getValue()));
+  if (auto fp = dyn_cast_or_null<FloatAttr>(attr))
+    return llvm::ConstantAsMetadata::get(
+        llvm::ConstantFP::get(llvmCtx, fp.getValue()));
+  // The address of a global that was deleted after its uses by debug info
+  // were salvaged (ReplaceableMetadataImpl::SalvageDebugInfo): poison since
+  // LLVM 22, undef before.
+  if (isa_and_nonnull<PoisonAttr>(attr))
+    return llvm::ConstantAsMetadata::get(
+        llvm::PoisonValue::get(llvm::PointerType::get(llvmCtx, 0)));
+  if (isa_and_nonnull<UndefAttr>(attr))
+    return llvm::ConstantAsMetadata::get(
+        llvm::UndefValue::get(llvm::PointerType::get(llvmCtx, 0)));
+  return nullptr;
 }
 
 llvm::DIDerivedType *DebugTranslation::translateImpl(DIDerivedTypeAttr attr) {
+  llvm::Metadata *extraData = translateConstant(llvmCtx, attr.getExtraValue());
+  if (!extraData)
+    extraData = translate(attr.getExtraData());
   return llvm::DIDerivedType::get(
       llvmCtx, attr.getTag(), getMDStringOrNull(attr.getName()),
-      /*File=*/nullptr, /*Line=*/0,
-      /*Scope=*/nullptr, translate(attr.getBaseType()), attr.getSizeInBits(),
+      translate(attr.getFile()), attr.getLine(), translate(attr.getScope()),
+      translate(attr.getBaseType()), attr.getSizeInBits(),
       attr.getAlignInBits(), attr.getOffsetInBits(),
       attr.getDwarfAddressSpace(), /*PtrAuthData=*/std::nullopt,
-      /*Flags=*/llvm::DINode::FlagZero, translate(attr.getExtraData()));
+      static_cast<llvm::DINode::DIFlags>(attr.getFlags()), extraData,
+      getMDTupleOrNull(attr.getAnnotations()));
+}
+
+llvm::DITemplateTypeParameter *
+DebugTranslation::translateImpl(DITemplateTypeParameterAttr attr) {
+  return llvm::DITemplateTypeParameter::get(
+      llvmCtx, getMDStringOrNull(attr.getName()), translate(attr.getType()),
+      attr.getIsDefault());
+}
+
+llvm::DITemplateValueParameter *
+DebugTranslation::translateImpl(DITemplateValueParameterAttr attr) {
+  llvm::Metadata *value = nullptr;
+  if (attr.getTag() == llvm::dwarf::DW_TAG_GNU_template_parameter_pack) {
+    SmallVector<llvm::Metadata *> elements;
+    for (DINodeAttr element : attr.getElements())
+      elements.push_back(translate(element));
+    value = llvm::MDTuple::get(llvmCtx, elements);
+  } else if (auto name = dyn_cast_or_null<StringAttr>(attr.getValue())) {
+    value = llvm::MDString::get(llvmCtx, name.getValue());
+  } else if (StringAttr global = attr.getGlobal();
+             global && droppedTemplateValueGlobals.contains(global)) {
+    // MDNode::handleChangedOperand: a uniqued node whose constant operand is
+    // deleted becomes distinct.
+    return llvm::DITemplateValueParameter::getDistinct(
+        llvmCtx, attr.getTag(), getMDStringOrNull(attr.getName()),
+        translate(attr.getType()), attr.getIsDefault(),
+        translateConstant(llvmCtx, attr.getValue()));
+  } else if (global) {
+    if (llvm::GlobalValue *object =
+            llvmModule.getNamedValue(global.getValue())) {
+      value = llvm::ConstantAsMetadata::get(object);
+    } else {
+      // The global may not have been created yet: debug info is translated as
+      // each function and global is, so a parameter can name one that comes
+      // later. `resolveTemplateValues` fills it in once all of them exist.
+      auto placeholder = llvm::DITemplateValueParameter::getTemporary(
+          llvmCtx, attr.getTag(), getMDStringOrNull(attr.getName()),
+          translate(attr.getType()), attr.getIsDefault(), nullptr);
+      llvm::DITemplateValueParameter *node = placeholder.get();
+      pendingTemplateValues.push_back({std::move(placeholder), global,
+                                       movedPassTranslation && attr.getId()});
+      return node;
+    }
+  } else {
+    value = translateConstant(llvmCtx, attr.getValue());
+  }
+  // With movedPassTranslation, distinct when the attribute has an id (the
+  // pass import gives one to a distinct parameter); uniqued otherwise.
+  if (movedPassTranslation && attr.getId())
+    return llvm::DITemplateValueParameter::getDistinct(
+        llvmCtx, attr.getTag(), getMDStringOrNull(attr.getName()),
+        translate(attr.getType()), attr.getIsDefault(), value);
+  return llvm::DITemplateValueParameter::get(
+      llvmCtx, attr.getTag(), getMDStringOrNull(attr.getName()),
+      translate(attr.getType()), attr.getIsDefault(), value);
+}
+
+void DebugTranslation::resolveTemplateValues() {
+  for (auto &[placeholder, global, distinct] : pendingTemplateValues) {
+    if (llvm::GlobalValue *object = llvmModule.getNamedValue(global.getValue()))
+      placeholder->replaceOperandWith(2, llvm::ConstantAsMetadata::get(object));
+    if (distinct)
+      llvm::MDNode::replaceWithDistinct(std::move(placeholder));
+    else
+      llvm::MDNode::replaceWithUniqued(std::move(placeholder));
+  }
+  pendingTemplateValues.clear();
+  resolvePendingCycles();
+}
+
+llvm::DIEnumerator *DebugTranslation::translateImpl(DIEnumeratorAttr attr) {
+  return llvm::DIEnumerator::get(llvmCtx, attr.getValue().getValue(),
+                                 attr.getIsUnsigned(),
+                                 getMDStringOrNull(attr.getName()));
 }
 
 llvm::DIStringType *DebugTranslation::translateImpl(DIStringTypeAttr attr) {
@@ -221,24 +469,90 @@ llvm::DIFile *DebugTranslation::translateImpl(DIFileAttr attr) {
 }
 
 llvm::DILabel *DebugTranslation::translateImpl(DILabelAttr attr) {
-  return llvm::DILabel::get(llvmCtx, translate(attr.getScope()),
-                            getMDStringOrNull(attr.getName()),
-                            translate(attr.getFile()), attr.getLine(),
-                            /*Column=*/0, /*IsArtificial=*/false,
-                            /*CoroSuspendIdx=*/std::nullopt);
+  return llvm::DILabel::get(
+      llvmCtx, translate(attr.getScope()), getMDStringOrNull(attr.getName()),
+      translate(attr.getFile()), attr.getLine(), attr.getColumn(),
+      attr.getIsArtificial(), attr.getCoroSuspendIdx());
 }
 
 llvm::DILexicalBlock *DebugTranslation::translateImpl(DILexicalBlockAttr attr) {
-  return llvm::DILexicalBlock::getDistinct(llvmCtx, translate(attr.getScope()),
-                                           translate(attr.getFile()),
-                                           attr.getLine(), attr.getColumn());
+  auto lookup = [&]() -> llvm::DILexicalBlock * {
+    auto iter = distinctAttrToNode.find(attr.getId());
+    return iter == distinctAttrToNode.end()
+               ? nullptr
+               : dyn_cast<llvm::DILexicalBlock>(iter->second);
+  };
+  if (llvm::DILexicalBlock *node = lookup())
+    return node;
+  llvm::DIScope *scope = translate(attr.getScope());
+  // Translating the enclosing subprogram can reach this block again through
+  // its retained variables.
+  if (llvm::DILexicalBlock *node = lookup())
+    return node;
+  llvm::DILexicalBlock *node = llvm::DILexicalBlock::getDistinct(
+      llvmCtx, scope, translate(attr.getFile()), attr.getLine(),
+      attr.getColumn());
+  if (attr.getId())
+    distinctAttrToNode.try_emplace(attr.getId(), node);
+  return node;
+}
+
+bool DebugTranslation::isInRustSubprogram(DIScopeAttr scope) const {
+  while (scope) {
+    if (auto file = dyn_cast<DILexicalBlockFileAttr>(scope)) {
+      scope = file.getScope();
+      continue;
+    }
+    if (auto block = dyn_cast<DILexicalBlockAttr>(scope)) {
+      scope = block.getScope();
+      continue;
+    }
+    auto subprogram = dyn_cast<DISubprogramAttr>(scope);
+    if (subprogram && subprogram.getIsRecSelf())
+      subprogram = subprogramsInTranslation.lookup(subprogram.getRecId());
+    return subprogram && subprogram.getCompileUnit() &&
+           subprogram.getCompileUnit().getSourceLanguage() ==
+               llvm::dwarf::DW_LANG_Rust;
+  }
+  return false;
 }
 
 llvm::DILexicalBlockFile *
 DebugTranslation::translateImpl(DILexicalBlockFileAttr attr) {
-  return llvm::DILexicalBlockFile::getDistinct(
-      llvmCtx, translate(attr.getScope()), translate(attr.getFile()),
-      attr.getDiscriminator());
+  // Without movedPassTranslation, every one is distinct, but a Rust one.
+  // rustc's lexical block files are uniqued, and the retained variables of
+  // a Rust subprogram reach theirs in a cycle, so the import gives one block
+  // file two forms. A distinct node for each would give the function two
+  // variables for one argument, which DWARF emission rejects. So a Rust block
+  // file without an id is uniqued. C and C++ ones stay as they were.
+  if (!movedPassTranslation &&
+      (attr.getId() || !isInRustSubprogram(attr.getScope())))
+    return llvm::DILexicalBlockFile::getDistinct(
+        llvmCtx, translate(attr.getScope()), translate(attr.getFile()),
+        attr.getDiscriminator());
+  auto lookup = [&]() -> llvm::DILexicalBlockFile * {
+    auto iter = distinctAttrToNode.find(attr.getId());
+    return iter == distinctAttrToNode.end()
+               ? nullptr
+               : dyn_cast<llvm::DILexicalBlockFile>(iter->second);
+  };
+  if (llvm::DILexicalBlockFile *node = lookup())
+    return node;
+  llvm::DIScope *scope = translate(attr.getScope());
+  if (llvm::DILexicalBlockFile *node = lookup())
+    return node;
+  // Distinct when the attribute has an id, uniqued otherwise: the
+  // discriminator scopes `DILocation::cloneWithDiscriminator` makes are
+  // uniqued.
+  llvm::DIFile *file = translate(attr.getFile());
+  llvm::DILexicalBlockFile *node =
+      attr.getId() ? llvm::DILexicalBlockFile::getDistinct(
+                         llvmCtx, scope, file, attr.getDiscriminator())
+                   : llvm::DILexicalBlockFile::get(llvmCtx, scope, file,
+                                                   attr.getDiscriminator());
+  if (attr.getId())
+    distinctAttrToNode.try_emplace(attr.getId(), node);
+  return node;
 }
 
 llvm::DILocalScope *DebugTranslation::translateImpl(DILocalScopeAttr attr) {
@@ -261,20 +575,47 @@ DebugTranslation::translateImpl(DILocalVariableAttr attr) {
 
 llvm::DIGlobalVariable *
 DebugTranslation::translateImpl(DIGlobalVariableAttr attr) {
-  return llvm::DIGlobalVariable::getDistinct(
-      llvmCtx, translate(attr.getScope()), getMDStringOrNull(attr.getName()),
+  // Without movedPassTranslation, always distinct.
+  if (!movedPassTranslation)
+    return llvm::DIGlobalVariable::getDistinct(
+        llvmCtx, translate(attr.getScope()), getMDStringOrNull(attr.getName()),
+        getMDStringOrNull(attr.getLinkageName()), translate(attr.getFile()),
+        attr.getLine(), translate(attr.getType()), attr.getIsLocalToUnit(),
+        attr.getIsDefined(),
+        dyn_cast_or_null<llvm::DIDerivedType>(translate(attr.getDeclaration())),
+        getMDTupleOrNull(attr.getTemplateParams()), attr.getAlignInBits(),
+        getMDTupleOrNull(attr.getAnnotations()));
+  if (attr.getId())
+    if (auto iter = distinctAttrToNode.find(attr.getId());
+        iter != distinctAttrToNode.end())
+      return cast<llvm::DIGlobalVariable>(iter->second);
+  // Distinct unless the LLVM variable was uniqued (a declaration can be).
+  llvm::DIGlobalVariable *node = getDistinctOrUnique<llvm::DIGlobalVariable>(
+      !attr.getUniqued(), llvmCtx, translate(attr.getScope()),
+      getMDStringOrNull(attr.getName()),
       getMDStringOrNull(attr.getLinkageName()), translate(attr.getFile()),
       attr.getLine(), translate(attr.getType()), attr.getIsLocalToUnit(),
-      attr.getIsDefined(), nullptr, nullptr, attr.getAlignInBits(), nullptr);
+      attr.getIsDefined(),
+      dyn_cast_or_null<llvm::DIDerivedType>(translate(attr.getDeclaration())),
+      getMDTupleOrNull(attr.getTemplateParams()), attr.getAlignInBits(),
+      getMDTupleOrNull(attr.getAnnotations()));
+  if (attr.getId())
+    distinctAttrToNode.try_emplace(attr.getId(), node);
+  return node;
 }
 
 llvm::DINode *
 DebugTranslation::translateRecursive(DIRecursiveTypeAttrInterface attr) {
-  DistinctAttr recursiveId = attr.getRecId();
+  Attribute recursiveId = attr.getRecId();
   if (auto *iter = recursiveNodeMap.find(recursiveId);
       iter != recursiveNodeMap.end()) {
     return iter->second;
   }
+  // A module imported with flat composite types names a composite type by its
+  // recId everywhere but in its entry in `llvm.di_composite_types`.
+  if (attr.getIsRecSelf())
+    if (auto it = compositeTypes.find(recursiveId); it != compositeTypes.end())
+      return translate(it->second);
   assert(!attr.getIsRecSelf() && "unbound DI recursive self reference");
 
   auto setRecursivePlaceholder = [&](llvm::DINode *placeholder) {
@@ -295,9 +636,11 @@ DebugTranslation::translateRecursive(DIRecursiveTypeAttrInterface attr) {
           .Case<DISubprogramAttr>([&](auto attr) {
             auto temporary = translateTemporaryImpl(attr);
             setRecursivePlaceholder(temporary.get());
+            subprogramsInTranslation.try_emplace(recursiveId, attr);
             // Must call `translateImpl` directly instead of `translate` to
             // avoid handling the recursive interface again.
             auto *concrete = translateImpl(attr);
+            subprogramsInTranslation.erase(recursiveId);
             temporary->replaceAllUsesWith(concrete);
             return concrete;
           });
@@ -306,7 +649,25 @@ DebugTranslation::translateRecursive(DIRecursiveTypeAttrInterface attr) {
          "internal inconsistency: unexpected recursive translation stack");
   recursiveNodeMap.pop_back();
 
+  // A uniqued type in a cycle stays unresolved after its placeholder is
+  // replaced. Cycles are resolved once the outermost recursive translation is
+  // done, when no placeholder is left among the nodes they reach.
+  if (auto *node = dyn_cast_or_null<llvm::MDNode>(result);
+      node && !node->isResolved())
+    unresolvedCycles.emplace_back(node);
+  // A template value parameter placeholder is replaced only once every global
+  // exists, so cycles that may reach one wait for resolveTemplateValues.
+  if (recursiveNodeMap.empty() && pendingTemplateValues.empty())
+    resolvePendingCycles();
+
   return result;
+}
+
+void DebugTranslation::resolvePendingCycles() {
+  for (llvm::TrackingMDNodeRef &node : unresolvedCycles)
+    if (node && !node->isResolved())
+      node->resolveCycles();
+  unresolvedCycles.clear();
 }
 
 llvm::DIScope *DebugTranslation::translateImpl(DIScopeAttr attr) {
@@ -316,32 +677,51 @@ llvm::DIScope *DebugTranslation::translateImpl(DIScopeAttr attr) {
 llvm::DISubprogram *DebugTranslation::translateImpl(DISubprogramAttr attr) {
   if (auto iter = distinctAttrToNode.find(attr.getId());
       iter != distinctAttrToNode.end())
-    return cast<llvm::DISubprogram>(iter->second);
+    if (auto *node = dyn_cast<llvm::DISubprogram>(iter->second))
+      return node;
 
   llvm::DIScope *scope = translate(attr.getScope());
   llvm::DIFile *file = translate(attr.getFile());
   llvm::DIType *type = translate(attr.getType());
   llvm::DICompileUnit *compileUnit = translate(attr.getCompileUnit());
+  llvm::DISubprogram *declaration =
+      translate(dyn_cast_or_null<DISubprogramAttr>(attr.getDeclaration()));
+  llvm::DIType *containingType = translate(attr.getContainingType());
+  llvm::MDTuple *templateParams = getMDTupleOrNull(attr.getTemplateParams());
+  llvm::MDTuple *thrownTypes = getMDTupleOrNull(attr.getThrownTypes());
 
   // Check again after recursive calls in case this distinct node recurses back
   // to itself.
   if (auto iter = distinctAttrToNode.find(attr.getId());
       iter != distinctAttrToNode.end())
-    return cast<llvm::DISubprogram>(iter->second);
+    if (auto *node = dyn_cast<llvm::DISubprogram>(iter->second))
+      return node;
 
   bool isDefinition = static_cast<bool>(attr.getSubprogramFlags() &
                                         LLVM::DISubprogramFlags::Definition);
 
+  // A definition has to be distinct -- LLVM rejects a function definition whose
+  // `!dbg` is a uniqued subprogram. But being a definition is not the only way
+  // to be distinct: LLVM allows `distinct !DISubprogram(isDefinition: false)`,
+  // and the importer records that in `id`. Deciding on the flag alone uniqued
+  // those back, which is both a lost property and, when such a node is the
+  // `!dbg` of a function, a module the verifier refuses:
+  //   function definition may only have a distinct !dbg attachment
+  // `id` is already what `distinctAttrToNode` is keyed on below, so the two
+  // uses of it now agree.
+  bool isDistinct = isDefinition || attr.getId();
+
   llvm::DISubprogram *node = getDistinctOrUnique<llvm::DISubprogram>(
-      isDefinition, llvmCtx, scope, getMDStringOrNull(attr.getName()),
+      isDistinct, llvmCtx, scope, getMDStringOrNull(attr.getName()),
       getMDStringOrNull(attr.getLinkageName()), file, attr.getLine(), type,
-      attr.getScopeLine(),
-      /*ContainingType=*/nullptr, /*VirtualIndex=*/0,
-      /*ThisAdjustment=*/0, llvm::DINode::FlagZero,
+      attr.getScopeLine(), containingType, attr.getVirtualIndex(),
+      attr.getThisAdjustment(),
+      static_cast<llvm::DINode::DIFlags>(attr.getFlags()),
       static_cast<llvm::DISubprogram::DISPFlags>(attr.getSubprogramFlags()),
-      compileUnit, /*TemplateParams=*/nullptr, /*Declaration=*/nullptr,
-      getMDTupleOrNull(attr.getRetainedNodes()), nullptr,
-      getMDTupleOrNull(attr.getAnnotations()));
+      compileUnit, templateParams, declaration,
+      getMDTupleOrNull(attr.getRetainedNodes()), thrownTypes,
+      getMDTupleOrNull(attr.getAnnotations()), /*TargetFuncName=*/nullptr,
+      attr.getKeyInstructions());
   if (attr.getId())
     distinctAttrToNode.try_emplace(attr.getId(), node);
   return node;
@@ -440,7 +820,8 @@ DebugTranslation::translateImpl(DISubroutineTypeAttr attr) {
   for (DITypeAttr type : attr.getTypes())
     types.push_back(translate(type));
   return llvm::DISubroutineType::get(
-      llvmCtx, llvm::DINode::FlagZero, attr.getCallingConvention(),
+      llvmCtx, static_cast<llvm::DINode::DIFlags>(attr.getFlags()),
+      attr.getCallingConvention(),
       llvm::DITypeRefArray(llvm::MDNode::get(llvmCtx, types)));
 }
 
@@ -451,9 +832,13 @@ llvm::DIType *DebugTranslation::translateImpl(DITypeAttr attr) {
 llvm::DINode *DebugTranslation::translate(DINodeAttr attr) {
   if (!attr)
     return nullptr;
-  // Check for a cached instance.
-  if (llvm::DINode *node = attrToNode.lookup(attr))
-    return node;
+  // Check for a cached instance. An entry whose tracked node was replaced by
+  // null is a miss.
+  if (auto it = attrToNode.find(attr); it != attrToNode.end()) {
+    if (it->second)
+      return cast<llvm::DINode>(it->second);
+    attrToNode.erase(it);
+  }
 
   llvm::DINode *node = nullptr;
   // Recursive types go through a dedicated handler. All other types are
@@ -465,16 +850,33 @@ llvm::DINode *DebugTranslation::translate(DINodeAttr attr) {
   if (!node)
     node = TypeSwitch<DINodeAttr, llvm::DINode *>(attr)
                .Case<DIBasicTypeAttr, DICommonBlockAttr, DICompileUnitAttr,
-                     DICompositeTypeAttr, DIDerivedTypeAttr, DIFileAttr,
-                     DIGenericSubrangeAttr, DIGlobalVariableAttr,
-                     DIImportedEntityAttr, DILabelAttr, DILexicalBlockAttr,
-                     DILexicalBlockFileAttr, DILocalVariableAttr, DIModuleAttr,
-                     DINamespaceAttr, DINullTypeAttr, DIStringTypeAttr,
-                     DISubprogramAttr, DISubrangeAttr, DISubroutineTypeAttr>(
+                     DICompositeTypeAttr, DIDerivedTypeAttr, DIEnumeratorAttr,
+                     DIFileAttr, DITemplateTypeParameterAttr,
+                     DITemplateValueParameterAttr, DIGenericSubrangeAttr,
+                     DIGlobalVariableAttr, DIImportedEntityAttr, DILabelAttr,
+                     DILexicalBlockAttr, DILexicalBlockFileAttr,
+                     DILocalVariableAttr, DIModuleAttr, DINamespaceAttr,
+                     DINullTypeAttr, DIStringTypeAttr, DISubprogramAttr,
+                     DISubrangeAttr, DISubroutineTypeAttr>(
                    [&](auto attr) { return translateImpl(attr); });
 
   if (node && !node->isTemporary())
-    attrToNode.insert({attr, node});
+    attrToNode.try_emplace(attr, node);
+  if (odrMembersMade && node && !node->isTemporary()) {
+    auto odrScope = [](llvm::Metadata *scope) {
+      auto *type = dyn_cast_or_null<llvm::DICompositeType>(scope);
+      return type && type->getRawIdentifier();
+    };
+    if (auto *sp = dyn_cast<llvm::DISubprogram>(node)) {
+      if (!sp->isDistinct() && !sp->isDefinition() && sp->getRawLinkageName() &&
+          odrScope(sp->getRawScope()))
+        odrMembersMade->push_back(attr);
+    } else if (auto *member = dyn_cast<llvm::DIDerivedType>(node)) {
+      if (member->getTag() == llvm::dwarf::DW_TAG_member &&
+          member->getRawName() && odrScope(member->getRawScope()))
+        odrMembersMade->push_back(attr);
+    }
+  }
   return node;
 }
 
@@ -549,13 +951,39 @@ llvm::DILocation *DebugTranslation::translateLoc(Location loc,
         llvm::DILocation::get(llvmCtx, fileLoc.getLine(), fileLoc.getColumn(),
                               scope, const_cast<llvm::DILocation *>(inlinedAt));
 
+  } else if (auto fusedLoc = dyn_cast<FusedLoc>(loc);
+             fusedLoc && fusedLoc.getLocations().size() == 1 &&
+             isa_and_nonnull<DistinctAttr>(fusedLoc.getMetadata())) {
+    // One location fused with a distinct id is the call site of one inlined
+    // copy, distinct from the other copies' call sites at the same position.
+    // Translations of it from different scopes (a loop's start and end
+    // location, say) that reach the same position share one node. The call
+    // site keeps its Key Instructions atom, which the import fuses inside
+    // the id.
+    if (llvm::DILocation *site =
+            translateLoc(fusedLoc.getLocations().front(), scope, inlinedAt)) {
+      llvm::DILocation *&distinct =
+          distinctCallSites[{cast<DistinctAttr>(fusedLoc.getMetadata()), site}];
+      if (!distinct)
+        distinct = llvm::DILocation::getDistinct(
+            llvmCtx, site->getLine(), site->getColumn(), site->getScope(),
+            site->getInlinedAt(), site->isImplicitCode(), site->getAtomGroup(),
+            site->getAtomRank());
+      llvmLoc = distinct;
+    }
+
   } else if (auto fusedLoc = dyn_cast<FusedLoc>(loc)) {
     ArrayRef<Location> locations = fusedLoc.getLocations();
+    uint64_t atomGroup = 0;
+    uint8_t atomRank = 0;
 
     // Check for a scope encoded with the location.
     if (auto scopedAttr =
             dyn_cast_or_null<LLVM::DILocalScopeAttr>(fusedLoc.getMetadata()))
       scope = translate(scopedAttr);
+    else if (auto metadata =
+                 dyn_cast_or_null<DictionaryAttr>(fusedLoc.getMetadata()))
+      std::tie(atomGroup, atomRank) = extractSourceAtomMetadata(metadata);
 
     // For fused locations, merge each of the nodes.
     llvmLoc = translateLoc(locations.front(), scope, inlinedAt);
@@ -563,6 +991,7 @@ llvm::DILocation *DebugTranslation::translateLoc(Location loc,
       llvmLoc = llvm::DILocation::getMergedLocation(
           llvmLoc, translateLoc(locIt, scope, inlinedAt));
     }
+    llvmLoc = applySourceAtomMetadata(llvmCtx, llvmLoc, atomGroup, atomRank);
 
   } else if (auto nameLoc = dyn_cast<NameLoc>(loc)) {
     llvmLoc = translateLoc(nameLoc.getChildLoc(), scope, inlinedAt);

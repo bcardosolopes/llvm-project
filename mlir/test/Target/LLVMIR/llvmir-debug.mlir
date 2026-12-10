@@ -65,7 +65,8 @@ llvm.func @func_no_debug() {
 >
 #sp0 = #llvm.di_subprogram<
   compileUnit = #cu, scope = #nested_namespace, name = "func_with_debug", linkageName = "func_with_debug",
-  file = #file, line = 3, scopeLine = 3, subprogramFlags = "Definition|Optimized", type = #spType0
+  file = #file, line = 3, scopeLine = 3, flags = Prototyped, subprogramFlags = "Definition|Optimized",
+  type = #spType0, keyInstructions = true
 >
 #calleeType = #llvm.di_subroutine_type<
   // Omit the optional callingConvention parameter.
@@ -91,6 +92,12 @@ llvm.func @func_no_debug() {
   file = #file, subprogramFlags = "Definition", type = #spType1,
   annotations = #llvm.di_annotation<name = "foo", value = "bar">
 >
+#spAtom = #llvm.di_subprogram<
+  compileUnit = #cu, scope = #file, name = "atom_loc",
+  file = #file, line = 7, scopeLine = 7,
+  subprogramFlags = "Definition|Optimized", type = #spType1,
+  keyInstructions = true
+>
 
 // CHECK-LABEL: define void @func_with_debug(
 // CHECK-SAME: i64 %[[ARG:.*]]) !dbg ![[FUNC_LOC:[0-9]+]]
@@ -107,6 +114,15 @@ llvm.func @func_with_debug(%arg: i64) {
 
   // RECORDS: #dbg_value(i64 %[[ARG]], ![[NO_NAME_VAR:[0-9]+]], !DIExpression(), !{{.*}})
   llvm.intr.dbg.value #noNameVariable = %arg : i64
+
+  // An argument list: additional values, or an expression that uses
+  // `DW_OP_LLVM_arg`.
+  // INTRINSICS: call void @llvm.dbg.value(metadata !DIArgList(i64 %[[ARG]], ptr %[[ALLOC]]), metadata ![[NO_NAME_VAR]], metadata !DIExpression(DW_OP_LLVM_arg, 0, DW_OP_LLVM_arg, 1, DW_OP_plus, DW_OP_stack_value))
+  // RECORDS: #dbg_value(!DIArgList(i64 %[[ARG]], ptr %[[ALLOC]]), ![[NO_NAME_VAR]], !DIExpression(DW_OP_LLVM_arg, 0, DW_OP_LLVM_arg, 1, DW_OP_plus, DW_OP_stack_value), !{{.*}})
+  llvm.intr.dbg.value #noNameVariable #llvm.di_expression<[DW_OP_LLVM_arg(0), DW_OP_LLVM_arg(1), DW_OP_plus, DW_OP_stack_value]> = %arg : i64, args = %alloc : !llvm.ptr
+  // INTRINSICS: call void @llvm.dbg.value(metadata !DIArgList(i64 %[[ARG]]), metadata ![[NO_NAME_VAR]], metadata !DIExpression(DW_OP_LLVM_arg, 0, DW_OP_LLVM_arg, 0, DW_OP_plus, DW_OP_stack_value))
+  // RECORDS: #dbg_value(!DIArgList(i64 %[[ARG]]), ![[NO_NAME_VAR]], !DIExpression(DW_OP_LLVM_arg, 0, DW_OP_LLVM_arg, 0, DW_OP_plus, DW_OP_stack_value), !{{.*}})
+  llvm.intr.dbg.value #noNameVariable #llvm.di_expression<[DW_OP_LLVM_arg(0), DW_OP_LLVM_arg(0), DW_OP_plus, DW_OP_stack_value]> = %arg : i64
 
   // CHECK: call void @func_no_debug(), !dbg ![[FILE_LOC:[0-9]+]]
   llvm.call @func_no_debug() : () -> () loc("foo.mlir":1:2)
@@ -140,10 +156,16 @@ llvm.func @empty_types() {
   llvm.return
 } loc(fused<#sp1>["foo.mlir":2:1])
 
+// CHECK: define void @atom_loc() !dbg ![[ATOM_SP:[0-9]+]]
+llvm.func @atom_loc() {
+  // CHECK: ret void, !dbg ![[ATOM_LOC:[0-9]+]]
+  llvm.return loc(fused<{"llvm.di_atom_group" = 9 : i64, "llvm.di_atom_rank" = 2 : i8}>[fused<#spAtom>["foo.mlir":7:3]])
+} loc(fused<#spAtom>["foo.mlir":7:1])
+
 // CHECK: ![[CU_LOC:.*]] = distinct !DICompileUnit(language: DW_LANG_C, file: ![[CU_FILE_LOC:.*]], producer: "MLIR", isOptimized: true, runtimeVersion: 0, splitDebugFilename: "test.dwo", emissionKind: FullDebug, nameTableKind: None)
 // CHECK: ![[CU_FILE_LOC]] = !DIFile(filename: "foo.mlir", directory: "/test/")
 
-// CHECK: ![[FUNC_LOC]] = distinct !DISubprogram(name: "func_with_debug", linkageName: "func_with_debug", scope: ![[NESTED_NAMESPACE:.*]], file: ![[CU_FILE_LOC]], line: 3, type: ![[FUNC_TYPE:.*]], scopeLine: 3, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: ![[CU_LOC]])
+// CHECK: ![[FUNC_LOC]] = distinct !DISubprogram(name: "func_with_debug", linkageName: "func_with_debug", scope: ![[NESTED_NAMESPACE:.*]], file: ![[CU_FILE_LOC]], line: 3, type: ![[FUNC_TYPE:.*]], scopeLine: 3, flags: DIFlagPrototyped, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: ![[CU_LOC]], keyInstructions: true)
 // CHECK: ![[NESTED_NAMESPACE]] = !DINamespace(name: "nested", scope: ![[TOPLEVEL_NAMESPACE:.*]])
 // CHECK: ![[TOPLEVEL_NAMESPACE]] = !DINamespace(name: "toplevel", scope: null, exportSymbols: true)
 // CHECK: ![[FUNC_TYPE]] = !DISubroutineType(cc: DW_CC_normal, types: ![[FUNC_ARGS:.*]])
@@ -170,7 +192,6 @@ llvm.func @empty_types() {
 // CHECK-DAG: ![[FILE_LOC]] = !DILocation(line: 1, column: 2,
 // CHECK-DAG: ![[NAMED_LOC]] = !DILocation(line: 10, column: 10
 // CHECK-DAG: ![[FUSED_LOC]] = !DILocation(line: 1, column: 1
-
 // CHECK: ![[FUSEDWITH_LOC]] = !DILocation(line: 2, column: 4, scope: ![[CALLEE_LOC:.*]], inlinedAt: ![[INLINE_LOC:.*]])
 // CHECK: ![[CALLEE_LOC]] = distinct !DISubprogram(name: "callee", scope: ![[COMPOSITE_TYPE]], file: ![[CU_FILE_LOC]], type: ![[CALLEE_TYPE:.*]], spFlags: DISPFlagDefinition, unit: ![[CU_LOC]])
 // CHECK: ![[CALLEE_TYPE]] = !DISubroutineType(types: ![[CALLEE_ARGS:.*]])
@@ -181,9 +202,10 @@ llvm.func @empty_types() {
 // CHECK: ![[MODULE]] = !DIModule(scope: ![[CU_FILE_LOC]], name: "module", configMacros: "bar", includePath: "/", apinotes: "/", file: ![[CU_FILE_LOC]], line: 42, isDecl: true)
 // CHECK: ![[EMPTY_TYPES_TYPE]] = !DISubroutineType(cc: DW_CC_normal, types: ![[EMPTY_TYPES_ARGS:.*]])
 // CHECK: ![[EMPTY_TYPES_ARGS]] = !{}
-
 // CHECK: ![[ANNOTATIONS]] = !{![[ANNOTATION:.*]]}
 // CHECK: ![[ANNOTATION]] = !{!"foo", !"bar"}
+// CHECK: ![[ATOM_SP]] = distinct !DISubprogram(name: "atom_loc"
+// CHECK: ![[ATOM_LOC]] = !DILocation(line: 7, column: 3, scope: ![[ATOM_SP]], atomGroup: 9, atomRank: 2)
 
 // -----
 
@@ -412,6 +434,30 @@ llvm.func @imp_fn() {
 #di_global_variable_expression = #llvm.di_global_variable_expression<var = #di_global_variable, expr = <>>
 
 llvm.mlir.global external constant @".str.1"() {addr_space = 0 : i32, dbg_exprs = [#di_global_variable_expression]} : !llvm.array<10 x i8>
+
+// -----
+
+// Global variable annotations must survive translation, integer-valued ones
+// included: IRPGO debug info profile correlation keeps a CFG hash and a
+// counter count next to the function name, and llvm-profdata needs all three.
+
+// CHECK-DAG: ![[VAR:.*]] = distinct !DIGlobalVariable({{.*}}name: "gv_with_annotations"{{.*}}annotations: ![[ANNS:[0-9]+]])
+// CHECK-DAG: ![[ANNS]] = !{![[ANN0:[0-9]+]], ![[ANN1:[0-9]+]], ![[ANN2:[0-9]+]]}
+// CHECK-DAG: ![[ANN0]] = !{!"Function Name", !"some_function"}
+// CHECK-DAG: ![[ANN1]] = !{!"CFG Hash", i64 742261418966908927}
+// CHECK-DAG: ![[ANN2]] = !{!"Num Counters", i32 2}
+
+#di_file_ann = #llvm.di_file<"file.c" in "/path/to/file">
+#di_type_ann = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "long", sizeInBits = 64, encoding = DW_ATE_signed>
+#di_global_variable_ann = #llvm.di_global_variable<
+  name = "gv_with_annotations", file = #di_file_ann, line = 1,
+  type = #di_type_ann, isLocalToUnit = true, isDefined = true,
+  annotations = [#llvm.di_annotation<name = "Function Name", value = "some_function">,
+                 #llvm.di_annotation<name = "CFG Hash", value = 742261418966908927 : i64>,
+                 #llvm.di_annotation<name = "Num Counters", value = 2 : i32>]>
+#di_global_variable_expression_ann = #llvm.di_global_variable_expression<var = #di_global_variable_ann, expr = <>>
+
+llvm.mlir.global external @gv_with_annotations() {addr_space = 0 : i32, dbg_exprs = [#di_global_variable_expression_ann]} : i64
 
 // -----
 
@@ -727,3 +773,225 @@ llvm.mlir.global @data() {dbg_exprs = [#var_expression, #var_expression1]} : i64
 // CHECK: ![[VAR1]] = {{.*}}!DIGlobalVariable(name: "a"{{.*}})
 // CHECK: ![[EXP2]] = !DIGlobalVariableExpression(var: ![[VAR2:[0-9]+]], expr: !DIExpression())
 // CHECK: ![[VAR2]] = {{.*}}!DIGlobalVariable(name: "b"{{.*}})
+
+// -----
+
+// A debug intrinsic inlined from a callee: the callee frame of its CallSiteLoc
+// carries the callee's scope, and the call site has none of its own. The call
+// site is placed in the enclosing function, not in the callee.
+
+#di_file = #llvm.di_file<"foo.mlir" in "/test/">
+#di_basic_type = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "int", sizeInBits = 32, encoding = DW_ATE_signed>
+#di_compile_unit = #llvm.di_compile_unit<
+  id = distinct[0]<>, sourceLanguage = DW_LANG_C, file = #di_file,
+  producer = "MLIR", isOptimized = true, emissionKind = Full
+>
+#di_subprogram_caller = #llvm.di_subprogram<
+  id = distinct[1]<>, compileUnit = #di_compile_unit, scope = #di_file,
+  name = "caller", file = #di_file, subprogramFlags = "Definition|Optimized"
+>
+#di_subprogram_callee = #llvm.di_subprogram<
+  id = distinct[2]<>, compileUnit = #di_compile_unit, scope = #di_file,
+  name = "callee", file = #di_file, subprogramFlags = "Definition|Optimized"
+>
+#di_param = #llvm.di_local_variable<scope = #di_subprogram_callee, name = "p", file = #di_file, arg = 1, type = #di_basic_type>
+
+// CHECK-LABEL: define i32 @inlined_dbg_value_unscoped_call_site(
+// CHECK-SAME: !dbg ![[CALLER:[0-9]+]]
+llvm.func @inlined_dbg_value_unscoped_call_site(%arg0: i32) -> i32 {
+  // RECORDS: #dbg_value(i32 %{{.*}}, ![[P:[0-9]+]], !DIExpression(), ![[IN_CALLEE:[0-9]+]])
+  llvm.intr.dbg.value #di_param = %arg0 : i32 loc(callsite(fused<#di_subprogram_callee>["foo.mlir":2:3] at "foo.mlir":9:4))
+  llvm.return %arg0 : i32
+} loc(fused<#di_subprogram_caller>["foo.mlir":8:1])
+
+// CHECK-DAG: ![[CALLEE:[0-9]+]] = distinct !DISubprogram(name: "callee"
+// CHECK-DAG: ![[P]] = !DILocalVariable(name: "p", arg: 1, scope: ![[CALLEE]]
+// CHECK-DAG: ![[IN_CALLEE]] = !DILocation(line: 2, column: 3, scope: ![[CALLEE]], inlinedAt: ![[CALL_SITE:[0-9]+]])
+// CHECK-DAG: ![[CALL_SITE]] = !DILocation(line: 9, column: 4, scope: ![[CALLER]])
+
+// -----
+
+// A subprogram's declaration and DIFlags are exported.
+#file = #llvm.di_file<"member.cpp" in "">
+#cu = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_C_plus_plus,
+ file = #file, isOptimized = false, emissionKind = Full>
+#decl = #llvm.di_subprogram<scope = #file, name = "f", linkageName = "_ZN1S1fEv",
+ file = #file, line = 2, flags = Prototyped>
+#sp = #llvm.di_subprogram<id = distinct[1]<>, compileUnit = #cu, scope = #file,
+ name = "f", linkageName = "_ZN1S1fEv", file = #file, line = 4,
+ subprogramFlags = Definition, declaration = #decl,
+ flags = "Prototyped|AllCallsDescribed">
+
+llvm.func @_ZN1S1fEv() {
+  llvm.return
+} loc(#loc2)
+
+#loc1 = loc("member.cpp":4:0)
+#loc2 = loc(fused<#sp>[#loc1])
+
+// CHECK: distinct !DISubprogram(name: "f", linkageName: "_ZN1S1fEv"{{.*}}line: 4{{.*}}flags: DIFlagPrototyped | DIFlagAllCallsDescribed, spFlags: DISPFlagDefinition{{.*}}declaration: ![[DECL:[0-9]+]]
+// CHECK: ![[DECL]] = !DISubprogram(name: "f", linkageName: "_ZN1S1fEv"{{.*}}line: 2{{.*}}flags: DIFlagPrototyped, spFlags: 0)
+
+// -----
+
+// A declaration that is an element of its class, scoped to the class's
+// recursive self-reference, is exported as the node the definition's
+// declaration names.
+#file = #llvm.di_file<"member.cpp" in "">
+#cu = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_C_plus_plus,
+ file = #file, isOptimized = false, emissionKind = Full>
+#class_self = #llvm.di_composite_type<recId = distinct[1]<>, isRecSelf = true>
+#decl_in_class = #llvm.di_subprogram<scope = #class_self, name = "m",
+ linkageName = "_ZN1C1mEv", file = #file, line = 2, flags = Prototyped>
+#class = #llvm.di_composite_type<tag = DW_TAG_structure_type,
+ recId = distinct[1]<>, name = "C", file = #file, elements = #decl_in_class>
+#decl = #llvm.di_subprogram<scope = #class, name = "m",
+ linkageName = "_ZN1C1mEv", file = #file, line = 2, flags = Prototyped>
+#sp = #llvm.di_subprogram<id = distinct[2]<>, compileUnit = #cu, scope = #class,
+ name = "m", linkageName = "_ZN1C1mEv", file = #file, line = 4,
+ subprogramFlags = Definition, declaration = #decl,
+ flags = "Prototyped|AllCallsDescribed">
+
+llvm.func @_ZN1C1mEv() {
+  llvm.return
+} loc(#loc2)
+
+#loc1 = loc("member.cpp":4:0)
+#loc2 = loc(fused<#sp>[#loc1])
+
+// CHECK-LABEL: define void @_ZN1C1mEv()
+// CHECK-DAG: distinct !DISubprogram(name: "m", linkageName: "_ZN1C1mEv", scope: ![[CLASS:[0-9]+]]{{.*}}line: 4{{.*}}declaration: ![[DECL:[0-9]+]]
+// CHECK-DAG: ![[CLASS]] = distinct !DICompositeType(tag: DW_TAG_structure_type, name: "C"{{.*}}elements: ![[ELEMS:[0-9]+]]
+// CHECK-DAG: ![[ELEMS]] = !{![[DECL]]}
+// CHECK-DAG: ![[DECL]] = !DISubprogram(name: "m", linkageName: "_ZN1C1mEv", scope: ![[CLASS]]{{.*}}line: 2
+
+// -----
+
+// A C++ type's ODR identifier is exported.
+#file = #llvm.di_file<"odr.cpp" in "">
+#cu = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_C_plus_plus,
+ file = #file, isOptimized = false, emissionKind = Full>
+#odr_type = #llvm.di_composite_type<tag = DW_TAG_structure_type, name = "S",
+ file = #file, line = 1, sizeInBits = 32, identifier = "_ZTS1S">
+#odr_var = #llvm.di_global_variable<scope = #cu, name = "odr", file = #file,
+ line = 2, type = #odr_type>
+#odr_expression = #llvm.di_global_variable_expression<var = #odr_var,
+ expr = <>>
+
+llvm.mlir.global @odr() {dbg_exprs = [#odr_expression]} : i32
+
+// CHECK: distinct !DICompositeType(tag: DW_TAG_structure_type, name: "S"{{.*}}identifier: "_ZTS1S")
+
+// -----
+
+// Two imports of one uniqued C enumeration, as two translation units carry
+// it, have different ids but are exported as one uniqued type; a type
+// imported as distinct stays distinct.
+#file = #llvm.di_file<"enum.c" in "">
+#cu = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_C11,
+ file = #file, isOptimized = false, emissionKind = Full>
+#int = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "int", sizeInBits = 32,
+ encoding = DW_ATE_signed>
+#red = #llvm.di_enumerator<name = "Red", value = 0 : i32>
+#enum1 = #llvm.di_composite_type<tag = DW_TAG_enumeration_type, name = "Color",
+ file = #file, line = 1, baseType = #int, sizeInBits = 32, elements = [#red],
+ id = distinct[1]<>, uniqued = true>
+#enum2 = #llvm.di_composite_type<tag = DW_TAG_enumeration_type, name = "Color",
+ file = #file, line = 1, baseType = #int, sizeInBits = 32, elements = [#red],
+ id = distinct[2]<>, uniqued = true>
+#distinct_enum = #llvm.di_composite_type<tag = DW_TAG_enumeration_type,
+ name = "Shade", file = #file, line = 2, baseType = #int, sizeInBits = 32,
+ elements = [#red], id = distinct[3]<>>
+#var1 = #llvm.di_global_variable<scope = #cu, name = "a", file = #file,
+ line = 3, type = #enum1>
+#var2 = #llvm.di_global_variable<scope = #cu, name = "b", file = #file,
+ line = 4, type = #enum2>
+#var3 = #llvm.di_global_variable<scope = #cu, name = "c", file = #file,
+ line = 5, type = #distinct_enum>
+#expr1 = #llvm.di_global_variable_expression<var = #var1, expr = <>>
+#expr2 = #llvm.di_global_variable_expression<var = #var2, expr = <>>
+#expr3 = #llvm.di_global_variable_expression<var = #var3, expr = <>>
+
+llvm.mlir.global @a() {dbg_exprs = [#expr1]} : i32
+llvm.mlir.global @b() {dbg_exprs = [#expr2]} : i32
+llvm.mlir.global @c() {dbg_exprs = [#expr3]} : i32
+
+// CHECK-DAG: !DIGlobalVariable(name: "a",{{.*}}type: ![[COLOR:[0-9]+]]
+// CHECK-DAG: !DIGlobalVariable(name: "b",{{.*}}type: ![[COLOR]]
+// CHECK-DAG: ![[COLOR]] = !DICompositeType(tag: DW_TAG_enumeration_type, name: "Color"
+// CHECK-DAG: distinct !DICompositeType(tag: DW_TAG_enumeration_type, name: "Shade"
+
+// -----
+
+
+// Two forms of one enumeration share an id: the one a global uses is scoped
+// by the full class, the class's element by its recursive self-reference.
+// Translating the global's type reaches the class, whose element creates the
+// node for the id first; the global's type must then reuse that node.
+#file = #llvm.di_file<"r.c" in "/">
+#cu = #llvm.di_compile_unit<id = distinct[0]<>,
+ sourceLanguage = DW_LANG_C_plus_plus_14, file = #file, isOptimized = false,
+ emissionKind = Full>
+#int = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "int",
+ sizeInBits = 32, encoding = DW_ATE_signed>
+#x = #llvm.di_enumerator<name = "X", value = 0 : i32>
+#cself = #llvm.di_composite_type<recId = distinct[1]<>, isRecSelf = true>
+#innerA = #llvm.di_composite_type<tag = DW_TAG_enumeration_type,
+ name = "Inner", file = #file, line = 2, scope = #cself, baseType = #int,
+ sizeInBits = 32, elements = [#x], id = distinct[9]<>>
+#cfull = #llvm.di_composite_type<recId = distinct[1]<>,
+ tag = DW_TAG_class_type, name = "C", file = #file, line = 1, sizeInBits = 8,
+ elements = [#innerA], id = distinct[14]<>>
+#innerB = #llvm.di_composite_type<tag = DW_TAG_enumeration_type,
+ name = "Inner", file = #file, line = 2, scope = #cfull, baseType = #int,
+ sizeInBits = 32, elements = [#x], id = distinct[9]<>>
+#var = #llvm.di_global_variable<scope = #cu, name = "g", file = #file,
+ line = 3, type = #innerB>
+#expr = #llvm.di_global_variable_expression<var = #var, expr = <>>
+#var2 = #llvm.di_global_variable<scope = #cu, name = "h", file = #file,
+ line = 4, type = #cfull>
+#expr2 = #llvm.di_global_variable_expression<var = #var2, expr = <>>
+llvm.mlir.global @g() {dbg_exprs = [#expr]} : i32
+llvm.mlir.global @h() {dbg_exprs = [#expr2]} : i8
+
+// CHECK: !DIGlobalVariable(name: "g",{{.*}}type: ![[INNER:[0-9]+]]
+// CHECK: distinct !DICompositeType(tag: DW_TAG_class_type, name: "C",{{.*}}elements: ![[ELTS:[0-9]+]]
+// CHECK: ![[ELTS]] = !{![[INNER]]}
+// CHECK: ![[INNER]] = distinct !DICompositeType(tag: DW_TAG_enumeration_type, name: "Inner"
+// CHECK-NOT: name: "Inner"
+
+// -----
+
+// Block files with distinct ids are distinct nodes, one per id, even with the
+// same fields.
+
+#file = #llvm.di_file<"foo.mlir" in "/test/">
+#cu = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_C,
+ file = #file, isOptimized = true, emissionKind = Full>
+#sp = #llvm.di_subprogram<id = distinct[1]<>, compileUnit = #cu,
+ scope = #file, name = "block_files", file = #file,
+ subprogramFlags = "Definition">
+#lbf0 = #llvm.di_lexical_block_file<scope = #sp, file = #file,
+ discriminator = 1, id = distinct[2]<>>
+#lbf1 = #llvm.di_lexical_block_file<scope = #sp, file = #file,
+ discriminator = 1, id = distinct[3]<>>
+#loc0 = loc(fused<#lbf0>["foo.mlir":1:2])
+#loc1 = loc(fused<#lbf1>["foo.mlir":1:2])
+#loc2 = loc(fused<#lbf0>["foo.mlir":2:2])
+#loc3 = loc(fused<#sp>["foo.mlir":1:1])
+
+// CHECK-LABEL: define i32 @block_files(
+// CHECK: add i32 {{.*}}, !dbg ![[L0:[0-9]+]]
+// CHECK: mul i32 {{.*}}, !dbg ![[L1:[0-9]+]]
+// CHECK: sub i32 {{.*}}, !dbg ![[L2:[0-9]+]]
+// CHECK-DAG: ![[L0]] = !DILocation(line: 1, column: 2, scope: ![[F0:[0-9]+]])
+// CHECK-DAG: ![[L1]] = !DILocation(line: 1, column: 2, scope: ![[F1:[0-9]+]])
+// CHECK-DAG: ![[L2]] = !DILocation(line: 2, column: 2, scope: ![[F0]])
+// CHECK-DAG: ![[F0]] = distinct !DILexicalBlockFile({{.*}}discriminator: 1)
+// CHECK-DAG: ![[F1]] = distinct !DILexicalBlockFile({{.*}}discriminator: 1)
+llvm.func @block_files(%arg0: i32) -> i32 {
+  %0 = llvm.add %arg0, %arg0 : i32 loc(#loc0)
+  %1 = llvm.mul %0, %arg0 : i32 loc(#loc1)
+  %2 = llvm.sub %1, %arg0 : i32 loc(#loc2)
+  llvm.return %2 : i32
+} loc(#loc3)

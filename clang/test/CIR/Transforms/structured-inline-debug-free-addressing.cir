@@ -1,0 +1,101 @@
+// RUN: sed -e '/cir.debug.value/d' %s > %t.plain.cir
+//
+// RUN: cir-opt %s \
+// RUN:   -cir-structured-inline='policy=slot-a free-addressing=true \
+// RUN:   max-caller-size=9' \
+// RUN:   -o %t.on.g.cir
+// RUN: cir-opt %t.plain.cir \
+// RUN:   -cir-structured-inline='policy=slot-a free-addressing=true \
+// RUN:   max-caller-size=9' \
+// RUN:   -o %t.on.p.cir
+// RUN: sed -e '/cir.debug.value/d' %t.on.g.cir | cir-opt -o %t.on.g.stripped.cir
+// RUN: cir-opt %t.on.p.cir -o %t.on.p.again.cir
+// RUN: diff %t.on.g.stripped.cir %t.on.p.again.cir
+// RUN: FileCheck --input-file=%t.on.g.cir %s --check-prefix=INLINED
+//
+// RUN: cir-opt %s -cir-structured-inline='policy=slot-a \
+// RUN:   free-addressing=false threshold=13 max-caller-size=13' \
+// RUN:   -o %t.off.g.cir
+// RUN: cir-opt %t.plain.cir -cir-structured-inline='policy=slot-a \
+// RUN:   free-addressing=false threshold=13 max-caller-size=13' \
+// RUN:   -o %t.off.p.cir
+// RUN: sed -e '/cir.debug.value/d' %t.off.g.cir | cir-opt -o %t.off.g.stripped.cir
+// RUN: cir-opt %t.off.p.cir -o %t.off.p.again.cir
+// RUN: diff %t.off.g.stripped.cir %t.off.p.again.cir
+// RUN: FileCheck --input-file=%t.off.g.cir %s --check-prefix=INLINED
+//
+// RUN: cir-opt %s -cir-structured-inline='policy=slot-a \
+// RUN:   free-addressing=false max-caller-size=9' \
+// RUN:   -o - | FileCheck %s --check-prefix=COUNTED
+//
+// Debug values on address arithmetic: `@sized` and `@bigCaller` compute
+// member and element addresses that both a load and a debug value use. The
+// callee size and the caller size skip the debug values and, with
+// `free-addressing` on, the address arithmetic as well. `@sized` weighs 10
+// with it on and 13 with it off; `@bigCaller` weighs 8 and 12. The limits
+// are set at those sizes, so a size that counted a debug value, or counted
+// free address arithmetic with the option on, keeps the calls. With and
+// without the debug values the code is the same, with the option on and
+// off. With it off and the default threshold, `@sized` stays a call.
+
+!s32i = !cir.int<s, 32>
+!s64i = !cir.int<s, 64>
+!rec_S = !cir.record<struct "S" {!s32i, !s32i}>
+module {
+  cir.func @sized(%arg0: !cir.ptr<!rec_S>, %arg1: !s32i) -> !s32i {
+    %0 = cir.get_member %arg0[0] {name = "a"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+    %1 = cir.get_member %arg0[1] {name = "b"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+    %c1 = cir.const #cir.int<1> : !s64i
+    %2 = cir.ptr_stride %0, %c1 : (!cir.ptr<!s32i>, !s64i) -> !cir.ptr<!s32i>
+    cir.debug.value %0 {varInfo = "pa"} : !cir.ptr<!s32i>
+    cir.debug.value %2 {varInfo = "pn"} : !cir.ptr<!s32i>
+    cir.debug.value %1 {varInfo = "pb"} : !cir.ptr<!s32i>
+    %3 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    %4 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    %5 = cir.binop(add, %3, %4) nsw : !s32i
+    %6 = cir.binop(mul, %5, %arg1) nsw : !s32i
+    %7 = cir.binop(sub, %6, %3) nsw : !s32i
+    %8 = cir.binop(xor, %7, %4) : !s32i
+    %9 = cir.binop(or, %8, %arg1) : !s32i
+    %10 = cir.binop(and, %9, %5) : !s32i
+    %11 = cir.binop(add, %10, %6) nsw : !s32i
+    %12 = cir.binop(sub, %11, %7) nsw : !s32i
+    cir.return %12 : !s32i
+  }
+
+  // INLINED-LABEL: cir.func @useSized(
+  // INLINED-NOT: cir.call @sized
+  // INLINED: cir.return
+  // COUNTED-LABEL: cir.func @useSized(
+  // COUNTED: cir.call @sized
+  cir.func @useSized(%arg0: !cir.ptr<!rec_S>, %arg1: !s32i) -> !s32i {
+    %0 = cir.call @sized(%arg0, %arg1) : (!cir.ptr<!rec_S>, !s32i) -> !s32i
+    cir.return %0 : !s32i
+  }
+
+  cir.func @tiny(%arg0: !s32i) -> !s32i {
+    %0 = cir.binop(add, %arg0, %arg0) nsw : !s32i
+    cir.return %0 : !s32i
+  }
+
+  // INLINED-LABEL: cir.func @bigCaller(
+  // INLINED-NOT: cir.call @tiny
+  // INLINED: cir.return
+  cir.func @bigCaller(%arg0: !cir.ptr<!rec_S>) -> !s32i {
+    %0 = cir.get_member %arg0[0] {name = "a"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+    %1 = cir.get_member %arg0[1] {name = "b"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+    %2 = cir.get_member %arg0[0] {name = "a"} : !cir.ptr<!rec_S> -> !cir.ptr<!s32i>
+    %c1 = cir.const #cir.int<1> : !s64i
+    %3 = cir.ptr_stride %1, %c1 : (!cir.ptr<!s32i>, !s64i) -> !cir.ptr<!s32i>
+    cir.debug.value %0 {varInfo = "qa"} : !cir.ptr<!s32i>
+    cir.debug.value %3 {varInfo = "qn"} : !cir.ptr<!s32i>
+    cir.debug.value %2 {varInfo = "qc"} : !cir.ptr<!s32i>
+    %4 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    %5 = cir.load %3 : !cir.ptr<!s32i>, !s32i
+    %6 = cir.binop(add, %4, %5) nsw : !s32i
+    %7 = cir.binop(mul, %6, %4) nsw : !s32i
+    %8 = cir.binop(sub, %7, %5) nsw : !s32i
+    %9 = cir.call @tiny(%8) : (!s32i) -> !s32i
+    cir.return %9 : !s32i
+  }
+}

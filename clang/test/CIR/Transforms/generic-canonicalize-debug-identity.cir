@@ -1,0 +1,67 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-generic-canonicalize))' -o %t.g.cir
+// RUN: FileCheck %s --input-file=%t.g.cir
+// RUN: sed -e '/cir.debug/d' -e '/#cir.poison/d' -e '/cir.const #cir.int<7>/d' %t.g.cir > %t.g.stripped
+// RUN: sed -e '/cir.debug/d' %s \
+// RUN:   | cir-opt -pass-pipeline='builtin.module(cir.func(cir-generic-canonicalize))' \
+// RUN:   | sed -e '/cir.const #cir.int<7>/d' > %t.n.cir
+// RUN: diff %t.g.stripped %t.n.cir
+//
+// cir-generic-canonicalize makes the same code with and without debug ops
+// (-g). MLIR's driver keeps an op that debug ops use, or that holds one: it
+// counts debug uses, and a debug op declares no memory effects. So the pass
+// erases such ops itself, releasing their debug uses, and runs the driver
+// again. A scope that yields a value folds with debug ops in it.
+
+!s32i = !cir.int<s, 32>
+module {
+  cir.func private @use(!s32i)
+
+  // CHECK-LABEL: cir.func @dead_arith(
+  // CHECK-NEXT:    %[[P:.*]] = cir.const #cir.poison : !s32i
+  // CHECK-NEXT:    cir.call @use(%arg0)
+  // CHECK-NEXT:    cir.debug.value %[[P]] {varInfo = "y"} : !s32i
+  // CHECK-NEXT:    cir.return
+  cir.func @dead_arith(%arg0: !s32i) {
+    cir.call @use(%arg0) : (!s32i) -> ()
+    %0 = cir.binop(add, %arg0, %arg0) nsw : !s32i
+    cir.debug.value %0 {varInfo = "y"} : !s32i
+    cir.return
+  }
+
+  // A scope that holds only a debug value goes, as an empty one does.
+  // CHECK-LABEL: cir.func @debug_only_scope(
+  // CHECK-NOT:     cir.scope
+  // CHECK:         cir.return
+  cir.func @debug_only_scope(%arg0: !s32i) {
+    cir.call @use(%arg0) : (!s32i) -> ()
+    cir.scope {
+      cir.debug.value %arg0 {varInfo = "s"} : !s32i
+    }
+    cir.return
+  }
+
+  // A scope that yields a value folds with a debug value in it.
+  // CHECK-LABEL: cir.func @value_scope(
+  // CHECK-NOT:     cir.scope
+  // CHECK:         cir.call @use(%arg0)
+  cir.func @value_scope(%arg0: !s32i) {
+    %0 = cir.scope {
+      cir.debug.value %arg0 {varInfo = "v"} : !s32i
+      cir.yield %arg0 : !s32i
+    } : !s32i
+    cir.call @use(%0) : (!s32i) -> ()
+    cir.return
+  }
+
+  // A constant only a debug value uses stays exact, at the start.
+  // CHECK-LABEL: cir.func @dead_constant(
+  // CHECK-NEXT:    %[[C:.*]] = cir.const #cir.int<7> : !s32i
+  // CHECK-NEXT:    cir.call @use(%arg0)
+  // CHECK-NEXT:    cir.debug.value %[[C]] {varInfo = "c"} : !s32i
+  cir.func @dead_constant(%arg0: !s32i) {
+    cir.call @use(%arg0) : (!s32i) -> ()
+    %0 = cir.const #cir.int<7> : !s32i
+    cir.debug.value %0 {varInfo = "c"} : !s32i
+    cir.return
+  }
+}

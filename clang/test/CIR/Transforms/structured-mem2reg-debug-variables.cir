@@ -1,0 +1,107 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-mem2reg))' -o - | FileCheck %s
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-sroa))' -o - | FileCheck %s --check-prefix=SROA
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-sroa,cir-structured-mem2reg))' -o - | FileCheck %s --check-prefix=BOTH
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(mem2reg))' -o - | FileCheck %s --check-prefix=GENERIC
+//
+// Every variable a slot holds takes its values when cir-structured-mem2reg
+// promotes the slot: the one in `cir.debug_local`, each one in
+// `cir.debug_more_locals` (the other bindings of a structured binding, from
+// -fclangir-debug-info-at-cirgen), and each declared one. A variable whose
+// expression offsets into the slot or reads through it gets no value: the
+// stored value is not it. cir-sroa gives each member's slot the variables
+// that describe the member, each with a fragment.
+
+!s32i = !cir.int<s, 32>
+!rec_P = !cir.record<struct "P" {!s32i, !s32i}>
+#int = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "int", sizeInBits = 32, encoding = DW_ATE_signed>
+#file = #llvm.di_file<"t.cpp" in "/">
+#cu = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_C_plus_plus_14, file = #file, isOptimized = true, emissionKind = Full>
+#sp = #llvm.di_subprogram<id = distinct[1]<>, compileUnit = #cu, scope = #file, name = "binding", file = #file, line = 4, subprogramFlags = Definition>
+#x = #llvm.di_local_variable<scope = #sp, name = "x", file = #file, line = 5, type = #int>
+#y = #llvm.di_local_variable<scope = #sp, name = "y", file = #file, line = 5, type = #int>
+
+module {
+  cir.func private @use(!s32i)
+
+  // CHECK-LABEL: cir.func @recorded(
+  // CHECK-NOT:     cir.alloca
+  // CHECK:         cir.debug.value %arg0 {varInfo = "a"} : !s32i
+  // CHECK-NEXT:    cir.debug.value %arg0 {varInfo = "b"} : !s32i
+  // CHECK-NOT:     varInfo = "c"
+  // CHECK:         cir.if %arg1 {
+  // CHECK:           %[[ONE:.*]] = cir.const #cir.int<1> : !s32i
+  // CHECK-NEXT:      cir.debug.value %[[ONE]] {varInfo = "a"} : !s32i
+  // CHECK-NEXT:      cir.debug.value %[[ONE]] {varInfo = "b"} : !s32i
+  // CHECK-NOT:     varInfo = "c"
+  // CHECK:         cir.return
+  cir.func @recorded(%arg0: !s32i, %arg1: !cir.bool) {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["v", init] {alignment = 4 : i64, cir.debug_local = "a", cir.debug_local_loc = loc("t.cpp":3:7), cir.debug_more_locals = [["b", loc("t.cpp":3:9), unit], ["c", loc("t.cpp":3:11), #llvm.di_expression<[DW_OP_plus_uconst(4)]>]]}
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    cir.if %arg1 {
+      %1 = cir.const #cir.int<1> : !s32i
+      cir.store %1, %0 : !s32i, !cir.ptr<!s32i>
+      %2 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+      cir.call @use(%2) : (!s32i) -> ()
+    }
+    cir.return
+  }
+
+  // Two declarations on one slot each take every value.
+  // CHECK-LABEL: cir.func @declared(
+  // CHECK-NOT:     cir.debug.declare
+  // CHECK:         cir.debug.value %arg0 {varInfo = "x"} : !s32i
+  // CHECK-NEXT:    cir.debug.value %arg0 {varInfo = "y"} : !s32i
+  cir.func @declared(%arg0: !s32i) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["v", init] {alignment = 4 : i64}
+    cir.debug.declare %0 {varInfo = "x"} : !cir.ptr<!s32i>
+    cir.debug.declare %0 {varInfo = "y"} : !cir.ptr<!s32i>
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    %1 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %1 : !s32i
+  }
+
+  // A structured binding `auto [x, y] = p`, recorded as classic CodeGen
+  // records it: `x` at the slot's start, `y` 4 bytes in. Each member's slot
+  // holds the binding it holds whole, with no expression, and each takes its
+  // values.
+  // SROA-DAG:   #[[X:di_local_variable[0-9]*]] = #llvm.di_local_variable<{{.*}}name = "x"
+  // SROA-DAG:   #[[Y:di_local_variable[0-9]*]] = #llvm.di_local_variable<{{.*}}name = "y"
+  // SROA-LABEL: cir.func @binding(
+  // SROA-DAG:     cir.alloca !s32i, !cir.ptr<!s32i>, ["p.a", init] {alignment = 4 : i64, cir.debug_local = #[[X]], cir.debug_local_loc = #loc{{[0-9]*}}}
+  // SROA-DAG:     cir.alloca !s32i, !cir.ptr<!s32i>, ["p.b", init] {alignment = 4 : i64, cir.debug_local = #[[Y]], cir.debug_local_loc = #loc{{[0-9]*}}}
+  // SROA-NOT:     cir.debug_more_locals
+  // BOTH-DAG:   #[[BX:di_local_variable[0-9]*]] = #llvm.di_local_variable<{{.*}}name = "x"
+  // BOTH-DAG:   #[[BY:di_local_variable[0-9]*]] = #llvm.di_local_variable<{{.*}}name = "y"
+  // BOTH-LABEL: cir.func @binding(
+  // BOTH-NOT:     cir.alloca
+  // BOTH-DAG:     cir.debug.value %arg0 {varInfo = #[[BX]]} : !s32i
+  // BOTH-DAG:     cir.debug.value %arg1 {varInfo = #[[BY]]} : !s32i
+
+  cir.func @binding(%arg0: !s32i, %arg1: !s32i) -> !s32i {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init] {alignment = 4 : i64, cir.debug_local = #x, cir.debug_local_loc = loc("t.cpp":5:9), cir.debug_more_locals = [[#y, loc("t.cpp":5:12), #llvm.di_expression<[DW_OP_plus_uconst(4)]>]]}
+    %1 = cir.get_member %0[0] {name = "a"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %arg0, %1 : !s32i, !cir.ptr<!s32i>
+    %2 = cir.get_member %0[1] {name = "b"} : !cir.ptr<!rec_P> -> !cir.ptr<!s32i>
+    cir.store %arg1, %2 : !s32i, !cir.ptr<!s32i>
+    %3 = cir.load %1 : !cir.ptr<!s32i>, !s32i
+    %4 = cir.load %2 : !cir.ptr<!s32i>, !s32i
+    %5 = cir.binop(add, %3, %4) : !s32i
+    cir.return %5 : !s32i
+  }
+
+  // A record slot promoted whole (by generic mem2reg; the structured one
+  // keeps record slots): `x`, smaller than the slot at its start, is not the
+  // slot's value and gets none; `y`, 4 bytes in, gets none either.
+  // GENERIC-LABEL: cir.func @binding_whole(
+  // GENERIC-NOT:     cir.alloca
+  // GENERIC-NOT:     cir.debug.value
+  // GENERIC:         cir.return %arg0
+  cir.func @binding_whole(%arg0: !rec_P) -> !rec_P {
+    %0 = cir.alloca !rec_P, !cir.ptr<!rec_P>, ["p", init] {alignment = 4 : i64}
+    cir.debug.declare %0 {varInfo = #x} : !cir.ptr<!rec_P>
+    cir.debug.declare %0 {locationExpr = #llvm.di_expression<[DW_OP_plus_uconst(4)]>, varInfo = #y} : !cir.ptr<!rec_P>
+    cir.store %arg0, %0 : !rec_P, !cir.ptr<!rec_P>
+    %1 = cir.load %0 : !cir.ptr<!rec_P>, !rec_P
+    cir.return %1 : !rec_P
+  }
+}

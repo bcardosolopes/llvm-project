@@ -1,0 +1,54 @@
+// mem2reg turns the declaration of a promoted slot's variable into the values
+// stored to the slot, each after its store, and the value at a merge into a
+// value of the block argument it makes, as for llvm.intr.dbg.declare. A slot
+// that stays keeps its declaration and gets no value.
+//
+// RUN: cir-opt %s --mem2reg -o - | FileCheck %s
+
+!s32i = !cir.int<s, 32>
+#di_file = #llvm.di_file<"t.c" in "/">
+#di_cu = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_C11, file = #di_file, isOptimized = false, emissionKind = Full>
+#di_int = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "int", sizeInBits = 32, encoding = DW_ATE_signed>
+#di_sp = #llvm.di_subprogram<id = distinct[1]<>, compileUnit = #di_cu, scope = #di_file, name = "f", file = #di_file, line = 1, subprogramFlags = Definition>
+#di_x = #llvm.di_local_variable<scope = #di_sp, name = "x", file = #di_file, line = 2, type = #di_int>
+#di_y = #llvm.di_local_variable<scope = #di_sp, name = "y", file = #di_file, line = 3, type = #di_int>
+
+module {
+  // CHECK-LABEL: cir.func @promoted(%arg0: !s32i, %arg1: !cir.bool) -> !s32i
+  // CHECK-NOT:     cir.alloca
+  // CHECK-NOT:     cir.debug.declare
+  // CHECK:         cir.debug.value %arg0 {varInfo = #di_local_variable}
+  // CHECK:         cir.brcond %arg1 ^bb1, ^bb2(%arg0 : !s32i)
+  // CHECK:       ^bb1:
+  // CHECK-NEXT:    %[[C:.*]] = cir.const #cir.int<7> : !s32i
+  // CHECK-NEXT:    cir.debug.value %[[C]] {varInfo = #di_local_variable}
+  // CHECK-NEXT:    cir.br ^bb2(%[[C]] : !s32i)
+  // CHECK:       ^bb2(%[[M:.*]]: !s32i):
+  // CHECK-NEXT:    cir.debug.value %[[M]] {varInfo = #di_local_variable}
+  // CHECK-NEXT:    cir.return %[[M]] : !s32i
+  cir.func @promoted(%arg0: !s32i, %arg1: !cir.bool) -> !s32i {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["x", init] {alignment = 4 : i64}
+    cir.debug.declare %0 {varInfo = #di_x} : !cir.ptr<!s32i>
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    cir.brcond %arg1 ^bb1, ^bb2
+  ^bb1:
+    %1 = cir.const #cir.int<7> : !s32i
+    cir.store %1, %0 : !s32i, !cir.ptr<!s32i>
+    cir.br ^bb2
+  ^bb2:
+    %2 = cir.load %0 : !cir.ptr<!s32i>, !s32i
+    cir.return %2 : !s32i
+  }
+
+  // CHECK-LABEL: cir.func @kept(%arg0: !s32i) -> !cir.ptr<!s32i>
+  // CHECK:         %[[S:.*]] = cir.alloca
+  // CHECK-NEXT:    cir.debug.declare %[[S]] {varInfo = #di_local_variable1}
+  // CHECK-NOT:     cir.debug.value
+  // CHECK:         cir.return %[[S]]
+  cir.func @kept(%arg0: !s32i) -> !cir.ptr<!s32i> {
+    %0 = cir.alloca !s32i, !cir.ptr<!s32i>, ["y", init] {alignment = 4 : i64}
+    cir.debug.declare %0 {varInfo = #di_y} : !cir.ptr<!s32i>
+    cir.store %arg0, %0 : !s32i, !cir.ptr<!s32i>
+    cir.return %0 : !cir.ptr<!s32i>
+  }
+}

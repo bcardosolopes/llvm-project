@@ -1,0 +1,154 @@
+// RUN: cir-opt %s --cir-loop-opt="transforms=parallel" | FileCheck %s
+
+// Verifies LoopAnalysis::isKnownMemoryFree treats NVPTX architectural
+// coordinate registers (`tid.x`) and pure register math (`nvvm.fma.rn.f`) as
+// memory-free (unlocking `transformParallel` loop parallelization), while
+// keeping `nvvm.barrier0`, `nvvm.read.ptx.sreg.clock`, and
+// `nvvm.read.ptx.sreg.warpid` conservatively unknown.
+
+!u64i = !cir.int<u, 64>
+!s32i = !cir.int<s, 32>
+!arr_f = !cir.array<!cir.float x 64>
+!arr_i = !cir.array<!s32i x 64>
+
+module {
+  cir.global external @g_a = #cir.zero : !arr_f
+  cir.global external @g_out = #cir.zero : !arr_f
+  cir.global external @g_iout = #cir.zero : !arr_i
+
+  // 1. Positive: pure NVPTX tid.x + nvvm.fma.rn.f -> marked parallel!
+  // CHECK-LABEL: cir.func dso_local @pos_cuda_parallel_fma
+  // CHECK: cir.for
+  // CHECK: parallel = true
+  // CHECK: cir.return
+  cir.func dso_local @pos_cuda_parallel_fma(%n: !u64i, %k: !cir.float) {
+    cir.scope {
+      %i = cir.alloca !u64i, !cir.ptr<!u64i>, ["i", init]
+      %zero = cir.const #cir.int<0> : !u64i
+      cir.store %zero, %i : !u64i, !cir.ptr<!u64i>
+      cir.for : cond {
+        %iv = cir.load %i : !cir.ptr<!u64i>, !u64i
+        %c = cir.cmp(lt, %iv, %n) : !u64i, !cir.bool
+        cir.condition(%c)
+      } body {
+        %iv = cir.load %i : !cir.ptr<!u64i>, !u64i
+        %tid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.tid.x" : () -> !s32i
+        %ga = cir.get_global @g_a : !cir.ptr<!arr_f>
+        %ap = cir.get_element %ga[%iv : !u64i] : !cir.ptr<!arr_f> -> !cir.ptr<!cir.float>
+        %x = cir.load %ap : !cir.ptr<!cir.float>, !cir.float
+        %tf = cir.cast int_to_float %tid : !s32i -> !cir.float
+        %f = cir.call_llvm_intrinsic "nvvm.fma.rn.f" %x, %k, %tf : (!cir.float, !cir.float, !cir.float) -> !cir.float
+        %go = cir.get_global @g_out : !cir.ptr<!arr_f>
+        %op = cir.get_element %go[%iv : !u64i] : !cir.ptr<!arr_f> -> !cir.ptr<!cir.float>
+        cir.store %f, %op : !cir.float, !cir.ptr<!cir.float>
+        cir.yield
+      } step {
+        %iv = cir.load %i : !cir.ptr<!u64i>, !u64i
+        %one = cir.const #cir.int<1> : !u64i
+        %next = cir.binop(add, %iv, %one) : !u64i
+        cir.store %next, %i : !u64i, !cir.ptr<!u64i>
+        cir.yield
+      }
+    }
+    cir.return
+  }
+
+  // 2. NEGATIVE: nvvm.barrier0 -> MUST NOT be marked parallel!
+  // CHECK-LABEL: cir.func dso_local @neg_cuda_barrier
+  // CHECK: cir.for
+  // CHECK-NOT: parallel = true
+  // CHECK: cir.return
+  cir.func dso_local @neg_cuda_barrier(%n: !u64i) {
+    cir.scope {
+      %i = cir.alloca !u64i, !cir.ptr<!u64i>, ["i", init]
+      %zero = cir.const #cir.int<0> : !u64i
+      cir.store %zero, %i : !u64i, !cir.ptr<!u64i>
+      cir.for : cond {
+        %iv = cir.load %i : !cir.ptr<!u64i>, !u64i
+        %c = cir.cmp(lt, %iv, %n) : !u64i, !cir.bool
+        cir.condition(%c)
+      } body {
+        %iv = cir.load %i : !cir.ptr<!u64i>, !u64i
+        cir.call_llvm_intrinsic "nvvm.barrier0" : () -> ()
+        %ga = cir.get_global @g_a : !cir.ptr<!arr_f>
+        %ap = cir.get_element %ga[%iv : !u64i] : !cir.ptr<!arr_f> -> !cir.ptr<!cir.float>
+        %x = cir.load %ap : !cir.ptr<!cir.float>, !cir.float
+        %go = cir.get_global @g_out : !cir.ptr<!arr_f>
+        %op = cir.get_element %go[%iv : !u64i] : !cir.ptr<!arr_f> -> !cir.ptr<!cir.float>
+        cir.store %x, %op : !cir.float, !cir.ptr<!cir.float>
+        cir.yield
+      } step {
+        %iv = cir.load %i : !cir.ptr<!u64i>, !u64i
+        %one = cir.const #cir.int<1> : !u64i
+        %next = cir.binop(add, %iv, %one) : !u64i
+        cir.store %next, %i : !u64i, !cir.ptr<!u64i>
+        cir.yield
+      }
+    }
+    cir.return
+  }
+
+  // 3. NEGATIVE: nvvm.read.ptx.sreg.clock -> MUST NOT be marked parallel!
+  // CHECK-LABEL: cir.func dso_local @neg_cuda_clock
+  // CHECK: cir.for
+  // CHECK-NOT: parallel = true
+  // CHECK: cir.return
+  cir.func dso_local @neg_cuda_clock(%n: !u64i) {
+    cir.scope {
+      %i = cir.alloca !u64i, !cir.ptr<!u64i>, ["i", init]
+      %zero = cir.const #cir.int<0> : !u64i
+      cir.store %zero, %i : !u64i, !cir.ptr<!u64i>
+      cir.for : cond {
+        %iv = cir.load %i : !cir.ptr<!u64i>, !u64i
+        %c = cir.cmp(lt, %iv, %n) : !u64i, !cir.bool
+        cir.condition(%c)
+      } body {
+        %iv = cir.load %i : !cir.ptr<!u64i>, !u64i
+        %clk = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.clock" : () -> !s32i
+        %go = cir.get_global @g_iout : !cir.ptr<!arr_i>
+        %op = cir.get_element %go[%iv : !u64i] : !cir.ptr<!arr_i> -> !cir.ptr<!s32i>
+        cir.store %clk, %op : !s32i, !cir.ptr<!s32i>
+        cir.yield
+      } step {
+        %iv = cir.load %i : !cir.ptr<!u64i>, !u64i
+        %one = cir.const #cir.int<1> : !u64i
+        %next = cir.binop(add, %iv, %one) : !u64i
+        cir.store %next, %i : !u64i, !cir.ptr<!u64i>
+        cir.yield
+      }
+    }
+    cir.return
+  }
+
+  // 4. NEGATIVE: nvvm.read.ptx.sreg.warpid -> MUST NOT be marked parallel!
+  // CHECK-LABEL: cir.func dso_local @neg_cuda_warpid
+  // CHECK: cir.for
+  // CHECK-NOT: parallel = true
+  // CHECK: cir.return
+  cir.func dso_local @neg_cuda_warpid(%n: !u64i) {
+    cir.scope {
+      %i = cir.alloca !u64i, !cir.ptr<!u64i>, ["i", init]
+      %zero = cir.const #cir.int<0> : !u64i
+      cir.store %zero, %i : !u64i, !cir.ptr<!u64i>
+      cir.for : cond {
+        %iv = cir.load %i : !cir.ptr<!u64i>, !u64i
+        %c = cir.cmp(lt, %iv, %n) : !u64i, !cir.bool
+        cir.condition(%c)
+      } body {
+        %iv = cir.load %i : !cir.ptr<!u64i>, !u64i
+        %wid = cir.call_llvm_intrinsic "nvvm.read.ptx.sreg.warpid" : () -> !s32i
+        %go = cir.get_global @g_iout : !cir.ptr<!arr_i>
+        %op = cir.get_element %go[%iv : !u64i] : !cir.ptr<!arr_i> -> !cir.ptr<!s32i>
+        cir.store %wid, %op : !s32i, !cir.ptr<!s32i>
+        cir.yield
+      } step {
+        %iv = cir.load %i : !cir.ptr<!u64i>, !u64i
+        %one = cir.const #cir.int<1> : !u64i
+        %next = cir.binop(add, %iv, %one) : !u64i
+        cir.store %next, %i : !u64i, !cir.ptr<!u64i>
+        cir.yield
+      }
+    }
+    cir.return
+  }
+}

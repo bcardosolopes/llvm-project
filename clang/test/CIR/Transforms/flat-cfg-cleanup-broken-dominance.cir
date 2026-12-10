@@ -1,0 +1,77 @@
+// RUN: cir-opt --mlir-very-unsafe-disable-verifier-on-parsing --verify-each=false -cir-flat-cfg-cleanup %s --mlir-print-assume-verified -o - | FileCheck %s
+
+// The lowering runs with the verifier off, and computed gotos can reach it
+// with a use that its definition does not dominate. When an operation in a
+// block that the entry block reaches uses a value that does not dominate it,
+// cir-flat-cfg-cleanup leaves the function as it is: erasing an unreached
+// block would leave the use without its value, and a merge could make an
+// operation use its own result.
+
+!s32i = !cir.int<s, 32>
+
+module {
+  cir.func private @use(!s32i)
+
+  cir.func @reached_uses_unreached() {
+    cir.br ^bb2
+  ^bb1:
+    %0 = cir.const #cir.int<1> : !s32i
+    cir.br ^bb2
+  ^bb2:
+    cir.call @use(%0) : (!s32i) -> ()
+    cir.br ^bb3
+  ^bb3:
+    cir.return
+  }
+  // CHECK-LABEL: cir.func @reached_uses_unreached()
+  // CHECK-NEXT:    cir.br ^bb2
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    %[[ONE:.*]] = cir.const #cir.int<1>
+  // CHECK-NEXT:    cir.br ^bb2
+  // CHECK-NEXT:  ^bb2:
+  // CHECK-NEXT:    cir.call @use(%[[ONE]])
+  // CHECK-NEXT:    cir.br ^bb3
+  // CHECK-NEXT:  ^bb3:
+  // CHECK-NEXT:    cir.return
+
+  // Reached code whose dominance is broken: ^bb0 passes a value that ^bb1
+  // defines. ^bb1 has one predecessor; merging it would make %v use itself.
+  cir.func @self_reference(%arg0: !s32i) -> !s32i {
+    cir.br ^bb1(%v : !s32i)
+  ^bb1(%x: !s32i):
+    %c = cir.const #cir.int<1> : !s32i
+    %v = cir.binop(add, %x, %c) : !s32i
+    cir.return %v : !s32i
+  }
+  // CHECK-LABEL: cir.func @self_reference(
+  // CHECK-NEXT:    cir.br ^bb1(%[[V:.*]] : !s32i)
+  // CHECK-NEXT:  ^bb1(%{{.*}}: !s32i):
+  // CHECK-NEXT:    cir.const #cir.int<1>
+  // CHECK-NEXT:    %[[V]] = cir.binop(add
+
+  // A reached use of a value whose block does not dominate it.
+  cir.func @reached_not_dominated(%arg0: !s32i, %arg1: !cir.bool) -> !s32i {
+    cir.brcond %arg1 ^bb1, ^bb2
+  ^bb1:
+    %0 = cir.const #cir.int<7> : !s32i
+    cir.br ^bb3
+  ^bb2:
+    cir.br ^bb3
+  ^bb3:
+    cir.br ^bb4
+  ^bb4:
+    %1 = cir.binop(add, %0, %arg0) : !s32i
+    cir.return %1 : !s32i
+  }
+  // CHECK-LABEL: cir.func @reached_not_dominated(
+  // CHECK-NEXT:    cir.brcond %arg1 ^bb1, ^bb2
+  // CHECK-NEXT:  ^bb1:
+  // CHECK-NEXT:    cir.const #cir.int<7>
+  // CHECK-NEXT:    cir.br ^bb3
+  // CHECK-NEXT:  ^bb2:
+  // CHECK-NEXT:    cir.br ^bb3
+  // CHECK-NEXT:  ^bb3:
+  // CHECK-NEXT:    cir.br ^bb4
+  // CHECK-NEXT:  ^bb4:
+  // CHECK-NEXT:    cir.binop(add
+}

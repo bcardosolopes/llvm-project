@@ -55,3 +55,4 @@ __launch_bounds__(Args) void TestTemplateVariadicArgs(void) {} // expected-error
 
 template <int... Args>
 __launch_bounds__(1, 22, Args) void TestTemplateVariadicArgs2(void) {} // expected-error {{expression contains unexpanded parameter pack 'Args'}}
+// RUN: %clang_cc1 -std=c++11 -fsyntax-only -triple x86_64-unknown-linux-gnu -aux-triple nvptx64-nvidia-cuda -verify %s

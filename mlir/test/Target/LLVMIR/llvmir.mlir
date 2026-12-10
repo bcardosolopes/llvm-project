@@ -2675,6 +2675,20 @@ llvm.func @willreturn_call() {
 
 llvm.func @f()
 
+// CHECK-LABEL: @noreturn_call
+// CHECK: call void @f() #[[ATTRS:[0-9]+]]
+llvm.func @noreturn_call() {
+  llvm.call @f() {no_return} : () -> ()
+  llvm.return
+}
+
+// CHECK: #[[ATTRS]]
+// CHECK-SAME: noreturn
+
+// -----
+
+llvm.func @f()
+
 // CHECK-LABEL: @no_inline_call
 // CHECK: call void @f() #[[ATTRS:[0-9]+]]
 llvm.func @no_inline_call() {
@@ -3054,3 +3068,14 @@ llvm.mlir.global external @target_specific_attrs_only() {target_specific_attrs =
 // CHECK: @target_specific_attrs_combined = global i32 2, section "mysection", align 4 #[[ATTRS:[0-9]+]]
 // CHECK: attributes #[[ATTRS]] = { norecurse "bss-section"="my_bss.1" }
 llvm.mlir.global external @target_specific_attrs_combined(2 : i32) {alignment = 4 : i64, section = "mysection", target_specific_attrs = ["norecurse", ["bss-section", "my_bss.1"]]} : i32
+
+// -----
+
+// CHECK-LABEL: @select_branch_weights
+llvm.func @select_branch_weights(%arg0: i1, %arg1: i32, %arg2: i32) -> i32 {
+  // CHECK: select {{.*}}, !prof ![[NODE:[0-9]+]]
+  %0 = llvm.select %arg0, %arg1, %arg2 {branch_weights = array<i32 : 2000, 1>} : i1, i32
+  llvm.return %0 : i32
+}
+
+// CHECK: ![[NODE]] = !{!"branch_weights", i32 2000, i32 1}

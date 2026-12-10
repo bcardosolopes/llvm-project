@@ -1,0 +1,30 @@
+// RUN: cir-opt %s --cir-function-attrs --mlir-print-local-scope -o - \
+// RUN:   | FileCheck %s
+
+// A `get_global` marked `tls_init` stands for the call to the thread_local's
+// initializer that LoweringPrepare puts in front of it: the initializer may
+// call anything, so a function with such an access gets none of the
+// attributes that a function which calls nothing gets. An unmarked access
+// calls nothing.
+
+!s32i = !cir.int<s, 32>
+module attributes {cir.triple = "aarch64-unknown-linux-android29"} {
+  cir.global external tls_dyn @t = #cir.int<0> : !s32i
+
+  // CHECK-LABEL: cir.func dso_local @marked()
+  // CHECK-NOT:     extra(
+  // CHECK-SAME:    {
+  cir.func dso_local @marked() -> !s32i {
+    %p = cir.get_global thread_local tls_init @t : !cir.ptr<!s32i>
+    %v = cir.load %p : !cir.ptr<!s32i>, !s32i
+    cir.return %v : !s32i
+  }
+
+  // CHECK-LABEL: cir.func dso_local @unmarked()
+  // CHECK-SAME:    extra(#cir<extra({memory = array<i32: 1, 0, 0, 1>, nofree, norecurse, nosync, willreturn})>)
+  cir.func dso_local @unmarked() -> !s32i {
+    %p = cir.get_global thread_local @t : !cir.ptr<!s32i>
+    %v = cir.load %p : !cir.ptr<!s32i>, !s32i
+    cir.return %v : !s32i
+  }
+}

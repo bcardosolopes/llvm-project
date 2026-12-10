@@ -1,0 +1,56 @@
+// RUN: cir-opt %s -canonicalize --verify-each -o - | FileCheck %s
+// RUN: cir-opt %s -cse --verify-each -o - | FileCheck %s --check-prefix=CSE
+//
+// A volatile access, and an atomic one ordered more strongly than unordered,
+// declares a write of all memory beside its own effects, as LLVM keeps such
+// an access when nothing uses its result and does not move other accesses
+// across an ordered one. MLIR's dead-operation rule then leaves an unused
+// acquire, sequentially consistent or relaxed load in place, and an unused
+// volatile bit-field read; CSE does not merge two such loads. A plain or
+// unordered load that nothing uses still goes, and two plain loads still
+// merge.
+
+!s32i = !cir.int<s, 32>
+!u32i = !cir.int<u, 32>
+#bfi_b = #cir.bitfield_info<name = "b", storage_type = !u32i, size = 3, offset = 0, is_signed = true>
+module {
+  // CHECK-LABEL: cir.func @unused(
+  // CHECK-NEXT:    cir.load {{.*}}atomic(seq_cst)
+  // CHECK-NEXT:    cir.load {{.*}}atomic(acquire)
+  // CHECK-NEXT:    cir.load {{.*}}atomic(consume)
+  // CHECK-NEXT:    cir.load {{.*}}atomic(relaxed)
+  // CHECK-NEXT:    cir.load volatile
+  // CHECK-NEXT:    cir.get_bitfield {{.*}}is_volatile
+  // CHECK-NEXT:    cir.return
+  cir.func @unused(%arg0: !cir.ptr<!s32i>, %arg1: !cir.ptr<!u32i>) {
+    %0 = cir.load atomic(seq_cst) %arg0 : !cir.ptr<!s32i>, !s32i
+    %1 = cir.load atomic(acquire) %arg0 : !cir.ptr<!s32i>, !s32i
+    %2 = cir.load atomic(consume) %arg0 : !cir.ptr<!s32i>, !s32i
+    %3 = cir.load atomic(relaxed) %arg0 : !cir.ptr<!s32i>, !s32i
+    %4 = cir.load atomic(unordered) %arg0 : !cir.ptr<!s32i>, !s32i
+    %5 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+    %6 = cir.load volatile %arg0 : !cir.ptr<!s32i>, !s32i
+    %7 = cir.get_bitfield align(4) (#bfi_b, %arg1 {is_volatile} : !cir.ptr<!u32i>) -> !s32i
+    %8 = cir.get_bitfield align(4) (#bfi_b, %arg1 : !cir.ptr<!u32i>) -> !s32i
+    cir.return
+  }
+
+  // CSE-LABEL: cir.func @twice(
+  // CSE:         %[[A:.*]] = cir.load atomic(seq_cst) %arg0
+  // CSE-NEXT:    %[[B:.*]] = cir.load atomic(seq_cst) %arg0
+  // CSE-NEXT:    %[[C:.*]] = cir.load atomic(acquire) %arg0
+  // CSE-NEXT:    %[[D:.*]] = cir.load atomic(acquire) %arg0
+  // CSE-NEXT:    %[[E:.*]] = cir.load %arg0
+  // CSE-NEXT:    cir.call @use(%[[A]], %[[B]], %[[C]], %[[D]], %[[E]], %[[E]])
+  cir.func private @use(!s32i, !s32i, !s32i, !s32i, !s32i, !s32i)
+  cir.func @twice(%arg0: !cir.ptr<!s32i>) {
+    %0 = cir.load atomic(seq_cst) %arg0 : !cir.ptr<!s32i>, !s32i
+    %1 = cir.load atomic(seq_cst) %arg0 : !cir.ptr<!s32i>, !s32i
+    %2 = cir.load atomic(acquire) %arg0 : !cir.ptr<!s32i>, !s32i
+    %3 = cir.load atomic(acquire) %arg0 : !cir.ptr<!s32i>, !s32i
+    %4 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+    %5 = cir.load %arg0 : !cir.ptr<!s32i>, !s32i
+    cir.call @use(%0, %1, %2, %3, %4, %5) : (!s32i, !s32i, !s32i, !s32i, !s32i, !s32i) -> ()
+    cir.return
+  }
+}

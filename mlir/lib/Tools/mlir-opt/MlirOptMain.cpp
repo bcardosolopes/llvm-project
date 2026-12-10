@@ -101,6 +101,11 @@ struct MlirOptMainConfigCLOptions : public MlirOptMainConfig {
             cl::desc("Use specified bytecode when generating output"),
             cl::location(emitBytecodeVersion), cl::init(std::nullopt));
 
+    static cl::opt<std::string, /*ExternalStorage=*/true> bytecodeProducer(
+        "emit-bytecode-producer",
+        cl::desc("Record this producer when generating bytecode output"),
+        cl::location(emitBytecodeProducer), cl::init(""));
+
     static cl::opt<std::string, /*ExternalStorage=*/true> irdlFile(
         "irdl-file",
         cl::desc("IRDL file to register before processing the input"),
@@ -602,7 +607,13 @@ performActions(raw_ostream &os,
   // Print the output.
   TimingScope outputTiming = timing.nest("Output");
   if (config.shouldEmitBytecode()) {
-    BytecodeWriterConfig writerConfig(fallbackResourceMap);
+    std::optional<BytecodeWriterConfig> writerConfigStorage;
+    if (config.bytecodeProducerToEmit().empty())
+      writerConfigStorage.emplace(fallbackResourceMap);
+    else
+      writerConfigStorage.emplace(fallbackResourceMap,
+                                  config.bytecodeProducerToEmit());
+    BytecodeWriterConfig &writerConfig = *writerConfigStorage;
     if (auto v = config.bytecodeVersionToEmit())
       writerConfig.setDesiredBytecodeVersion(*v);
     if (config.shouldElideResourceDataFromBytecode())

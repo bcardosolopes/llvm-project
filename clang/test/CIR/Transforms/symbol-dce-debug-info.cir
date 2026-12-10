@@ -1,0 +1,131 @@
+// cir-symbol-dce does not take debug information for references. With `-g`,
+// a subprogram names its function by its linkage name, in the module's
+// `llvm.di_composite_types`, in a function's `cir.debug_subprogram` and in
+// the scope of each local variable a `cir.debug.value` names, and the
+// `cir.debug*` attributes carry names too. A function that only debug
+// information names goes, as it does without debug information. Strings
+// outside debug information stay references, also in an attribute that
+// holds debug information next to them.
+//
+// RUN: cir-opt %s --cir-symbol-dce --allow-unregistered-dialect -o - \
+// RUN:   | FileCheck %s
+
+!s32i = !cir.int<s, 32>
+#di_file = #llvm.di_file<"t.cpp" in "">
+#di_basic = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "int", sizeInBits = 32, encoding = DW_ATE_signed>
+#di_get = #llvm.di_subprogram<scope = #di_file, name = "get", linkageName = "_ZN1S3getEv", file = #di_file, line = 1, subprogramFlags = Optimized>
+#di_s = #llvm.di_composite_type<tag = DW_TAG_structure_type, name = "S", file = #di_file, line = 1, elements = #di_get>
+#di_inlined = #llvm.di_subprogram<scope = #di_file, name = "inlined", linkageName = "_ZL7inlinedv", file = #di_file, line = 2, subprogramFlags = Optimized>
+#di_var = #llvm.di_local_variable<scope = #di_inlined, name = "x", file = #di_file, line = 2, type = #di_basic>
+#di_root = #llvm.di_subprogram<scope = #di_file, name = "root", linkageName = "_ZL5namedv", file = #di_file, line = 3, subprogramFlags = Optimized>
+#di_both = #llvm.di_subprogram<scope = #di_file, name = "both", linkageName = "_ZL4bothv", file = #di_file, line = 4, subprogramFlags = Optimized>
+#di_tvp = #llvm.di_template_value_parameter<tag = DW_TAG_template_value_parameter, name = "F", global = "_ZL6tmplfnv">
+module attributes {
+  cir.global_ctors = [#cir.global_ctor<"_ZL6listedv", 65535>],
+  cir.debug_names = ["_ZL8modnamedv"],
+  llvm.di_composite_types = [#di_s],
+  llvm.dbg.dropped_template_value_globals = ["_ZL7droppedv"]
+} {
+  // An op without properties keeps its attributes in a dictionary: the
+  // entries named `cir.debug*` are not read.
+  "test.holder"() {cir.debug_name = "_ZL6dictdbv", other = "_ZL8dictkeepv"} : () -> ()
+
+  // CHECK-LABEL: cir.func @root(
+  // CHECK: cir.debug.value
+  cir.func @root(%arg0: !s32i) attributes {cir.debug_subprogram = #di_root, cir.names = [#di_s, "_ZL4keptv"], cir.params = [#di_tvp, #di_both]} {
+    cir.debug.value %arg0 {varInfo = #di_var} : !s32i
+    cir.call @_ZL4bothv() : () -> ()
+    cir.return
+  }
+
+  // A constant that only debug values use is debug information too. What it
+  // names goes, and its debug values take poison. A constant that the code
+  // also uses keeps what it names.
+  // CHECK-LABEL: cir.func @debugOnly(
+  // CHECK: %[[NOSTR:.*]] = cir.const #cir.poison : !cir.ptr<!s32i>
+  // CHECK-NEXT: cir.debug.value %[[NOSTR]] {varInfo = #di_{{.*}}}
+  // CHECK: %[[NOFN:.*]] = cir.const #cir.poison : !cir.ptr<!cir.func<()>>
+  // CHECK-NEXT: cir.debug.value %[[NOFN]] {varInfo = #di_{{.*}}}
+  // CHECK: %[[SHARED:.*]] = cir.const #cir.global_view<@_ZL6sharedv>
+  // CHECK: cir.debug.value %[[SHARED]] {varInfo = #di_{{.*}}}
+  // CHECK: cir.call %[[SHARED]]()
+  cir.func @debugOnly() {
+    %0 = cir.const #cir.global_view<@onlydebug> : !cir.ptr<!s32i>
+    cir.debug.value %0 {varInfo = #di_var} : !cir.ptr<!s32i>
+    %1 = cir.const #cir.global_view<@_ZL7dbgonlyv> : !cir.ptr<!cir.func<()>>
+    cir.debug.value %1 {varInfo = #di_var} : !cir.ptr<!cir.func<()>>
+    %2 = cir.const #cir.global_view<@_ZL6sharedv> : !cir.ptr<!cir.func<()>>
+    cir.debug.value %2 {varInfo = #di_var} : !cir.ptr<!cir.func<()>>
+    cir.call %2() : (!cir.ptr<!cir.func<()>>) -> ()
+    cir.return
+  }
+  // CHECK-NOT: @onlydebug
+  cir.global "private" internal @onlydebug = #cir.int<7> : !s32i
+  // CHECK-NOT: @_ZL7dbgonlyv
+  cir.func internal private @_ZL7dbgonlyv() {
+    cir.return
+  }
+  // CHECK: cir.func internal private @_ZL6sharedv()
+  cir.func internal private @_ZL6sharedv() {
+    cir.return
+  }
+
+  // CHECK: cir.global external @var
+  cir.global external @var = #cir.int<0> : !s32i {cir.debug.builtin_name = "_ZL7bynamev"}
+
+  // Named only by debug information: they go.
+  // CHECK-NOT: @_ZN1S3getEv
+  cir.func comdat linkonce_odr @_ZN1S3getEv() {
+    cir.return
+  }
+  // CHECK-NOT: @_ZL7inlinedv
+  cir.func internal private @_ZL7inlinedv() {
+    cir.return
+  }
+  // CHECK-NOT: @_ZL5namedv
+  cir.func internal private @_ZL5namedv() {
+    cir.return
+  }
+  // CHECK-NOT: @_ZL7bynamev
+  cir.func internal private @_ZL7bynamev() {
+    cir.return
+  }
+  // CHECK-NOT: @_ZL8modnamedv
+  cir.func internal private @_ZL8modnamedv() {
+    cir.return
+  }
+  // A template value parameter names its global without referencing it:
+  // the function goes. The translation then writes a uniqued parameter
+  // without a value, where LLVM's GlobalDCE leaves a distinct one; the DWARF
+  // is the same.
+  // CHECK-NOT: @_ZL6tmplfnv
+  cir.func internal private @_ZL6tmplfnv() {
+    cir.return
+  }
+  // CHECK-NOT: @_ZL7droppedv
+  cir.func internal private @_ZL7droppedv() {
+    cir.return
+  }
+  // CHECK-NOT: @_ZL6dictdbv
+  cir.func internal private @_ZL6dictdbv() {
+    cir.return
+  }
+
+  // Named by strings outside debug information, or called: they stay.
+  // CHECK: cir.func internal private @_ZL4bothv()
+  cir.func internal private @_ZL4bothv() {
+    cir.return
+  }
+  // CHECK: cir.func internal private @_ZL8dictkeepv()
+  cir.func internal private @_ZL8dictkeepv() {
+    cir.return
+  }
+  // CHECK: cir.func internal private @_ZL4keptv()
+  cir.func internal private @_ZL4keptv() {
+    cir.return
+  }
+  // CHECK: cir.func internal private @_ZL6listedv()
+  cir.func internal private @_ZL6listedv() {
+    cir.return
+  }
+}

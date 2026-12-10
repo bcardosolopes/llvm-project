@@ -89,6 +89,14 @@ def DIScopeForLLVMFuncOpPass : Pass<"ensure-debug-info-scope-on-llvm-func", "::m
 	     clEnumValN(::mlir::LLVM::DIEmissionKind::LineTablesOnly, "LineTablesOnly", "LineTablesOnly (default)"),
 	     clEnumValN(::mlir::LLVM::DIEmissionKind::DebugDirectivesOnly, "DebugDirectivesOnly", "DebugDirectivesOnly")
 	   )}]>,
+    Option<"perFunctionCompileUnit", "per-function-compile-unit", "bool",
+    /*default=*/"false",
+    "Give a subprogram only to a function whose location is fused with a "
+    "compile unit, in that unit, and drop the fused unit; leave the other "
+    "functions and the module's unit alone. A module linked from several "
+    "translation units keeps each function in its own unit this way. A "
+    "function with key-instructions atom groups in its locations gets a "
+    "subprogram with key instructions.">,
   ];
 }
 

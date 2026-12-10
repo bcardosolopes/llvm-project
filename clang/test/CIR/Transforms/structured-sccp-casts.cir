@@ -1,0 +1,381 @@
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp{evaluate-casts=true}))' -o %t.cir
+// RUN: FileCheck %s --input-file=%t.cir
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp{evaluate-casts=true solver-only=true}))' -o %t.solver.cir
+// RUN: diff %t.cir %t.solver.cir
+// RUN: cir-opt %s -pass-pipeline='builtin.module(cir.func(cir-structured-sccp{evaluate-casts=true}))' -mlir-pass-statistics -o /dev/null 2>&1 | FileCheck %s --check-prefix=STATS
+//
+// With evaluate-casts, the analysis evaluates integral, int_to_bool,
+// bool_to_int and ptr_to_bool casts of constants before the folder sees
+// them. The folder folds all four, but its cast-chain rule comes first and
+// maps int_to_bool(bool_to_int(c)), a C comparison used as a condition, to c,
+// which is not an operand, so the result stays unknown (@chain_cond).
+
+!s8i = !cir.int<s, 8>
+!u8i = !cir.int<u, 8>
+!s32i = !cir.int<s, 32>
+#true = #cir.bool<true> : !cir.bool
+
+!s16i = !cir.int<s, 16>
+!u32i = !cir.int<u, 32>
+!s64i = !cir.int<s, 64>
+!s1i = !cir.int<s, 1>
+#false = #cir.bool<false> : !cir.bool
+
+module {
+  cir.global "private" external @gw : !s32i
+  cir.func private @use8(!u8i)
+  cir.func private @use16(!s16i)
+  cir.func private @useu(!u32i)
+  cir.func private @use64(!s64i)
+  cir.func private @use1(!s1i)
+  cir.func private @useb(!cir.bool)
+  cir.func private @usev(!cir.vector<2 x !s64i>)
+  cir.func private @g() -> !s32i
+  cir.func private @use(!s32i)
+  cir.func private @gb() -> !cir.bool
+
+  // `do { } while (0)`: the 0 reaches the condition through int_to_bool.
+  // CHECK-LABEL: cir.func @do_while_zero
+  // CHECK-NOT:     cir.do
+  // CHECK:         cir.call @use
+  // CHECK-NOT:     cir.do
+  // CHECK:         cir.return
+  cir.func @do_while_zero() {
+    %z = cir.const #cir.int<0> : !s32i
+    cir.scope {
+      cir.do {
+        cir.call @use(%z) : (!s32i) -> ()
+        cir.yield
+      } while {
+        %b = cir.cast int_to_bool %z : !s32i -> !cir.bool
+        cir.condition(%b)
+      }
+    }
+    cir.return
+  }
+
+  // A null pointer tested for truth: only the else branch remains.
+  // CHECK-LABEL: cir.func @null_check
+  // CHECK-NOT:     cir.if
+  // CHECK:         %[[TWO:.*]] = cir.const #cir.int<2> : !s32i
+  // CHECK:         cir.call @use(%[[TWO]])
+  // CHECK-NOT:     #cir.int<1> : !s32i
+  cir.func @null_check() {
+    %p = cir.const #cir.ptr<null> : !cir.ptr<!s32i>
+    %b = cir.cast ptr_to_bool %p : !cir.ptr<!s32i> -> !cir.bool
+    cir.if %b {
+      %one = cir.const #cir.int<1> : !s32i
+      cir.call @use(%one) : (!s32i) -> ()
+    } else {
+      %two = cir.const #cir.int<2> : !s32i
+      cir.call @use(%two) : (!s32i) -> ()
+    }
+    cir.return
+  }
+
+  // bool_to_int of true, and integral casts of a constant that is a region
+  // result rather than a cir.const, so the folder does not see it.
+  // CHECK-LABEL: cir.func @bool_and_integral
+  // CHECK-DAG:     %[[ONE:.*]] = cir.const #cir.int<1> : !s32i
+  // CHECK-DAG:     %[[M1:.*]] = cir.const #cir.int<-1> : !s32i
+  // CHECK-DAG:     %[[FF:.*]] = cir.const #cir.int<255> : !s32i
+  // CHECK:         cir.call @use(%[[ONE]])
+  // CHECK:         cir.call @use(%[[M1]])
+  // CHECK:         cir.call @use(%[[FF]])
+  // CHECK-NOT:     cir.cast
+  cir.func @bool_and_integral(%c: !cir.bool) {
+    %t = cir.const #true
+    %i = cir.cast bool_to_int %t : !cir.bool -> !s32i
+    cir.call @use(%i) : (!s32i) -> ()
+    %r = cir.ternary(%c, true {
+      %a = cir.const #cir.int<-1> : !s8i
+      cir.yield %a : !s8i
+    }, false {
+      %b = cir.const #cir.int<-1> : !s8i
+      cir.yield %b : !s8i
+    }) : (!cir.bool) -> !s8i
+    %s = cir.cast integral %r : !s8i -> !s32i
+    cir.call @use(%s) : (!s32i) -> ()
+    %u = cir.ternary(%c, true {
+      %a = cir.const #cir.int<255> : !u8i
+      cir.yield %a : !u8i
+    }, false {
+      %b = cir.const #cir.int<255> : !u8i
+      cir.yield %b : !u8i
+    }) : (!cir.bool) -> !u8i
+    %z = cir.cast integral %u : !u8i -> !s32i
+    cir.call @use(%z) : (!s32i) -> ()
+    cir.return
+  }
+
+  // A do with its own break keeps its loop: the break has no structured
+  // target once the loop goes. Its condition becomes a constant.
+  // CHECK-LABEL: cir.func @do_with_break
+  // CHECK:         cir.do
+  // CHECK:         cir.break
+  // CHECK:         cir.condition
+  cir.func @do_with_break() {
+    %z = cir.const #cir.int<0> : !s32i
+    cir.scope {
+      cir.do {
+        %g = cir.call @gb() : () -> !cir.bool
+        cir.if %g {
+          cir.break
+        }
+        cir.call @use(%z) : (!s32i) -> ()
+        cir.yield
+      } while {
+        %b = cir.cast int_to_bool %z : !s32i -> !cir.bool
+        cir.condition(%b)
+      }
+    }
+    cir.return
+  }
+
+  // Auditor's shapes (38fb4299). A ptr_to_bool of a global's address stays
+  // (the symbol may be weak); poison folds to poison, undef stays.
+  // CHECK-LABEL: cir.func @ptrs
+  // CHECK:         %[[F:.*]] = cir.const #false
+  // CHECK:         %[[T:.*]] = cir.const #true
+  // CHECK:         cir.call @useb(%[[T]])
+  // CHECK:         cir.const #cir.global_view<@gw>
+  // CHECK-NEXT:    cir.cast ptr_to_bool
+  // CHECK:         cir.cast ptr_to_bool %arg0
+  // CHECK:         cir.call @useb(%[[F]])
+  // CHECK-LABEL: cir.func @vec_poison
+  // CHECK:         cir.const #cir.poison : !cir.bool
+  // CHECK:         cir.cast integral %{{.*}} : !cir.vector<2 x !s32i> -> !cir.vector<2 x !s64i>
+  // CHECK:         cir.const #cir.undef : !s32i
+  // CHECK-NEXT:    cir.cast int_to_bool
+  // CHECK:         cir.cast integral %{{.*}} : !s32i -> !s64i
+
+
+  // C chain: (a == b) is int, the condition converts it back to bool.
+  // The folder's cast-chain rule maps int_to_bool(bool_to_int(c)) to c,
+  // which is not an operand: unknown without evaluate-casts.
+  cir.func @chain_cond(%x: !s32i) {
+    %one = cir.const #cir.int<1> : !s32i
+    %two = cir.const #cir.int<2> : !s32i
+    %s = cir.binop(add, %one, %one) : !s32i
+    %cmp = cir.cmp(eq, %s, %two) : !s32i, !cir.bool
+    %i = cir.cast bool_to_int %cmp : !cir.bool -> !s32i
+    %b = cir.cast int_to_bool %i : !s32i -> !cir.bool
+    cir.if %b {
+      cir.call @use(%x) : (!s32i) -> ()
+    } else {
+      cir.call @use(%one) : (!s32i) -> ()
+    }
+    %t = cir.const #true
+    %ti = cir.cast bool_to_int %t : !cir.bool -> !s32i
+    %tb = cir.cast int_to_bool %ti : !s32i -> !cir.bool
+    cir.call @useb(%tb) : (!cir.bool) -> ()
+    cir.return
+  }
+
+  // do { } while (0) with a continue in a case of a switch in its body:
+  // the continue is the do's own; the loop stays.
+  cir.func @do_switch_continue(%x: !s32i) {
+    %z = cir.const #cir.int<0> : !s32i
+    cir.do {
+      cir.switch (%x : !s32i) {
+        cir.case (equal, [#cir.int<1> : !s32i]) {
+          cir.continue
+        }
+        cir.yield
+      }
+      cir.call @use(%x) : (!s32i) -> ()
+      cir.yield
+    } while {
+      %b = cir.cast int_to_bool %z : !s32i -> !cir.bool
+      cir.condition(%b)
+    }
+    cir.return
+  }
+
+  // do { } while (0) whose only breaks belong to a nested loop and a nested
+  // switch: the do may go.
+  cir.func @do_nested_breaks(%x: !s32i, %c: !cir.bool) {
+    %z = cir.const #cir.int<0> : !s32i
+    cir.do {
+      cir.while {
+        cir.condition(%c)
+      } do {
+        cir.break
+      }
+      cir.switch (%x : !s32i) {
+        cir.case (equal, [#cir.int<1> : !s32i]) {
+          cir.break
+        }
+        cir.yield
+      }
+      cir.call @use(%x) : (!s32i) -> ()
+      cir.yield
+    } while {
+      %b = cir.cast int_to_bool %z : !s32i -> !cir.bool
+      cir.condition(%b)
+    }
+    cir.return
+  }
+
+  // do { } while (0) with a continue deep in a ternary's scope: stays.
+  cir.func @do_deep_continue(%c: !cir.bool) {
+    %z = cir.const #cir.int<0> : !s32i
+    cir.do {
+      %r = cir.ternary(%c, true {
+        cir.scope {
+          cir.continue
+        }
+        cir.unreachable
+      }, false {
+        %a = cir.const #cir.int<3> : !s32i
+        cir.yield %a : !s32i
+      }) : (!cir.bool) -> !s32i
+      cir.call @use(%r) : (!s32i) -> ()
+      cir.yield
+    } while {
+      %b = cir.cast int_to_bool %z : !s32i -> !cir.bool
+      cir.condition(%b)
+    }
+    cir.return
+  }
+
+  // while (0) with a continue, for (; 0; ) with a step: both go.
+  cir.func @while_for_zero(%x: !s32i) {
+    %z = cir.const #cir.int<0> : !s32i
+    cir.while {
+      %b = cir.cast int_to_bool %z : !s32i -> !cir.bool
+      cir.condition(%b)
+    } do {
+      cir.call @use(%x) : (!s32i) -> ()
+      cir.continue
+    }
+    cir.for : cond {
+      %b = cir.cast int_to_bool %z : !s32i -> !cir.bool
+      cir.condition(%b)
+    } body {
+      cir.call @use(%x) : (!s32i) -> ()
+      cir.yield
+    } step {
+      cir.call @use(%z) : (!s32i) -> ()
+      cir.yield
+    }
+    cir.return
+  }
+
+  // do { } while (0) whose body returns and holds a slot: a scope.
+  cir.func @do_return_slot(%x: !s32i) -> !s32i {
+    %z = cir.const #cir.int<0> : !s32i
+    cir.do {
+      %p = cir.alloca !s32i, !cir.ptr<!s32i>, ["t", init] {alignment = 4 : i64}
+      cir.store %x, %p : !s32i, !cir.ptr<!s32i>
+      %v = cir.load %p : !cir.ptr<!s32i>, !s32i
+      cir.return %v : !s32i
+    } while {
+      %b = cir.cast int_to_bool %z : !s32i -> !cir.bool
+      cir.condition(%b)
+    }
+    cir.return %z : !s32i
+  }
+
+  // Pointers: a non-null integer address is true; the address of a global
+  // (which may be weak) and an unknown pointer stay.
+  cir.func @ptrs(%q: !cir.ptr<!s32i>) {
+    %p4 = cir.const #cir.ptr<4 : i64> : !cir.ptr<!s32i>
+    %b4 = cir.cast ptr_to_bool %p4 : !cir.ptr<!s32i> -> !cir.bool
+    cir.call @useb(%b4) : (!cir.bool) -> ()
+    %pg = cir.const #cir.global_view<@gw> : !cir.ptr<!s32i>
+    %bg = cir.cast ptr_to_bool %pg : !cir.ptr<!s32i> -> !cir.bool
+    cir.call @useb(%bg) : (!cir.bool) -> ()
+    %bq = cir.cast ptr_to_bool %q : !cir.ptr<!s32i> -> !cir.bool
+    cir.call @useb(%bq) : (!cir.bool) -> ()
+    %pn = cir.const #cir.ptr<null> : !cir.ptr<!s32i>
+    %bn = cir.cast ptr_to_bool %pn : !cir.ptr<!s32i> -> !cir.bool
+    cir.call @useb(%bn) : (!cir.bool) -> ()
+    cir.return
+  }
+
+  // Integral casts: sign by the source, truncation, same width.
+  cir.func @integrals(%c: !cir.bool) {
+    %m1 = cir.ternary(%c, true {
+      %a = cir.const #cir.int<-1> : !s8i
+      cir.yield %a : !s8i
+    }, false {
+      %b = cir.const #cir.int<-1> : !s8i
+      cir.yield %b : !s8i
+    }) : (!cir.bool) -> !s8i
+    %u = cir.cast integral %m1 : !s8i -> !u32i
+    cir.call @useu(%u) : (!u32i) -> ()
+    %w = cir.ternary(%c, true {
+      %a = cir.const #cir.int<300> : !s32i
+      cir.yield %a : !s32i
+    }, false {
+      %b = cir.const #cir.int<300> : !s32i
+      cir.yield %b : !s32i
+    }) : (!cir.bool) -> !s32i
+    %t8 = cir.cast integral %w : !s32i -> !u8i
+    cir.call @use8(%t8) : (!u8i) -> ()
+    %big = cir.ternary(%c, true {
+      %a = cir.const #cir.int<-70000> : !s64i
+      cir.yield %a : !s64i
+    }, false {
+      %b = cir.const #cir.int<-70000> : !s64i
+      cir.yield %b : !s64i
+    }) : (!cir.bool) -> !s64i
+    %t16 = cir.cast integral %big : !s64i -> !s16i
+    cir.call @use16(%t16) : (!s16i) -> ()
+    %su = cir.cast integral %w : !s32i -> !u32i
+    cir.call @useu(%su) : (!u32i) -> ()
+    %max = cir.ternary(%c, true {
+      %a = cir.const #cir.int<4294967295> : !u32i
+      cir.yield %a : !u32i
+    }, false {
+      %b = cir.const #cir.int<4294967295> : !u32i
+      cir.yield %b : !u32i
+    }) : (!cir.bool) -> !u32i
+    %z64 = cir.cast integral %max : !u32i -> !s64i
+    cir.call @use64(%z64) : (!s64i) -> ()
+    cir.return
+  }
+
+  // bool_to_int into several widths, signed 1-bit included.
+  cir.func @bools(%c: !cir.bool) {
+    %t = cir.ternary(%c, true {
+      %a = cir.const #true
+      cir.yield %a : !cir.bool
+    }, false {
+      %b = cir.const #true
+      cir.yield %b : !cir.bool
+    }) : (!cir.bool) -> !cir.bool
+    %i8 = cir.cast bool_to_int %t : !cir.bool -> !u8i
+    cir.call @use8(%i8) : (!u8i) -> ()
+    %i64 = cir.cast bool_to_int %t : !cir.bool -> !s64i
+    cir.call @use64(%i64) : (!s64i) -> ()
+    %i1 = cir.cast bool_to_int %t : !cir.bool -> !s1i
+    cir.call @use1(%i1) : (!s1i) -> ()
+    %n = cir.cast int_to_bool %i64 : !s64i -> !cir.bool
+    cir.call @useb(%n) : (!cir.bool) -> ()
+    cir.return
+  }
+
+  // Vector casts and poison/undef are left alone.
+  cir.func @vec_poison() {
+    %v = cir.const #cir.const_vector<[#cir.int<1> : !s32i, #cir.int<-3> : !s32i]> : !cir.vector<2 x !s32i>
+    %w = cir.cast integral %v : !cir.vector<2 x !s32i> -> !cir.vector<2 x !s64i>
+    cir.call @usev(%w) : (!cir.vector<2 x !s64i>) -> ()
+    %p = cir.const #cir.poison : !s32i
+    %pb = cir.cast int_to_bool %p : !s32i -> !cir.bool
+    cir.call @useb(%pb) : (!cir.bool) -> ()
+    %u = cir.const #cir.undef : !s32i
+    %ub = cir.cast int_to_bool %u : !s32i -> !cir.bool
+    cir.call @useb(%ub) : (!cir.bool) -> ()
+    %ui = cir.cast integral %u : !s32i -> !s64i
+    cir.call @use64(%ui) : (!s64i) -> ()
+    cir.return
+  }
+
+}
+
+// STATS: StructuredSCCP
+// STATS-DAG: (S) 2 loops-unwrapped
+// STATS-DAG: (S) 2 loops-erased
+// STATS-DAG: (S) 2 ifs-folded
