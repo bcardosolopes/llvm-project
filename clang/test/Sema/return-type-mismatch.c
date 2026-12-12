@@ -2,6 +2,8 @@
 // RUN: %clang_cc1 -Wno-return-type -Wreturn-mismatch -fsyntax-only -verify=return-mismatch %s
 // RUN: %if cir-enabled %{ %clang_cc1 -fclangir -emit-cir -triple x86_64-unknown-linux-gnu -fclangir-analysis-warnings=return-type -Wno-error=return-type -Wno-return-mismatch -verify=return-type %s -o /dev/null %}
 // RUN: %if cir-enabled %{ %clang_cc1 -fclangir -emit-cir -triple x86_64-unknown-linux-gnu -fclangir-analysis-warnings=return-type -Wno-return-type -Wreturn-mismatch -verify=return-mismatch %s -o /dev/null %}
+// RUN: %if cir-enabled %{ %clang_cc1 -fclangir -fsyntax-only -triple x86_64-unknown-linux-gnu -fclangir-analysis-warnings=return-type -Wno-error=return-type -Wno-return-mismatch -verify=return-type %s %}
+// RUN: %if cir-enabled %{ %clang_cc1 -fclangir -fsyntax-only -triple x86_64-unknown-linux-gnu -fclangir-analysis-warnings=return-type -Wno-return-type -Wreturn-mismatch -verify=return-mismatch %s %}
 
 int foo(void) __attribute__((noreturn));
 int bar(void);

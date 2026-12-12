@@ -37,6 +37,9 @@ public:
     EmitLLVM,
     EmitBC,
     EmitObj,
+    /// No output. CIRGen emits only the bodies the ClangIR analysis warnings
+    /// read (-fsyntax-only).
+    AnalysisOnly,
   };
 
 private:
@@ -106,6 +109,13 @@ class EmitObjAction : public CIRGenAction {
 
 public:
   EmitObjAction();
+};
+
+class AnalysisOnlyAction : public CIRGenAction {
+  virtual void anchor();
+
+public:
+  AnalysisOnlyAction();
 };
 
 } // namespace cir

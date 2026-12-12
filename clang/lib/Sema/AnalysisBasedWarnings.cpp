@@ -3287,8 +3287,16 @@ void clang::sema::AnalysisBasedWarnings::IssueWarnings(
              : (fscope->isCoroutine()
                     ? CheckFallThroughDiagnostics::MakeForCoroutine(D)
                     : CheckFallThroughDiagnostics::MakeForFunction(S, D)));
-    if (isReturnTypeIssuedByClangIR(*this, D))
+    if (isReturnTypeIssuedByClangIR(*this, D)) {
+      // Record the bodies the warning reads, for -fsyntax-only to emit.
+      const auto *FD = cast<FunctionDecl>(D);
+      if ((fscope->isCoroutine() || !FD->getReturnType()->isVoidType()) &&
+          !FD->isNoReturn() && !FD->hasAttr<InferredNoReturnAttr>() &&
+          !Diags.isIgnored(CD.diag_FallThrough_ReturnsNonVoid,
+                           FD->getLocation()))
+        ClangIRBodies.push_back(FD);
       CD.diag_FallThrough_ReturnsNonVoid = 0;
+    }
     CheckFallThroughForBody(S, D, Body, BlockType, CD, AC);
   }
 

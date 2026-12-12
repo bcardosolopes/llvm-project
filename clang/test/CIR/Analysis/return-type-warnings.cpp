@@ -44,6 +44,9 @@ int ignored(int x) {
 // CIR: return-type-warnings.cpp:25:20: note: in instantiation of function template specialization 'instantiated<int>' requested here
 // CIR-NOT: warning:
 
+// With -fsyntax-only, ClangIR issues them too.
+// RUN: %clang_cc1 -triple x86_64-unknown-linux-gnu -fclangir -fsyntax-only -fclangir-analysis-warnings=return-type -Wreturn-type -Wunused-variable %s 2>&1 | FileCheck %s --check-prefix=CIR
+
 // ERROR: return-type-warnings.cpp:17:1: error: non-void function does not return a value in all control paths
 // ERROR: return-type-warnings.cpp:24:1: error: non-void function does not return a value in all control paths
 

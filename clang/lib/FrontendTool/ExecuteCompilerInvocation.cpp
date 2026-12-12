@@ -130,7 +130,13 @@ CreateFrontendBaseAction(CompilerInstance &CI) {
   case GenerateInterfaceStubs:
     return std::make_unique<GenerateInterfaceStubsAction>();
   case InitOnly:               return std::make_unique<InitOnlyAction>();
-  case ParseSyntaxOnly:        return std::make_unique<SyntaxOnlyAction>();
+  case ParseSyntaxOnly:
+#if CLANG_ENABLE_CIR
+    // ClangIR issues its analysis warnings from CIR, so CIRGen still runs.
+    if (UseCIR && !CI.getFrontendOpts().ClangIRAnalysisWarnings.empty())
+      return std::make_unique<cir::AnalysisOnlyAction>();
+#endif
+    return std::make_unique<SyntaxOnlyAction>();
   case ModuleFileInfo:         return std::make_unique<DumpModuleInfoAction>();
   case VerifyPCH:
     return std::make_unique<VerifyPCHAction>();

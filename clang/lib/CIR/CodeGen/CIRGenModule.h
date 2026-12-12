@@ -676,8 +676,16 @@ public:
   // referenced. These get code generated when the module is done.
   std::vector<clang::GlobalDecl> deferredDeclsToEmit;
   void addDeferredDeclToEmit(clang::GlobalDecl GD) {
-    deferredDeclsToEmit.emplace_back(GD);
+    if (!emitsBodiesForAnalysisOnly)
+      deferredDeclsToEmit.emplace_back(GD);
   }
+
+  /// Set by emitBodiesForAnalysis: references emit declarations only.
+  bool emitsBodiesForAnalysisOnly = false;
+
+  /// Emit the bodies of \p fds for analysis only: no thunks or vtables, and
+  /// what they reference stays a declaration.
+  void emitBodiesForAnalysis(llvm::ArrayRef<const clang::FunctionDecl *> fds);
 
   void emitTopLevelDecl(clang::Decl *decl);
 
@@ -753,7 +761,8 @@ public:
                                 CIRGenFunction *cgf = nullptr);
 
   void addDeferredVTable(const CXXRecordDecl *rd) {
-    deferredVTables.push_back(rd);
+    if (!emitsBodiesForAnalysisOnly)
+      deferredVTables.push_back(rd);
   }
 
   /// Emit code for a single global function or variable declaration. Forward

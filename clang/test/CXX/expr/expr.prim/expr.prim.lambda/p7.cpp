@@ -1,11 +1,13 @@
-// RUN: %clang_cc1 -Werror=return-type -fsyntax-only -std=c++11 %s -verify=expected,cfg
+// RUN: %clang_cc1 -Werror=return-type -fsyntax-only -std=c++11 %s -verify=expected,cfg,unemitted
 // RUN: %if cir-enabled %{ %clang_cc1 -fclangir -emit-cir -triple x86_64-unknown-linux-gnu -fclangir-analysis-warnings=return-type -Werror=return-type -std=c++11 %s -verify=expected,cir -o /dev/null %}
+// RUN: %if cir-enabled %{ %clang_cc1 -fclangir -fsyntax-only -triple x86_64-unknown-linux-gnu -fclangir-analysis-warnings=return-type -Werror=return-type -std=c++11 %s -verify=expected,unemitted %}
 
 // Check that analysis-based warnings work in lambda bodies.
 void analysis_based_warnings() {
-  // TODO(cir): CIRGen does not emit a lambda that is never called.
+  // TODO(cir): CIRGen emits a lambda that is never called only with
+  // -fsyntax-only.
   // cir-no-diagnostics
-  (void)[]() -> int { }; // cfg-error{{non-void lambda does not return a value}}
+  (void)[]() -> int { }; // unemitted-error{{non-void lambda does not return a value}}
 }
 
 // Check that we get the right types of captured variables (the

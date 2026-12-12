@@ -66,6 +66,7 @@ private:
 
   Policy PolicyOverrides;
   ClangIRAnalysisWarningSet IssuedByClangIR;
+  SmallVector<const FunctionDecl *> ClangIRBodies;
   void clearOverrides();
 
   /// Caches results for getPolicyInEffectAt().
@@ -151,6 +152,12 @@ public:
   }
   bool isIssuedByClangIR(ClangIRAnalysisWarning W) const {
     return IssuedByClangIR.contains(W);
+  }
+
+  /// The function bodies the warnings left to ClangIR read, in the order
+  /// Sema analyzed them.
+  ArrayRef<const FunctionDecl *> getClangIRBodies() const {
+    return ClangIRBodies;
   }
 
   void PrintStats() const;

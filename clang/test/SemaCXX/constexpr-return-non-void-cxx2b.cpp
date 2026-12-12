@@ -1,10 +1,11 @@
-// RUN: %clang_cc1 -Wno-error=return-type -std=c++23 -fsyntax-only -Wimplicit-fallthrough -Wconsumed -verify=expected,cfg %s
+// RUN: %clang_cc1 -Wno-error=return-type -std=c++23 -fsyntax-only -Wimplicit-fallthrough -Wconsumed -verify=expected,cfg,unemitted %s
 // RUN: %if cir-enabled %{ %clang_cc1 -fclangir -emit-cir -triple x86_64-unknown-linux-gnu -fclangir-analysis-warnings=return-type -DCIR -Wno-error=return-type -std=c++23 -Wimplicit-fallthrough -Wconsumed -verify %s -o /dev/null %}
+// RUN: %if cir-enabled %{ %clang_cc1 -fclangir -fsyntax-only -triple x86_64-unknown-linux-gnu -fclangir-analysis-warnings=return-type -DCIR -Wno-error=return-type -std=c++23 -Wimplicit-fallthrough -Wconsumed -verify=expected,unemitted %s %}
 
-// TODO(cir): CIRGen does not emit constexpr and consteval functions, nor lambdas
-// only used in unevaluated operands, so they are not checked.
-constexpr int f() { } // cfg-warning {{non-void function does not return a value}}
-static_assert(__is_same(decltype([] constexpr -> int { }( )), int)); // cfg-warning {{non-void lambda does not return a value}}
+// TODO(cir): CIRGen emits constexpr functions and lambdas only used in
+// unevaluated operands only with -fsyntax-only, and consteval ones never.
+constexpr int f() { } // unemitted-warning {{non-void function does not return a value}}
+static_assert(__is_same(decltype([] constexpr -> int { }( )), int)); // unemitted-warning {{non-void lambda does not return a value}}
 
 consteval int g() { } // cfg-warning {{non-void function does not return a value}}
 static_assert(__is_same(decltype([] consteval -> int { }( )), int)); // cfg-warning {{non-void lambda does not return a value}}
@@ -26,7 +27,8 @@ void i(int x) {
   }
 }
 
-// TODO(cir): CIRGen does not emit j(), as k is constant-initialized.
+// TODO(cir): CIRGen emits j() only with -fsyntax-only, as k is
+// constant-initialized, and then only its runtime branch.
 constexpr bool j()  {
     if !consteval { return true; }
 } // cfg-warning {{non-void function does not return a value in all control paths}} \

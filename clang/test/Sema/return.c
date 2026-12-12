@@ -1,5 +1,6 @@
-// RUN: %clang_cc1 -triple x86_64-apple-darwin9 %s -fsyntax-only -Wignored-qualifiers -Wno-error=return-type -Wno-error=implicit-int -verify=expected,cfg -fblocks -Wno-unreachable-code -Wno-unused-value -Wno-strict-prototypes
+// RUN: %clang_cc1 -triple x86_64-apple-darwin9 %s -fsyntax-only -Wignored-qualifiers -Wno-error=return-type -Wno-error=implicit-int -verify=expected,cfg,unemitted -fblocks -Wno-unreachable-code -Wno-unused-value -Wno-strict-prototypes
 // RUN: %if cir-enabled %{ %clang_cc1 -fclangir -emit-cir -fclangir-analysis-warnings=return-type -DCIR -triple x86_64-apple-darwin9 %s -Wignored-qualifiers -Wno-error=return-type -Wno-error=implicit-int -verify -fblocks -Wno-unreachable-code -Wno-unused-value -Wno-strict-prototypes -o /dev/null %}
+// RUN: %if cir-enabled %{ %clang_cc1 -fclangir -fsyntax-only -fclangir-analysis-warnings=return-type -DCIR -triple x86_64-apple-darwin9 %s -Wignored-qualifiers -Wno-error=return-type -Wno-error=implicit-int -verify=expected,unemitted -fblocks -Wno-unreachable-code -Wno-unused-value -Wno-strict-prototypes %}
 
 // clang emits the following warning by default.
 // With GCC, -pedantic, -Wreturn-type or -Wall are required to produce the
@@ -235,9 +236,9 @@ void test33(void) {
 
 // Test that 'static inline' functions are only analyzed for CFG-based warnings
 // when they are used.
-// TODO(cir): CIRGen does not emit unused static inline functions, so they are
-// not checked.
-static inline int si_has_missing_return(void) {} // cfg-warning{{non-void function does not return a value}}
+// TODO(cir): CIRGen emits unused static inline functions only with
+// -fsyntax-only.
+static inline int si_has_missing_return(void) {} // unemitted-warning{{non-void function does not return a value}}
 static inline int si_has_missing_return_2(void) {}; // expected-warning{{non-void function does not return a value}}
 static inline int si_forward(void);
 static inline int si_has_missing_return_3(int x) {

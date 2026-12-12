@@ -31,8 +31,9 @@ clang -fclangir -fclangir-analysis-warnings=return-type -c f.c
 
 `-fclangir-analysis-warnings` alone selects all of them, and
 `-fno-clangir-analysis-warnings` drops the ones given before it. The flags
-only take effect with `-fclangir` and an action that runs CIRGen, such as
-`-emit-cir`, `-emit-llvm` or `-c`. They do nothing under `-fsyntax-only`.
+only take effect with `-fclangir`. Under `-fsyntax-only`, CIRGen emits only
+the function bodies the warnings read, unused ones included, and nothing is
+lowered or written.
 
 `CIRGenConsumer`, which runs CIRGen, tells Sema which warnings it issues, and
 Sema stops issuing them from the CFG. Other warnings from the same CFG-based
@@ -67,8 +68,9 @@ the end, mirroring Sema's `ControlFlowKind`.
 
 Like Sema, only the functions that can get the warning are analyzed: those
 that must return a value (`cir::mustReturnValue`), where the warning is not
-ignored, and that don't end in a call Sema inferred to always throw. The
-warning is issued where `FunctionExitResult::mayReachEndWithoutValue()` holds,
+ignored, and that don't end in a call Sema inferred to always throw. Under
+`-fsyntax-only`, Sema records these functions as it checks them, and CIRGen
+emits only their bodies. The warning is issued where `FunctionExitResult::mayReachEndWithoutValue()` holds,
 with the instantiation note for templates.
 
 For example:
@@ -113,10 +115,10 @@ The following are expected to be addressed, each as its own change.
 
 Functions ClangIR doesn't analyze:
 
-- Functions CIRGen doesn't emit: unused inline and static functions,
-  functions only used in constant evaluation and lambdas that are never
-  called. The plan is to support `-fsyntax-only`, where CIRGen emits only the
-  bodies Sema analyzes, on demand for each warning.
+- Functions CIRGen doesn't emit when generating code: unused inline and
+  static functions, functions only used in constant evaluation and lambdas
+  that are never called. `-fsyntax-only` analyzes them, except for consteval
+  and multiversion functions, which CIRGen doesn't emit yet.
 - Functions the analysis classifies as `Unknown`: a switch on a constant
   condition and a call through a pointer whose values are all noreturn
   functions. Until the analysis handles them, they could fall back to Sema's

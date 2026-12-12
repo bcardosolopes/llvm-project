@@ -95,6 +95,9 @@ public:
 
   bool verifyModule() const;
 
+  /// Emit the bodies of \p fds and nothing they reference, for analysis only.
+  void emitBodiesForAnalysis(llvm::ArrayRef<const clang::FunctionDecl *> fds);
+
   /// Return the Decl that generated the given mangled name, if known. Used
   /// to recover a source location for backend diagnostics (e.g. frame-size
   /// or resource-limit warnings) that lack debug info.

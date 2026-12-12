@@ -55,6 +55,7 @@ getBackendActionFromOutputType(CIRGenAction::OutputType Action) {
   switch (Action) {
   case CIRGenAction::OutputType::EmitCIR:
   case CIRGenAction::OutputType::EmitCIRBC:
+  case CIRGenAction::OutputType::AnalysisOnly:
     assert(false &&
            "Unsupported output type for getBackendActionFromOutputType!");
     break; // Unreachable, but fall through to report that
@@ -143,6 +144,8 @@ static void emitCIRModuleOutput(
     llvm::function_ref<void(llvm::Module &)> AddFunctionSourceLocations = {}) {
   CodeGenOptions &CGO = CI.getCodeGenOpts();
   switch (Action) {
+  case CIRGenAction::OutputType::AnalysisOnly:
+    break;
   case CIRGenAction::OutputType::EmitCIR:
     if (OutputStream && MlirModule)
       printCIRModule(MlirModule, *OutputStream);
@@ -395,13 +398,21 @@ public:
     IssuedAnalysisWarnings = FEOptions.ClangIRAnalysisWarnings;
   }
 
+  // For -fsyntax-only, CIRGen emits nothing as declarations come in. See
+  // HandleTranslationUnit.
+  bool analysisOnly() const {
+    return Action == CIRGenAction::OutputType::AnalysisOnly;
+  }
+
   bool HandleTopLevelDecl(DeclGroupRef D) override {
-    Gen->HandleTopLevelDecl(D);
+    if (!analysisOnly())
+      Gen->HandleTopLevelDecl(D);
     return true;
   }
 
   void HandleCXXStaticMemberVarInstantiation(clang::VarDecl *VD) override {
-    Gen->HandleCXXStaticMemberVarInstantiation(VD);
+    if (!analysisOnly())
+      Gen->HandleCXXStaticMemberVarInstantiation(VD);
   }
 
   void HandleOpenACCRoutineReference(const FunctionDecl *FD,
@@ -410,10 +421,15 @@ public:
   }
 
   void HandleInlineFunctionDefinition(FunctionDecl *D) override {
-    Gen->HandleInlineFunctionDefinition(D);
+    if (!analysisOnly())
+      Gen->HandleInlineFunctionDefinition(D);
   }
 
   void HandleTranslationUnit(ASTContext &C) override {
+    // Like the CFG, analyze the bodies Sema checked, unused ones included.
+    if (analysisOnly())
+      Gen->emitBodiesForAnalysis(
+          CI.getSema().AnalysisWarnings.getClangIRBodies());
     Gen->HandleTranslationUnit(C);
 
     if (!FEOptions.ClangIRDisableCIRVerifier) {
@@ -437,6 +453,8 @@ public:
       if (CI.getDiagnostics().hasErrorOccurred())
         return;
     }
+    if (analysisOnly())
+      return;
 
     mlir::ModuleOp MlirModule = Gen->getModule();
     mlir::MLIRContext &MlirCtx = Gen->getMLIRContext();
@@ -463,6 +481,8 @@ public:
   }
 
   void HandleTagDeclDefinition(TagDecl *D) override {
+    if (analysisOnly())
+      return;
     PrettyStackTraceDecl CrashInfo(D, SourceLocation(),
                                    Context->getSourceManager(),
                                    "CIR generation of declaration");
@@ -474,10 +494,14 @@ public:
   }
 
   void CompleteTentativeDefinition(VarDecl *D) override {
-    Gen->CompleteTentativeDefinition(D);
+    if (!analysisOnly())
+      Gen->CompleteTentativeDefinition(D);
   }
 
-  void HandleVTable(CXXRecordDecl *RD) override { Gen->HandleVTable(RD); }
+  void HandleVTable(CXXRecordDecl *RD) override {
+    if (!analysisOnly())
+      Gen->HandleVTable(RD);
+  }
 };
 } // namespace cir
 
@@ -591,6 +615,8 @@ getOutputStream(CompilerInstance &CI, StringRef InFile,
     return CI.createDefaultOutputFile(true, InFile, "bc");
   case CIRGenAction::OutputType::EmitObj:
     return CI.createDefaultOutputFile(true, InFile, "o");
+  case CIRGenAction::OutputType::AnalysisOnly:
+    return nullptr;
   }
   llvm_unreachable("Invalid CIRGenAction::OutputType");
 }
@@ -626,3 +652,7 @@ EmitBCAction::EmitBCAction() : CIRGenAction(OutputType::EmitBC) {}
 
 void EmitObjAction::anchor() {}
 EmitObjAction::EmitObjAction() : CIRGenAction(OutputType::EmitObj) {}
+
+void AnalysisOnlyAction::anchor() {}
+AnalysisOnlyAction::AnalysisOnlyAction()
+    : CIRGenAction(OutputType::AnalysisOnly) {}

@@ -1,5 +1,6 @@
 // RUN: %clang_cc1 -Wreturn-type -fsyntax-only -std=c++11 -verify %s
 // RUN: %if cir-enabled %{ %clang_cc1 -fclangir -emit-cir -triple x86_64-unknown-linux-gnu -fclangir-analysis-warnings=return-type -Wreturn-type -std=c++11 -verify %s -o /dev/null %}
+// RUN: %if cir-enabled %{ %clang_cc1 -fclangir -fsyntax-only -triple x86_64-unknown-linux-gnu -fclangir-analysis-warnings=return-type -Wreturn-type -std=c++11 -verify %s %}
 
 class A {
 public:

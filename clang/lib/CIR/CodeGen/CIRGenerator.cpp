@@ -75,6 +75,12 @@ void CIRGenerator::Initialize(ASTContext &astContext) {
 
 bool CIRGenerator::verifyModule() const { return cgm->verifyModule(); }
 
+void CIRGenerator::emitBodiesForAnalysis(
+    llvm::ArrayRef<const FunctionDecl *> fds) {
+  if (!diags.hasErrorOccurred())
+    cgm->emitBodiesForAnalysis(fds);
+}
+
 mlir::ModuleOp CIRGenerator::getModule() const { return cgm->getModule(); }
 
 const Decl *CIRGenerator::getDeclForMangledName(llvm::StringRef mangledName) {

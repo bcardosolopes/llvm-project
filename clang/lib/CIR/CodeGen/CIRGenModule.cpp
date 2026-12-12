@@ -808,6 +808,28 @@ void CIRGenModule::emitGlobal(clang::GlobalDecl gd) {
   }
 }
 
+void CIRGenModule::emitBodiesForAnalysis(
+    llvm::ArrayRef<const FunctionDecl *> fds) {
+  emitsBodiesForAnalysisOnly = true;
+  for (const FunctionDecl *fd : fds) {
+    // TODO: CIRGen does not emit immediate or multiversion functions, which
+    // the CFG analyzes.
+    if (fd->isImmediateFunction() || fd->isMultiVersion())
+      continue;
+    // Constructors and destructors return no value, so they are not here.
+    assert(!(isa<CXXConstructorDecl, CXXDestructorDecl>(fd)) &&
+           "structors are not analyzed");
+    // The module is not lowered, so available_externally bodies are emitted
+    // too.
+    GlobalDecl gd(fd);
+    mlir::Operation *op = getGlobalValue(getMangledName(gd));
+    if (auto func = dyn_cast_if_present<cir::FuncOp>(op);
+        func && !func.isDeclaration())
+      continue;
+    emitGlobalFunctionDefinition(gd, op);
+  }
+}
+
 void CIRGenModule::emitGlobalFunctionDefinition(clang::GlobalDecl gd,
                                                 mlir::Operation *op) {
   auto const *funcDecl = cast<FunctionDecl>(gd.getDecl());

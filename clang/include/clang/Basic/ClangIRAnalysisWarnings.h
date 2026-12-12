@@ -34,6 +34,7 @@ public:
   bool contains(ClangIRAnalysisWarning W) const {
     return Warnings.test(static_cast<unsigned>(W));
   }
+  bool empty() const { return Warnings.none(); }
   bool operator==(const ClangIRAnalysisWarningSet &RHS) const {
     return Warnings == RHS.Warnings;
   }
